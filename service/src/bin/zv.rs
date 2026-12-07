@@ -1,0 +1,172 @@
+//! zv — keys, deployments and signed events for Zeptoverse.
+//!
+//! Every command that makes an event prints it as JSON, ready to POST:
+//!   zv pay ... | curl -sS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/v1/events
+
+use clap::{Parser, Subcommand};
+use ed25519_dalek::SigningKey;
+use serde_json::json;
+use zeptoverse::{
+    crypto::{load_signing_key, sign, Deployment, Sig},
+    engine::{self, Event, N},
+    wire::{approval_json, event_from_json, event_to_json},
+};
+
+#[derive(Parser)]
+#[command(version, about = "Keys, deployments and signed events for Zeptoverse")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Make a key pair: writes NAME.key (secret, owner-only) and prints the public key
+    Keygen { name: String },
+    /// Print a deployment's fingerprint (checks the file too)
+    Fingerprint { #[arg(long, default_value = "deployment.json")] deployment: String },
+    /// Sign a transfer (as the payer)
+    Pay {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] payer: N,
+        #[arg(long)] payee: N,
+        #[arg(long)] amount: N,
+        #[arg(long)] nonce: N,
+    },
+    /// Sign a cancel (as the payer of transfer ID)
+    Cancel {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] id: N,
+    },
+    /// Settle transfer ID (no signature: anyone may trigger it)
+    Settle { #[arg(long)] id: N },
+    /// Sign one approver's approval to freeze ACCOUNT at EPOCH (see /v1/accounts/ID)
+    ApproveFreeze {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] approver: N,
+        #[arg(long)] account: N,
+        #[arg(long)] epoch: N,
+    },
+    /// Sign one approver's approval to release ACCOUNT at EPOCH
+    ApproveRelease {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] approver: N,
+        #[arg(long)] account: N,
+        #[arg(long)] epoch: N,
+    },
+    /// Combine approvals (outputs of approve-freeze) into a freeze event
+    Freeze { #[arg(long)] account: N, #[arg(long = "approval", required = true)] approvals: Vec<String> },
+    /// Combine approvals (outputs of approve-release) into a release event
+    Release { #[arg(long)] account: N, #[arg(long = "approval", required = true)] approvals: Vec<String> },
+    /// Sign a new time (as the clock)
+    Tick {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] time: N,
+    },
+}
+
+fn die(e: impl std::fmt::Display) -> ! {
+    eprintln!("zv: {e}");
+    std::process::exit(1)
+}
+
+fn deployment(path: &str) -> (Deployment, engine::Config) {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
+    let d: Deployment = serde_json::from_str(&text).unwrap_or_else(|e| die(format!("{path}: {e}")));
+    let c = d.config().unwrap_or_else(|e| die(e));
+    (d, c)
+}
+
+/// Refuse to sign with a key that isn't the one the deployment lists for that id.
+fn key_for(d: &Deployment, path: &str, id: N) -> SigningKey {
+    let k = load_signing_key(path).unwrap_or_else(|e| die(e));
+    let reg = d.registry().unwrap_or_else(|e| die(e));
+    match reg.get(&id) {
+        Some(pk) if *pk == k.verifying_key() => k,
+        Some(_) => die(format!("{path} is not the key the deployment lists for id {id}")),
+        None => die(format!("id {id} is not in the deployment")),
+    }
+}
+
+fn print_event(e: &Event<Sig>) {
+    println!("{}", serde_json::to_string(&event_to_json(e)).unwrap());
+}
+
+fn parse_approvals(xs: &[String]) -> Vec<(N, Sig)> {
+    let list: Vec<serde_json::Value> = xs
+        .iter()
+        .map(|x| serde_json::from_str(x).unwrap_or_else(|e| die(format!("approval: {e}"))))
+        .collect();
+    match event_from_json(&json!({ "t": "freeze", "key": "0", "approvals": list })) {
+        Ok(Event::Freeze { approvals, .. }) => approvals,
+        Ok(_) => unreachable!(),
+        Err(e) => die(format!("approval: {e}")),
+    }
+}
+
+fn main() {
+    match Cli::parse().cmd {
+        Cmd::Keygen { name } => {
+            let k = SigningKey::generate(&mut rand::rngs::OsRng);
+            let path = format!("{name}.key");
+            if std::path::Path::new(&path).exists() {
+                die(format!("{path} already exists; not overwriting a key"));
+            }
+            std::fs::write(&path, hex::encode(k.to_bytes())).unwrap_or_else(|e| die(e));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap_or_else(|e| die(e));
+            }
+            println!("{}", hex::encode(k.verifying_key().to_bytes()));
+        }
+        Cmd::Fingerprint { deployment: p } => {
+            let (_, c) = deployment(&p);
+            println!("{:032x}", c.fingerprint);
+        }
+        Cmd::Pay { deployment: p, key, payer, payee, amount, nonce } => {
+            let (d, c) = deployment(&p);
+            let k = key_for(&d, &key, payer);
+            let sig = sign(&k, &engine::pay_msg(&c, payer, payee, amount, nonce));
+            print_event(&Event::Submit { payer, payee, amount, nonce, sig });
+        }
+        Cmd::Cancel { deployment: p, key, id } => {
+            let (d, c) = deployment(&p);
+            let sk = load_signing_key(&key).unwrap_or_else(|e| die(e));
+            let reg = d.registry().unwrap_or_else(|e| die(e));
+            if !reg.values().any(|pk| *pk == sk.verifying_key()) {
+                die(format!("{key} is not a key in this deployment"));
+            }
+            print_event(&Event::Cancel { id, sig: sign(&sk, &engine::cancel_msg(&c, id)) });
+        }
+        Cmd::Settle { id } => print_event(&Event::<Sig>::Settle { id }),
+        Cmd::ApproveFreeze { deployment: p, key, approver, account, epoch } => {
+            let (d, c) = deployment(&p);
+            let k = key_for(&d, &key, approver);
+            let sig = sign(&k, &engine::freeze_msg(&c, account, epoch));
+            println!("{}", approval_json(approver, &sig));
+        }
+        Cmd::ApproveRelease { deployment: p, key, approver, account, epoch } => {
+            let (d, c) = deployment(&p);
+            let k = key_for(&d, &key, approver);
+            let sig = sign(&k, &engine::rel_msg(&c, account, epoch));
+            println!("{}", approval_json(approver, &sig));
+        }
+        Cmd::Freeze { account, approvals } => {
+            print_event(&Event::Freeze { key: account, approvals: parse_approvals(&approvals) })
+        }
+        Cmd::Release { account, approvals } => {
+            print_event(&Event::Release { key: account, approvals: parse_approvals(&approvals) })
+        }
+        Cmd::Tick { deployment: p, key, time } => {
+            let (d, c) = deployment(&p);
+            let k = key_for(&d, &key, d.clock.id);
+            print_event(&Event::Tick { time, sig: sign(&k, &engine::tick_msg(&c, time)) });
+        }
+    }
+}

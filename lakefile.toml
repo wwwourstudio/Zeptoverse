@@ -1,0 +1,8 @@
+name = "zeptoverse"
+defaultTargets = ["Zeptoverse", "ZeptoverseAudit"]
+
+[[lean_lib]]
+name = "Zeptoverse"
+
+[[lean_lib]]
+name = "ZeptoverseAudit"
