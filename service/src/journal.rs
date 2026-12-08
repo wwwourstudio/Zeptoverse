@@ -147,6 +147,16 @@ impl Journal {
     /// write call and one fsync, so they reach the disk together or, after a crash mid-write, the
     /// tail rule drops the partial one. Returns the last sequence number.
     pub fn append_all(&mut self, events: &[Event<Sig>]) -> std::io::Result<u64> {
+        let (buf, seq, head) = self.render(events);
+        // One write call for all of it, newlines included: see the tail rule in `open`.
+        self.file.write_all(buf.as_bytes())?;
+        self.file.sync_data()?;
+        self.seq = seq;
+        self.head = head;
+        Ok(self.seq)
+    }
+
+    fn render(&self, events: &[Event<Sig>]) -> (String, u64, String) {
         let (mut seq, mut head, mut buf) = (self.seq, self.head.clone(), String::new());
         for event in events {
             let canon = event_to_json(event);
@@ -158,12 +168,22 @@ impl Journal {
             buf.push('\n');
             head = hash;
         }
-        // One write call for all of it, newlines included: see the tail rule in `open`.
-        self.file.write_all(buf.as_bytes())?;
-        self.file.sync_data()?;
+        (buf, seq, head)
+    }
+
+    /// For group commit: chains `events` onto the log in memory and returns the bytes to write
+    /// (in this order, after everything staged before) with the new sequence number and head.
+    /// The caller must not acknowledge them until a writer has written and synced those bytes.
+    pub fn stage(&mut self, events: &[Event<Sig>]) -> (String, u64, String) {
+        let (buf, seq, head) = self.render(events);
         self.seq = seq;
-        self.head = head;
-        Ok(self.seq)
+        self.head = head.clone();
+        (buf, seq, head)
+    }
+
+    /// A second handle on the log file for the group-commit writer (appends only).
+    pub fn writer(&self) -> std::io::Result<File> {
+        self.file.try_clone()
     }
 
     /// `SEQ:HASH` of the newest entry, for storing outside the server as a checkpoint.

@@ -123,7 +123,10 @@ CP=$(curl -sS "$URL/health" | python3 -c 'import json,sys; print(json.load(sys.s
 echo "— durability"
 state; cp state.json before.json; stop; start
 state; python3 - <<P && ok "restart replays to the identical state" || bad "state changed across restart"
-import json; a=json.load(open('before.json')); b=json.load(open('state.json')); a.pop('logHead',None); b.pop('logHead',None); raise SystemExit(a!=b)
+import json, sys; a=json.load(open('before.json')); b=json.load(open('state.json')); a.pop('logHead',None); b.pop('logHead',None)
+d=[k for k in set(a)|set(b) if a.get(k)!=b.get(k)]
+if d: print('    differs:', {k: (a.get(k), b.get(k)) for k in d}, file=sys.stderr)
+raise SystemExit(bool(d))
 P
 kill -9 $SPID; wait $SPID 2>/dev/null
 printf '{"seq":999,"prev":"tor' >> zeptoverse.log

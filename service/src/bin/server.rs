@@ -77,7 +77,7 @@ const MAX_ALERT_STREAMS: usize = 1024;
 
 struct Node {
     state: State<Sig>,
-    auth: Ed25519Auth,
+    auth: Arc<Ed25519Auth>,
     journal: Journal,
     advisor: Option<Advisor>,
 }
@@ -94,7 +94,7 @@ enum Verdict {
 /// Runs the advisor on newly queued transfer `id`. The model is advisory: whatever it says, the
 /// engine's own rules decide what the advice may do.
 fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> Verdict {
-    let Some(e) = state.queue.iter().find(|e| e.id == id).cloned() else { return Verdict::Fine };
+    let Some(e) = state.queue.get(id).cloned() else { return Verdict::Fine };
     let Some(ctx) = zeptoverse::risk::context(state, &adv.addr, id, &adv.history.of(e.payer)) else { return Verdict::Fine };
     let f = zeptoverse::risk::features(&ctx);
     if !zeptoverse::risk::should_advise(&f, adv.threshold) {
@@ -167,7 +167,127 @@ fn alert_worker(cmd: String, rx: std::sync::mpsc::Receiver<String>) {
     }
 }
 
-type Shared = Arc<Mutex<Node>>;
+/// Group commit: events are applied and chained in order under the node lock, then written with
+/// one write and one fsync per batch. A request is answered only after the bytes holding its
+/// event are on disk, so an acknowledgement still means durable. There's no writer thread: a
+/// waiting request that finds no write in progress writes everything staged so far itself (the
+/// leader), so a lone client pays no hand-off, and many clients share each fsync.
+struct Commit {
+    s: Mutex<CommitState>,
+    cv: std::sync::Condvar,
+    file: Mutex<std::fs::File>,
+}
+
+struct CommitState {
+    buf: String,
+    staged: (u64, String),
+    /// Newest (seq, head) known to be on disk.
+    durable: (u64, String),
+    writing: bool,
+}
+
+impl Commit {
+    fn new(file: std::fs::File, seq: u64, head: String) -> Commit {
+        Commit {
+            s: Mutex::new(CommitState { buf: String::new(), staged: (seq, head.clone()), durable: (seq, head), writing: false }),
+            cv: Default::default(),
+            file: Mutex::new(file),
+        }
+    }
+    fn push(&self, bytes: String, seq: u64, head: String) {
+        let mut st = self.s.lock().unwrap_or_else(|_| fatal("commit state"));
+        st.buf.push_str(&bytes);
+        st.staged = (seq, head);
+    }
+    /// Returns once event `seq` is on disk, writing it (and everything staged with it) if no one
+    /// else is.
+    fn wait(&self, seq: u64) {
+        use std::io::Write;
+        let mut st = self.s.lock().unwrap_or_else(|_| fatal("commit state"));
+        loop {
+            if st.durable.0 >= seq {
+                return;
+            }
+            if st.writing {
+                st = self.cv.wait(st).unwrap_or_else(|_| fatal("commit state"));
+                continue;
+            }
+            st.writing = true;
+            let buf = std::mem::take(&mut st.buf);
+            let upto = st.staged.clone();
+            drop(st);
+            let r = {
+                let mut f = self.file.lock().unwrap_or_else(|_| fatal("log file"));
+                f.write_all(buf.as_bytes()).and_then(|_| f.sync_data())
+            };
+            if let Err(e) = r {
+                // Memory has events the disk may not. Never serve from that state: stop, and let
+                // the restart rebuild the state from the log.
+                eprintln!("zeptoverse: FATAL: could not persist accepted events ({e}); exiting so the log stays the truth");
+                std::process::exit(70);
+            }
+            st = self.s.lock().unwrap_or_else(|_| fatal("commit state"));
+            st.durable = upto;
+            st.writing = false;
+            self.cv.notify_all();
+        }
+    }
+    fn durable(&self) -> (u64, String) {
+        self.s.lock().unwrap_or_else(|_| fatal("commit state")).durable.clone()
+    }
+}
+
+fn fatal(what: &str) -> ! {
+    eprintln!("zeptoverse: FATAL: {what} poisoned; exiting so the log stays the truth");
+    std::process::exit(70)
+}
+
+/// Checks the one signature of a transfer, tick or advice before taking the node lock (they
+/// depend only on the fixed deployment), so the lock is held for bookkeeping, not cryptography.
+/// Returns the verified (key, message) to reuse inside the lock, or a rejection for a transfer
+/// whose signature fails (its first check, so the reason is the same as the engine's).
+fn preverify(auth: &Ed25519Auth, cfg: &zeptoverse::engine::Config, ev: &Event<Sig>) -> Result<Option<(N, Vec<N>)>, &'static str> {
+    use zeptoverse::engine::{advise_msg, pay_msg, tick_msg, Auth};
+    let (pk, msg, sig) = match ev {
+        Event::Submit { payer, payee, amount, nonce, sig } => (*payer, pay_msg(cfg, *payer, *payee, *amount, *nonce), sig),
+        Event::Tick { time, sig } => (cfg.clock_key, tick_msg(cfg, *time), sig),
+        Event::Advise { id, extra, sig } => (cfg.advisor_key, advise_msg(cfg, *id, *extra), sig),
+        _ => return Ok(None),
+    };
+    if auth.verify(pk, &msg, sig) {
+        Ok(Some((pk, msg)))
+    } else if matches!(ev, Event::Submit { .. }) {
+        Err("signature does not verify for the payer and this exact transfer")
+    } else {
+        Ok(None)
+    }
+}
+
+/// The deployment's signature checks, with one already-verified (key, message, signature).
+struct Pre<'a> {
+    inner: &'a Ed25519Auth,
+    ok: Option<(N, Vec<N>, &'a Sig)>,
+}
+
+impl zeptoverse::engine::Auth for Pre<'_> {
+    type Sig = Sig;
+    fn verify(&self, pk: N, msg: &[N], sig: &Sig) -> bool {
+        if let Some((p, m, s)) = &self.ok {
+            if *p == pk && m.as_slice() == msg && *s == sig {
+                return true;
+            }
+        }
+        self.inner.verify(pk, msg, sig)
+    }
+}
+
+#[derive(Clone)]
+struct Shared {
+    node: Arc<Mutex<Node>>,
+    commit: Arc<Commit>,
+    auth: Arc<Ed25519Auth>,
+    cfg: Arc<zeptoverse::engine::Config>,
+}
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({ "applied": false, "error": msg.into() }))).into_response()
@@ -183,62 +303,78 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             return err(StatusCode::BAD_REQUEST, "too many approvals");
         }
     }
-    let node = node.clone();
-    // Signature checks and the fsync are blocking work: keep them off the async workers.
+    let app = node.clone();
+    // Signature checks and waiting for the disk are blocking work: keep them off the async workers.
     tokio::task::spawn_blocking(move || {
-        let mut n = lock(&node);
-        let Node { state, auth, journal, advisor } = &mut *n;
-        let new_id = state.next_id;
-        if !state.apply(auth, &ev) {
-            // A rejected event changed nothing, so explaining it afterwards sees the same state.
-            let reason = state.explain(auth, &ev);
-            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason })))
-                .into_response();
-        }
-        // A new transfer is assessed before the lock is released (nobody can settle it first),
-        // and its advice goes to the log in the same write as the transfer.
-        let mut batch = vec![ev.clone()];
-        let mut alert = None;
-        if let Some(adv) = advisor.as_mut() {
-            match &ev {
-                Event::Submit { .. } => match assess(state, auth, adv, new_id) {
-                    Verdict::Hold(a, al) => {
-                        batch.push(a);
-                        alert = Some(al);
+        let pre = match preverify(&app.auth, &app.cfg, &ev) {
+            Ok(p) => p,
+            Err(reason) => {
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason }))).into_response();
+            }
+        };
+        let sig_of = |e: &'_ Event<Sig>| -> Option<Sig> {
+            match e {
+                Event::Submit { sig, .. } | Event::Tick { sig, .. } | Event::Advise { sig, .. } => Some(sig.clone()),
+                _ => None,
+            }
+        };
+        let presig = sig_of(&ev);
+        let (seq, out, alert) = {
+            let mut n = lock(&app);
+            let Node { state, auth, journal, advisor } = &mut *n;
+            let checks = Pre { inner: auth, ok: pre.zip(presig.as_ref()).map(|((p, m), s)| (p, m, s)) };
+            let new_id = state.next_id;
+            if !state.apply(&checks, &ev) {
+                // A rejected event changed nothing, so explaining it afterwards sees the same state.
+                let reason = state.explain(&checks, &ev);
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason })))
+                    .into_response();
+            }
+            // A new transfer is assessed before the lock is released (nobody can settle it
+            // first), and its advice goes to the log in the same write as the transfer.
+            let mut batch = vec![ev.clone()];
+            let mut alert = None;
+            if let Some(adv) = advisor.as_mut() {
+                match &ev {
+                    Event::Submit { .. } => match assess(state, auth, adv, new_id) {
+                        Verdict::Hold(a, al) => {
+                            batch.push(a);
+                            alert = Some(al);
+                        }
+                        Verdict::Notice(al) => alert = Some(al),
+                        Verdict::Fine => {}
+                    },
+                    Event::Settle { .. } => {
+                        if let Some((e, t)) = state.settled.front() {
+                            adv.history.record(e.payer, e.payee, e.amount, *t);
+                        }
                     }
-                    Verdict::Notice(al) => alert = Some(al),
-                    Verdict::Fine => {}
-                },
-                Event::Settle { .. } => {
-                    if let Some((e, t)) = state.settled.front() {
-                        adv.history.record(e.payer, e.payee, e.amount, *t);
-                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            // Staged under the lock, so the log order is the order events were applied.
+            let (bytes, seq, head) = journal.stage(&batch);
+            app.commit.push(bytes, seq, head.clone());
+            let mut out = json!({ "applied": true, "seq": seq, "logHead": head });
+            if matches!(ev, Event::Submit { .. }) {
+                out["id"] = json!(new_id.to_string());
+            }
+            if let Some(al) = &alert {
+                if al["type"] == "hold" {
+                    out["held"] = json!(true);
+                    out["heldUntil"] = al["heldUntil"].clone();
+                }
+            }
+            (seq, out, alert)
+        };
+        // Answer only once it's on disk; alerts likewise.
+        app.commit.wait(seq);
+        if let Some(al) = &alert {
+            if let Some(adv) = lock(&app).advisor.as_ref() {
+                raise(adv, al);
             }
         }
-        match journal.append_all(&batch) {
-            Ok(seq) => {
-                let mut out = json!({ "applied": true, "seq": seq, "logHead": journal.head() });
-                if matches!(ev, Event::Submit { .. }) {
-                    out["id"] = json!(new_id.to_string());
-                }
-                if let (Some(adv), Some(al)) = (advisor.as_ref(), alert.as_ref()) {
-                    if al["type"] == "hold" {
-                        out["held"] = json!(true);
-                        out["heldUntil"] = al["heldUntil"].clone();
-                    }
-                    raise(adv, al);
-                }
-                Json(out).into_response()
-            }
-            Err(e) => {
-                // Memory now has an event the disk doesn't. Never serve from that state:
-                // stop, and let the restart rebuild the state from the log.
-                eprintln!("zeptoverse: FATAL: could not persist an accepted event ({e}); exiting so the log stays the truth");
-                std::process::exit(70);
-            }
-        }
+        Json(out).into_response()
     })
     .await
     .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))
@@ -246,8 +382,8 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
 
 /// A panic while holding the lock could leave a half-applied event in memory. Never serve from
 /// that: exit, and let the restart rebuild the state from the log.
-fn lock(node: &Shared) -> std::sync::MutexGuard<'_, Node> {
-    node.lock().unwrap_or_else(|_| {
+fn lock(app: &Shared) -> std::sync::MutexGuard<'_, Node> {
+    app.node.lock().unwrap_or_else(|_| {
         eprintln!("zeptoverse: FATAL: a request panicked mid-event; exiting so the log stays the truth");
         std::process::exit(70)
     })
@@ -265,21 +401,49 @@ fn entry_json(st: &State<Sig>, e: &zeptoverse::engine::Entry<Sig>) -> Value {
             "settlesAt": s(e.submitted_at.saturating_add(e.hold).max(held)) })
 }
 
-async fn get_state(AxState(node): AxState<Shared>) -> Json<Value> {
-    let n = lock(&node);
-    let st = &n.state;
+/// Most accounts or queued transfers in one response. The whole state of a large ledger is
+/// megabytes; building it under the lock would stall every transfer (measured: 30 readers of a
+/// 100k-account ledger stopped all writes), so reads are paged and built outside the lock.
+const PAGE_MAX: usize = 1000;
+
+async fn get_state(AxState(node): AxState<Shared>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let num = |k: &str| q.get(k).map(|v| v.parse::<N>());
+    let from = match num("from") { Some(Ok(v)) => v, None => 0, Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "from must be an account id") };
+    let before = match num("queueBefore") { Some(Ok(v)) => Some(v), None => None, Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "queueBefore must be a transfer id") };
+    let limit = match q.get("limit").map(|v| v.parse::<usize>()) { Some(Ok(v)) => v.clamp(1, PAGE_MAX), None => 100, Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "bad limit") };
+    // Copy one page under the lock (bounded work), format it after.
+    type Acct = (N, N, N, N, bool, N);
+    let (head, accts, next, queue, more_q, frozen, temp, counts) = {
+        let n = lock(&node);
+        let st = &n.state;
+        let mut it = st.account_set.range(from..);
+        let accts: Vec<Acct> = it.by_ref().take(limit)
+            .map(|&k| (k, st.bal.get(k), st.queued_by(k), st.last_nonce.get(k), st.is_frozen(k), st.captures.get(k))).collect();
+        let next = it.next().copied();
+        let mut qi = st.queue.iter_before(before.unwrap_or(N::MAX));
+        let queue: Vec<Value> = qi.by_ref().take(limit).map(|e| entry_json(st, e)).collect();
+        let more_q = qi.next().map(|e| e.id + 1);
+        let frozen: Vec<N> = st.frozen.iter().take(PAGE_MAX).copied().collect();
+        let temp: Vec<(N, N)> = st.temp_frozen.iter().take(PAGE_MAX).copied().collect();
+        ((st.now, st.next_id, st.supply, n.journal.seq, n.journal.head().to_string()), accts, next, queue, more_q, frozen, temp,
+         (st.account_set.len(), st.queue.len(), st.settled.len()))
+    };
+    let (now, next_id, supply, seq, log_head) = head;
+    let durable = node.commit.durable().0;
     Json(json!({
-        "fingerprint": format!("{:032x}", st.cfg.fingerprint),
-        "now": s(st.now), "nextId": s(st.next_id), "supply": s(st.supply),
-        "seq": n.journal.seq, "logHead": n.journal.head(),
-        "accounts": st.cfg.accounts.iter().map(|&k| json!({
-            "id": s(k), "balance": s(st.bal.get(k)), "queued": s(st.queued_by(k)),
-            "lastNonce": s(st.last_nonce.get(k)), "frozen": st.is_frozen(k), "epoch": s(st.captures.get(k)) })).collect::<Vec<_>>(),
-        "queue": st.queue.iter().map(|e| entry_json(st, e)).collect::<Vec<_>>(),
-        "frozen": st.frozen.iter().map(|&k| s(k)).collect::<Vec<_>>(),
-        "tempFrozen": st.temp_frozen.iter().map(|t| json!({"id": s(t.0), "until": s(t.1)})).collect::<Vec<_>>(),
-        "settledCount": st.settled.len(),
+        "fingerprint": format!("{:032x}", node.cfg.fingerprint),
+        "now": s(now), "nextId": s(next_id), "supply": s(supply),
+        "seq": seq, "durableSeq": durable, "logHead": log_head,
+        "accountCount": counts.0, "queueCount": counts.1, "settledCount": counts.2,
+        "accounts": accts.iter().map(|&(k, b, qd, nn, fz, ep)| json!({
+            "id": s(k), "balance": s(b), "queued": s(qd), "lastNonce": s(nn), "frozen": fz, "epoch": s(ep) })).collect::<Vec<_>>(),
+        "nextAccountsFrom": next.map(s),
+        "queue": queue,
+        "nextQueueBefore": more_q.map(s),
+        "frozen": frozen.iter().map(|&k| s(k)).collect::<Vec<_>>(),
+        "tempFrozen": temp.iter().map(|t| json!({"id": s(t.0), "until": s(t.1)})).collect::<Vec<_>>(),
     }))
+    .into_response()
 }
 
 async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> Response {
@@ -293,7 +457,7 @@ async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> 
         "id": s(k), "balance": s(st.bal.get(k)), "queued": s(st.queued_by(k)),
         "available": s(st.bal.get(k).saturating_sub(st.queued_by(k))),
         "lastNonce": s(st.last_nonce.get(k)), "frozen": st.is_frozen(k), "epoch": s(st.captures.get(k)),
-        "queue": st.queue.iter().filter(|e| e.payer == k).map(|e| entry_json(st, e)).collect::<Vec<_>>(),
+        "queue": st.queue.of_payer(k).rev().map(|e| entry_json(st, e)).collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -329,9 +493,10 @@ async fn alerts(AxState(node): AxState<Shared>, axum::extract::Query(q): axum::e
 }
 
 async fn health(AxState(node): AxState<Shared>) -> Json<Value> {
-    let n = lock(&node);
-    Json(json!({ "ok": true, "seq": n.journal.seq, "checkpoint": n.journal.checkpoint(),
-                 "fingerprint": format!("{:032x}", n.state.cfg.fingerprint) }))
+    // What is on disk, so a checkpoint taken from here always survives a crash.
+    let (seq, head) = node.commit.durable();
+    let fp = node.cfg.fingerprint;
+    Json(json!({ "ok": true, "seq": seq, "checkpoint": format!("{seq}:{head}"), "fingerprint": format!("{fp:032x}") }))
 }
 
 /// Exactly the listed origins, only GET/POST, only the content-type header, no credentials:
@@ -363,7 +528,7 @@ async fn main() {
     let run = || -> Result<Node, String> {
         let text = std::fs::read_to_string(&a.deployment).map_err(|e| format!("{}: {e}", a.deployment))?;
         let d: Deployment = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", a.deployment))?;
-        let auth = d.auth()?;
+        let auth = Arc::new(d.auth()?);
         let mut state = d.genesis()?;
         let journal = Journal::open_checked(&a.log, &mut state, &auth, &a.checkpoints)?;
         let advisor = match &a.advisor_key {
@@ -399,7 +564,7 @@ async fn main() {
         let last_is_submit = matches!(node.journal.last, Some(Event::Submit { .. }));
         if let (Some(adv), true) = (node.advisor.as_ref(), last_is_submit) {
             let id = node.state.next_id.saturating_sub(1);
-            if node.state.queue.iter().any(|e| e.id == id) && !node.state.advice.contains_key(&id) {
+            if node.state.queue.contains(id) && !node.state.advice.contains_key(&id) {
                 if let Verdict::Hold(ev, al) = assess(&mut node.state, &node.auth, adv, id) {
                     node.journal.append(&ev).map_err(|e| format!("could not persist advice: {e}"))?;
                     eprintln!("zeptoverse: advisor: held transfer {id}, the log's newest event, on start");
@@ -420,7 +585,12 @@ async fn main() {
         "zeptoverse: deployment {:032x}, {} events replayed, checkpoint {}, listening on {}",
         node.state.cfg.fingerprint, node.journal.seq, node.journal.checkpoint(), a.listen
     );
-    let shared: Shared = Arc::new(Mutex::new(node));
+    let file = node.journal.writer().unwrap_or_else(|e| {
+        eprintln!("zeptoverse: cannot open the log for writing: {e}");
+        std::process::exit(1)
+    });
+    let commit = Arc::new(Commit::new(file, node.journal.seq, node.journal.head().to_string()));
+    let shared = Shared { auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()), node: Arc::new(Mutex::new(node)), commit };
     let app = Router::new()
         .route("/v1/events", post(post_event))
         .route("/v1/state", get(get_state))

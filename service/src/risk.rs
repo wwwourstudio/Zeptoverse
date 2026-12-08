@@ -213,11 +213,11 @@ impl History {
 /// Builds the context for queued transfer `id` from the engine's state and the payer's past.
 /// `addr` maps account ids to the address people see (public key, wallet address).
 pub fn context<S>(st: &State<S>, addr: &BTreeMap<N, String>, id: N, past: &Past) -> Option<Context> {
-    let e = st.queue.iter().find(|e| e.id == id)?;
+    let e = st.queue.get(id)?;
     let a = |k: N| addr.get(&k).cloned().unwrap_or_else(|| k.to_string());
     let history: Vec<(String, N, N)> = past.iter().map(|&(p, amt, t)| (a(p), amt, t)).collect();
     let in_window = |t: N| t.saturating_add(BURST_WINDOW) > st.now;
-    let recent = st.queue.iter().filter(|x| x.payer == e.payer && x.id != id && in_window(x.submitted_at)).count()
+    let recent = st.queue.of_payer(e.payer).filter(|x| x.id != id && in_window(x.submitted_at)).count()
         + history.iter().filter(|h| in_window(h.2)).count();
     Some(Context {
         history,

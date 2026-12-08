@@ -9,7 +9,7 @@
 //! (an overflowing sum is larger than any `u128`), so results match Lean's unbounded arithmetic.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type N = u128;
 
@@ -136,6 +136,162 @@ impl NatMap {
     }
 }
 
+/* ---------- Indexed collections (same contents and order as Lean's lists) ---------- */
+
+/// A 256-bit running sum, so totals that pass u128 stay exact (Lean's sums are unbounded).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Wide {
+    hi: u128,
+    lo: u128,
+}
+
+impl Wide {
+    fn add(&mut self, x: N) {
+        let (l, c) = self.lo.overflowing_add(x);
+        self.lo = l;
+        self.hi += c as u128;
+    }
+    fn sub(&mut self, x: N) {
+        let (l, b) = self.lo.overflowing_sub(x);
+        self.lo = l;
+        self.hi -= b as u128;
+    }
+    fn is_zero(&self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+    /// The sum, or `None` past u128.
+    pub fn exact(self) -> Option<N> {
+        (self.hi == 0).then_some(self.lo)
+    }
+    /// The sum, capped at u128::MAX (what a saturating sum gives).
+    pub fn sat(self) -> N {
+        if self.hi == 0 { self.lo } else { N::MAX }
+    }
+}
+
+fn wide_add(m: &mut BTreeMap<N, Wide>, k: N, x: N) {
+    m.entry(k).or_default().add(x);
+}
+fn wide_sub(m: &mut BTreeMap<N, Wide>, k: N, x: N) {
+    if let Some(w) = m.get_mut(&k) {
+        w.sub(x);
+        if w.is_zero() {
+            m.remove(&k);
+        }
+    }
+}
+
+/// Lean's `queue`: newest first. Ids only grow and entries are added at the front, so the list
+/// is always in descending id order; here it's a map by id, with per-payer indexes and sums, so
+/// every check is O(log n) instead of a scan of the whole queue.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Queue<S> {
+    by_id: BTreeMap<N, Entry<S>>,
+    by_payer: BTreeMap<N, BTreeSet<N>>,
+    payer_sum: BTreeMap<N, Wide>,
+    total: Wide,
+}
+
+impl<S> Default for Queue<S> {
+    fn default() -> Self {
+        Queue { by_id: BTreeMap::new(), by_payer: BTreeMap::new(), payer_sum: BTreeMap::new(), total: Wide::default() }
+    }
+}
+
+impl<S> Queue<S> {
+    /// Newest first, exactly Lean's order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Entry<S>> {
+        self.by_id.values().rev()
+    }
+    /// Newest first, starting below transfer id `before` (for paging).
+    pub fn iter_before(&self, before: N) -> impl DoubleEndedIterator<Item = &Entry<S>> {
+        self.by_id.range(..before).map(|(_, e)| e).rev()
+    }
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+    pub fn get(&self, id: N) -> Option<&Entry<S>> {
+        self.by_id.get(&id)
+    }
+    pub fn contains(&self, id: N) -> bool {
+        self.by_id.contains_key(&id)
+    }
+    /// One payer's queued transfers, oldest first.
+    pub fn of_payer(&self, p: N) -> impl DoubleEndedIterator<Item = &Entry<S>> {
+        self.by_payer.get(&p).into_iter().flatten().filter_map(|id| self.by_id.get(id))
+    }
+    pub fn count_of(&self, p: N) -> usize {
+        self.by_payer.get(&p).map_or(0, |s| s.len())
+    }
+    pub fn sum_of(&self, p: N) -> Wide {
+        self.payer_sum.get(&p).copied().unwrap_or_default()
+    }
+    pub fn total(&self) -> Wide {
+        self.total
+    }
+    pub fn oldest_of(&self, p: N) -> Option<N> {
+        self.by_payer.get(&p).and_then(|s| s.first().copied())
+    }
+    pub fn insert(&mut self, e: Entry<S>) {
+        self.by_payer.entry(e.payer).or_default().insert(e.id);
+        wide_add(&mut self.payer_sum, e.payer, e.amount);
+        self.total.add(e.amount);
+        self.by_id.insert(e.id, e);
+    }
+    pub fn remove(&mut self, id: N) -> Option<Entry<S>> {
+        let e = self.by_id.remove(&id)?;
+        if let Some(s) = self.by_payer.get_mut(&e.payer) {
+            s.remove(&id);
+            if s.is_empty() {
+                self.by_payer.remove(&e.payer);
+            }
+        }
+        wide_sub(&mut self.payer_sum, e.payer, e.amount);
+        self.total.sub(e.amount);
+        Some(e)
+    }
+}
+
+/// Lean's `recent` (payer, amount, settled at), newest first, with running sums. Entries are
+/// added at the current time, which only grows, so the ones a tick prunes are always at the back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    items: VecDeque<(N, N, N)>,
+    by_payer: BTreeMap<N, Wide>,
+    total: Wide,
+}
+
+impl Recent {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &(N, N, N)> {
+        self.items.iter()
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    fn push(&mut self, r: (N, N, N)) {
+        wide_add(&mut self.by_payer, r.0, r.1);
+        self.total.add(r.1);
+        self.items.push_front(r);
+    }
+    /// Keeps entries with `t < settledAt + w` (Lean's filter); they form a prefix.
+    fn prune(&mut self, t: N, w: N) {
+        while let Some(&r) = self.items.back() {
+            if lt_sum(t, r.2, w) {
+                break;
+            }
+            self.items.pop_back();
+            wide_sub(&mut self.by_payer, r.0, r.1);
+            self.total.sub(r.1);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State<S> {
     pub cfg: Config,
@@ -144,10 +300,10 @@ pub struct State<S> {
     pub supply: N,
     pub next_id: N,
     pub last_nonce: NatMap,
-    pub queue: Vec<Entry<S>>,
+    pub queue: Queue<S>,
     /// Newest first, like Lean's list; a deque so each settle is O(1), not O(history).
     pub settled: VecDeque<(Entry<S>, N)>,
-    pub recent: Vec<(N, N, N)>,
+    pub recent: Recent,
     pub cancelled: VecDeque<N>,
     pub frozen: Vec<N>,
     pub temp_frozen: Vec<(N, N)>,
@@ -158,6 +314,8 @@ pub struct State<S> {
     /// transfer that left the queue can never be advised or settled again, so nothing observable
     /// differs).
     pub advice: BTreeMap<N, N>,
+    /// `cfg.accounts` as a set, for O(log n) membership.
+    pub account_set: BTreeSet<N>,
 }
 
 /// Events. The JSON wire format lives in `wire.rs`.
@@ -203,10 +361,6 @@ fn lt_sum(a: N, b: N, c: N) -> bool {
 fn sum_le(a: N, b: N, c: N) -> bool {
     a.checked_add(b).is_some_and(|s| s <= c)
 }
-fn sum<I: Iterator<Item = N>>(it: I) -> N {
-    // Only fed to `hold_for`, which is constant above 2^16·10^6, so saturating is exact there.
-    it.fold(0, |a, b| a.saturating_add(b))
-}
 
 /* ---------- Helpers ---------- */
 
@@ -217,6 +371,7 @@ pub fn total(accounts: &[N], bal: &NatMap) -> Option<N> {
 impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     pub fn genesis(cfg: Config, bal: NatMap) -> Option<Self> {
         let supply = total(&cfg.accounts, &bal)?;
+        let account_set = cfg.accounts.iter().copied().collect();
         Some(State {
             cfg,
             now: 0,
@@ -224,15 +379,16 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             supply,
             next_id: 0,
             last_nonce: NatMap::default(),
-            queue: vec![],
+            queue: Queue::default(),
             settled: VecDeque::new(),
-            recent: vec![],
+            recent: Recent::default(),
             cancelled: VecDeque::new(),
             frozen: vec![],
             temp_frozen: vec![],
             temp_used: vec![],
             captures: NatMap::default(),
             advice: BTreeMap::new(),
+            account_set,
         })
     }
 
@@ -243,23 +399,24 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
 
     /// `qsum s.queue p` (exact; `None` if it exceeds u128).
     fn queued_by_exact(&self, p: N) -> Option<N> {
-        self.queue.iter().filter(|e| e.payer == p).try_fold(0u128, |a, e| a.checked_add(e.amount))
+        self.queue.sum_of(p).exact()
     }
     pub fn queued_by(&self, p: N) -> N {
-        sum(self.queue.iter().filter(|e| e.payer == p).map(|e| e.amount))
+        self.queue.sum_of(p).sat()
     }
     pub fn queued_all(&self) -> N {
-        sum(self.queue.iter().map(|e| e.amount))
+        self.queue.total().sat()
     }
+    // Every entry in `recent` is inside the window (time only moves on a tick, and a tick prunes),
+    // except when the window is 0: then nothing is, as in Lean's filter.
     pub fn recent_out(&self, p: N) -> N {
-        sum(self
-            .recent
-            .iter()
-            .filter(|r| r.0 == p && lt_sum(self.now, r.2, self.cfg.window_len))
-            .map(|r| r.1))
+        if self.cfg.window_len == 0 { 0 } else { self.recent.by_payer.get(&p).copied().unwrap_or_default().sat() }
     }
     pub fn recent_all(&self) -> N {
-        sum(self.recent.iter().filter(|r| lt_sum(self.now, r.2, self.cfg.window_len)).map(|r| r.1))
+        if self.cfg.window_len == 0 { 0 } else { self.recent.total.sat() }
+    }
+    pub fn is_account(&self, k: N) -> bool {
+        self.account_set.contains(&k)
     }
     pub fn hold_of(&self, p: N, amt: N) -> N {
         let mine = self.recent_out(p).saturating_add(self.queued_by(p)).saturating_add(amt);
@@ -270,7 +427,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
         self.frozen.contains(&k) || self.temp_frozen.iter().any(|t| t.0 == k && self.now < t.1)
     }
     pub fn is_oldest(&self, e: &Entry<S>) -> bool {
-        self.queue.iter().all(|x| x.payer != e.payer || e.id <= x.id)
+        self.queue.oldest_of(e.payer).is_none_or(|o| e.id <= o)
     }
 
     pub fn submit_ok<A: Auth<Sig = S>>(&self, a: &A, payer: N, payee: N, amount: N, nonce: N, sig: &S) -> bool {
@@ -291,7 +448,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
         if payer == payee {
             return Err("payer and payee are the same");
         }
-        if !c.accounts.contains(&payer) || !c.accounts.contains(&payee) {
+        if !self.is_account(payer) || !self.is_account(payee) {
             return Err("unknown account");
         }
         if amount == 0 {
@@ -300,7 +457,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
         if self.is_frozen(payer) {
             return Err("payer is frozen");
         }
-        if !((self.queue.iter().filter(|e| e.payer == payer).count() as N) < c.max_queued) {
+        if !((self.queue.count_of(payer) as N) < c.max_queued) {
             return Err("payer's queue is full");
         }
         let funded = self.queued_by_exact(payer).is_some_and(|q| sum_le(q, amount, self.bal.get(payer)));
@@ -354,21 +511,21 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 };
                 self.next_id += 1;
                 self.last_nonce.set(payer, nonce);
-                self.queue.insert(0, entry);
+                self.queue.insert(entry);
                 true
             }
             Event::Cancel { id, sig } => {
-                let Some(e) = self.queue.iter().find(|e| e.id == *id) else { return false };
+                let Some(e) = self.queue.get(*id) else { return false };
                 if !a.verify(e.payer, &cancel_msg(&self.cfg, *id), sig) {
                     return false;
                 }
-                self.queue.retain(|e| e.id != *id);
+                self.queue.remove(*id);
                 self.advice.remove(id);
                 self.cancelled.push_front(*id);
                 true
             }
             Event::Settle { id } => {
-                let Some(e) = self.queue.iter().find(|e| e.id == *id).cloned() else { return false };
+                let Some(e) = self.queue.get(*id).cloned() else { return false };
                 if !self.settle_ok(&e) {
                     return false;
                 }
@@ -376,9 +533,9 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.bal.set(e.payer, pb - e.amount);
                 let qb = self.bal.get(e.payee);
                 self.bal.set(e.payee, qb + e.amount);
-                self.queue.retain(|x| x.id != *id);
+                self.queue.remove(*id);
                 self.advice.remove(id);
-                self.recent.insert(0, (e.payer, e.amount, self.now));
+                self.recent.push((e.payer, e.amount, self.now));
                 self.settled.push_front((e, self.now));
                 true
             }
@@ -389,7 +546,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                     .into_iter()
                     .filter(|x| self.cfg.approvers.contains(x))
                     .collect();
-                if !self.cfg.accounts.contains(&k) {
+                if !self.is_account(k) {
                     false
                 } else if two_approve(&self.cfg.approvers, &v) {
                     self.frozen.insert(0, k);
@@ -419,7 +576,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             Event::Advise { id, extra, sig } => {
                 let (i, d) = (*id, *extra);
                 let c = &self.cfg;
-                if !(self.queue.iter().any(|e| e.id == i) && 0 < d && d <= c.max_advice
+                if !(self.queue.contains(i) && 0 < d && d <= c.max_advice
                     && !self.advice.contains_key(&i)
                     && a.verify(c.advisor_key, &advise_msg(c, i, d), sig))
                 {
@@ -435,7 +592,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 }
                 self.now = t;
                 let w = self.cfg.window_len;
-                self.recent.retain(|r| lt_sum(t, r.2, w));
+                self.recent.prune(t, w);
                 self.temp_frozen.retain(|x| t < x.1);
                 true
             }
@@ -450,18 +607,18 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 .err()
                 .unwrap_or("accepted"),
             Event::Cancel { id, .. } => {
-                if self.queue.iter().any(|e| e.id == *id) {
+                if self.queue.contains(*id) {
                     "cancel must be signed by the transfer's payer"
                 } else {
                     "no queued transfer with that id"
                 }
             }
-            Event::Settle { id } => match self.queue.iter().find(|e| e.id == *id) {
+            Event::Settle { id } => match self.queue.get(*id) {
                 None => "no queued transfer with that id",
                 Some(e) => self.settle_check(e).err().unwrap_or("accepted"),
             },
             Event::Freeze { key, .. } => {
-                if !self.cfg.accounts.contains(key) {
+                if !self.is_account(*key) {
                     "unknown account"
                 } else {
                     "needs two configured approvers (or one, once, for a temporary freeze) signing the current epoch"
@@ -469,7 +626,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             }
             Event::Release { .. } => "needs two configured approvers signing the current epoch",
             Event::Advise { id, extra, .. } => {
-                if !self.queue.iter().any(|e| e.id == *id) {
+                if !self.queue.contains(*id) {
                     "no such queued transfer"
                 } else if *extra == 0 || *extra > self.cfg.max_advice {
                     "advice must be between 1 and the configured maximum"
