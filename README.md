@@ -35,7 +35,7 @@ for one deployment is invalid in any other.
 | `freeze` | Two configured approvers freeze a key lasting. One approver alone gets one temporary freeze per key, which ends after `freezeLen`. |
 | `release` | Two configured approvers lift a freeze. This voids every approval signed before it. |
 | `tick` | Moves time forward. It needs the clock key's signature, and the time can only increase. |
-| `advise` | The risk advisor (for example, a neural net's signing service) pauses settling of one key's outgoing transfers for up to `maxAdvice` ticks. Once per key per epoch, and it can only delay: no money moves, nothing is frozen, and the key can still receive and queue. Two approvers releasing the key lift the pause. |
+| `advise` | The risk advisor (for example, a neural net's signing service) holds one queued transfer for up to `maxAdvice` ticks. Once per transfer, and it can only delay: no money moves, nothing is frozen, and no other transfer is touched. |
 
 The hold is computed by Zeptoverse; the sender has no input into it. It counts three things:
 - what the payer moved within the velocity window;
@@ -59,11 +59,12 @@ Every guarantee is proved from genesis for every sequence of events.
 | 6 | **Nothing replays.** One signed (payer, nonce) produces at most one transfer, ever. | `nothing_replays`, `replay_ignored` |
 | 7 | **Only the clock key moves time, and only forward.** | `clock_only_by_clock_key_always` |
 | 8 | **Everyone stays solvent.** No payer ever has more queued than they hold. | `always_solvent` |
-| 9 | **Honest transfers can't be starved.** A payer's oldest transfer that has passed its hold and isn't frozen or paused always settles; the funds are guaranteed to be there. | `oldest_funded_settles` |
+| 9 | **Honest transfers can't be starved.** A payer's oldest transfer that has passed its hold and isn't frozen or held by advice always settles; the funds are guaranteed to be there. | `oldest_funded_settles` |
 | 10 | **The hold counts what was just moved.** | `hold_counts_recent` |
 | 11 | **Advice only delays.** An `advise` event moves no money and changes no queue, freeze, time or nonce. | `advice_only_delays` |
-| 12 | **Only the advisor pauses, within its cap; only two approvers un-pause.** Any change to a pause is either signed advice (0 < d ≤ `maxAdvice`, first this epoch, setting the pause to exactly now + d) or a two-approver release lifting it. | `pause_only_by_advisor_or_release_always` |
-| 13 | **One piece of advice per key per epoch.** The advisor can't keep extending a pause, so a stolen or runaway advisor delays a key by at most `maxAdvice`, once. | `one_advice_per_epoch` |
+| 12 | **Only the advisor holds a transfer: only that one, within its cap.** Any change to a transfer's hold is signed advice naming that queued transfer, not advised before, 0 < d ≤ `maxAdvice`, setting the hold to exactly now + d. | `hold_only_by_advisor_always` |
+| 13 | **One piece of advice per transfer.** The advisor can't keep extending a hold, so a stolen or runaway advisor delays each transfer by at most `maxAdvice`, once. | `one_advice_per_transfer` |
+| 14 | **Advice can't be spent in advance.** A transfer not yet submitted carries no hold and hasn't been advised, so a decoy can't use up the advisor: every new transfer can still be held on its own. | `advice_not_spent_in_advance` |
 | — | A valid configuration can always release, and every message is bound to its configuration. | `config_can_release`, `pay_binds_config` |
 
 All of these rest on one invariant (`Inv`, 16 facts about a state, including solvency). It is
@@ -72,15 +73,15 @@ sequence (`inv_run`).
 
 ## Attack tests
 
-Seven red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 44
+Seven red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 46
 tests, plus 300 random storms of 200 signed and forged events (advice included). After every step
 of every storm:
 - money is conserved;
 - every payer can cover their queue;
-- no frozen or paused key loses money;
-- no pause reaches past now + `maxAdvice`.
+- no frozen key loses money, and no transfer settles while held by advice;
+- no hold reaches past now + `maxAdvice`, and no advice exists for a transfer not yet submitted.
 
-`ZeptoverseAudit.lean` re-runs all 44 tests with its own copy, plus 200 storms on seeds the
+`ZeptoverseAudit.lean` re-runs all 46 tests with its own copy, plus 200 storms on seeds the
 build didn't use.
 
 Each fix was mutation-tested: removing any one of them makes at least one proof stop compiling,
@@ -96,9 +97,13 @@ the global term always dominates, so only its proof notices it. The fixes covere
 - approval epochs;
 - window pruning.
 
-The seventh round found no new hole in the money rules. The round-7 tests cover the risk advisor:
-removing its cap, its once-per-epoch limit, its signature check, the pause at settle, or the release
-lifting the pause each breaks a proof, the matching attack test and the master gate.
+The seventh round found no new hole in the money rules. The round-7 tests cover the risk advisor.
+A later attack (the **decoy burn**) broke the first advisor design, which paused a whole key once
+per epoch: a thief with a stolen key sends a small decoy, the advisor pauses the key, the pause
+runs out, and the real theft goes through because the advisor's one piece of advice is spent.
+Advice is now per transfer (guarantees 12–14), and test 7.D replays the attack. Removing the cap,
+the once-per-transfer limit, the must-be-queued check or the hold at settle each breaks a proof,
+an attack test and the master gate.
 
 Two older attacks targeted the web edge rather than money: path traversal and oversized proof
 entries. Two small proved validators outside Zeptoverse close them: `safePath` and
@@ -165,7 +170,7 @@ Three layers of evidence:
    limit, window pruning, the global hold), and every break was caught within the first few
    hundred steps.
    CI regenerates the traces from Lean on every push.
-2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 57 checks:
+2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 86 checks:
    - the happy path;
    - forged, lifted, altered, replayed and stale signatures;
    - a thief's tick;
@@ -175,7 +180,13 @@ Three layers of evidence:
    - restart, crash mid-write, a tampered log, and a log from a changed deployment;
    - a log cut short (rollback), a second server on the same log, and deployments that reuse a key;
    - GPU work paid only when its result checks out;
-   - the risk advisor: capped, once per epoch, pausing settling but not queueing.
+   - the risk advisor: capped, once per transfer, holding settling but not queueing;
+   - the in-server neural advisor: a routine payment isn't held; a drain to an empty account is
+     held before anyone can settle it; the thief's retry is held again; alerts arrive by command
+     and live stream; restart replays the advice without re-running the model;
+   - a crash that loses a transfer's advice: the restart assesses it again before anyone can
+     settle it; alerts carry no model score;
+   - `zv check-backup`: a wrong or damaged backup key is caught.
 3. **Hardening and fuzz tests (`tests/hardening.rs`, `tests/fuzz.rs`).**
    - Every hole the service audit found has a regression test.
    - 200,000 mutated events go through the parser, and 3,000 randomly damaged logs through
@@ -263,24 +274,56 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
 
 ## Neural nets: advise, never decide
 
-Models can watch for fraud (a risk lens, anomaly scores), but they never decide. A model gets a
-signing key, the **advisor**, and the only thing that key can do is `advise`:
-- pause one key's outgoing settlements for at most `maxAdvice` ticks;
-- once per key per epoch.
-
-Guarantees 11–13 prove that's all it can do. A wrong, poisoned or stolen model can delay someone
-once, by at most the cap. It can't move money, freeze anyone, or stop anyone receiving or queueing.
-Humans stay in charge: two approvers lift a pause at once, and only they can freeze lastingly.
-
-Missing a theft is the safe failure: the base holds and freezes still apply. Griefing (making an
-innocent account look risky) is the one new risk a model adds, and it's bounded by the cap and the
-once-per-epoch rule.
+Models can watch for fraud, but they never decide. A model gets a signing key, the **advisor**,
+and the only thing that key can do is `advise`: hold one queued transfer for at most `maxAdvice`
+ticks, once. Guarantees 11–14 prove that's all it can do. A wrong, poisoned or stolen model can
+delay each transfer once, by at most the cap. It can't move money, freeze anyone, or stop anyone
+receiving or queueing. Missing a theft is the safe failure: holds and freezes still apply.
 
 ```json
 "advisor": { "id": 8000, "key": "<ed25519 public key>" }, "maxAdvice": 50
 ```
-`zv advise --key advisor.key --account 111 --extra 30 --epoch 0`, or `zv.advise({ key, account, extra })`
-in the SDK. A deployment without an advisor keeps its previous fingerprint.
+
+### The built-in advisor (`service/src/risk.rs`)
+
+Run the server with the advisor's key and it scores every new transfer **before the request
+returns**, so nobody can settle a risky transfer first (a small theft has no velocity hold, so an
+advisor polling from outside would lose that race):
+
+```sh
+zeptoverse --advisor-key advisor.key --alert-cmd 'curl -s -d @- https://ntfy.sh/my-wallet-alerts'
+```
+
+- The model is a 9 → 16 → 8 → 1 neural net, about a microsecond a call on the CPU (no GPU).
+- Features (`risk::FEATURES`): an unfamiliar payee (trust is earned over 3 payments and 500 ticks,
+  so one "warm-up" payment earns a thief's address almost nothing); a payee address that copies
+  both ends of one you've paid (address poisoning); size against your usual; share of the balance;
+  bursts; a long-quiet account; a thin history; a payee that has never held money; and how much
+  money recently left to barely-known payees (slow drips).
+- A held transfer raises a `hold` alert: a line of JSON on the `--alert-cmd` command's stdin
+  (push it to a phone), and an event on `GET /v1/alerts` (server-sent events). It says
+  **DON'T TRUST THIS TRANSFER**, why, and that the owner should cancel it if it wasn't them.
+  Money to an address the payer has never paid raises a `notice` the same way, without a hold.
+- In the browser: `zv.watch({ account, onAlert })` and `Zeptoverse.alarm(alert, { onCancel })`,
+  a full-screen warning whose "Cancel it" button signs the cancel with the owner's own key.
+- Advice is an ordinary event in the log, so a restart replays it exactly and never re-runs the model.
+
+**Training.** `python3 advisor/train.py` writes `advisor/model.json`, `service/src/risk_weights.rs`
+and `service/tests/risk-vectors.json` (Rust must reproduce Python's features and scores; it does,
+to 1e-9). The data is **synthetic**: rates and shapes from the generator in that file, not
+measured fraud. Retrain on real labelled traffic before trusting the numbers it prints. On its
+held-out synthetic data, at 1% of normal transfers held, it catches nearly all look-alike
+addresses, drains, bursts, dormant-account sweeps, warm-ups and drips. It does **not** catch a
+careful thief whose payment looks like a normal one (about 2%), or a patient one who pays a
+new address small amounts for longer than the trust period first; nothing that only looks at
+transfers can. For those the owner has to see it: every payment to an address the payer has
+never paid raises a `notice` alert (not held), and holds, freezes and two approvers still apply.
+
+### Backups
+
+`zv check-backup --key backup.key --id 111` checks that a backup is the key the deployment lists
+for that id. Run it on every copy, and again now and then: a lost or broken backup was one of the
+two largest risks in the custody simulation, and no model can fix it.
 
 ## GPU work (`gpu/`)
 
@@ -383,6 +426,36 @@ the page, which removes the SDK's biggest risk.
   ethers.js in Chrome, not inside the MetaMask extension itself, so try it in MetaMask before
   launch.
 
+**Passkeys (Face ID, fingerprint, PIN, on iPhone, Android and desktop).** Any account, approver,
+the clock or the advisor can be a passkey. The key lives in the device's secure hardware (Secure
+Enclave, Android Keystore, Windows Hello, a security key) and can't be copied out. Every signature
+needs the person's Face ID, fingerprint or PIN.
+```js
+const p = await Zeptoverse.Passkey.create({ rpId: 'pay.example.com', userName: 'dana' });
+p.deploymentEntry(['https://pay.example.com'])   // → {"passkey": …} in deployment.json
+await zv.pay({ key: p, payer: 444, payee: 222, amount: 500 });   // the phone asks for Face ID
+```
+A WebAuthn assertion counts as a signature on a Zeptoverse message only if all of these hold:
+- its challenge is SHA-256 of that exact message;
+- its type is `webauthn.get`, so a registration can't be passed off as an approval;
+- the passkey belongs to the deployment's site (rpId);
+- the page is one of the allowed origins, which are part of the fingerprint;
+- the user was present **and verified**;
+- the P-256 signature checks out.
+
+Each condition has a test that tampers with it, and one changed byte anywhere is refused.
+
+The browser test drives **Chrome's real WebAuthn stack**, through its virtual platform
+authenticator over the DevTools protocol:
+- a passkey payment is accepted, verifies offline and settles;
+- a discoverable passkey works;
+- `Passkey.create` registers a real P-256 key;
+- a different passkey, another site's passkey, or a seed key for a passkey account are all refused
+  before anything is sent.
+
+Not yet tested: a physical iPhone or Android. On a phone this is the same WebAuthn API, so it
+should behave the same, but try it on real devices before launch.
+
 **Also available:**
 - `cancel`, `settle`, `tick` (for a clock service), `advise` (for a risk advisor), `approveRelease` / `release`;
 - `signPay`, for offline signing;
@@ -396,7 +469,7 @@ the page, which removes the SDK's biggest risk.
     checks exactly that.
   - The module has **no imports**: it can't reach the network, the page or storage. The build
     refuses a module that has any.
-- **One file.** `node sdk/build.mjs` produces `sdk/dist/zeptoverse.js` (about 312 KB, 219 KB of
+- **One file.** `node sdk/build.mjs` produces `sdk/dist/zeptoverse.js` (about 462 KB, 325 KB of
   it the WebAssembly core). It holds the WebAssembly core, the WGSL kernel, the GPU module and
   the SDK. Serve it compressed.
 
@@ -415,21 +488,25 @@ the page, which removes the SDK's biggest risk.
 no wildcard and no cookies, because every event carries its own signature.
 
 **Tested in headless Chrome:** `./sdk/test/e2e.sh` puts the SDK on its own origin, talking to a
-live ledger on another origin through real CORS. It runs 29 checks:
+live ledger on another origin through real CORS. It runs 58 checks:
 - byte-identical signatures with the CLI;
 - pinning, HTTPS and CORS refusals;
 - pay, settle and automatic nonces;
 - wrong keys, altered and replayed events;
 - a two-approver freeze and release, stale approvals, clock-only ticks;
 - GPU jobs: a tampered result is not paid, an honest one is;
+- wallets (EIP-712) and passkeys (Chrome's real WebAuthn);
+- the advisor's per-transfer hold, live alerts through `watch()`, and the DON'T TRUST alarm
+  (its "Cancel it" signs with the owner's key; alert text is never parsed as HTML);
 - key redaction.
 
 I broke the SDK on purpose, and exactly the two affected checks failed.
 
 **Limits:**
-- **Keys in a web page are only as safe as the page.** A script injected into the page could sign
-  with a key it can reach. For real money, keep keys in a passkey or hardware signer, and use
-  the SDK's `verify` and `post` with signatures made there. Never store seeds in `localStorage`.
+- **Seed keys (`Key`) in a web page are only as safe as the page.** A script injected into the page
+  could sign with a seed it can reach. For people, use **passkeys** or **wallets**: the key never
+  enters the page, and every signature needs the person's own approval on their device. Seed keys
+  suit servers and tools. Never store seeds in `localStorage`.
 - **Reads are trusted over TLS but not signed.** A state root would make them checkable; that's
   on the roadmap.
 
@@ -447,9 +524,14 @@ node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
 A clean build prints:
 
 ```
-✅ ATTACK TESTS: all 44 tests pass — every attack from seven red-team rounds fails; 300 random storms × 200 events, no violation.
-✅ ZEPTOVERSE MASTER GATE: all 353 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
-✅ ZEPTOVERSE AUDIT (external): 377 declarations verified; every guarantee pinned; 44 attack tests re-run; 200 fresh storms.
+✅ ATTACK TESTS: all 46 tests pass — every attack from seven red-team rounds fails; 300 random storms × 200 events, no violation.
+✅ ZEPTOVERSE MASTER GATE: all 392 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
+✅ ZEPTOVERSE AUDIT (external): 416 declarations verified; every guarantee pinned; 46 attack tests re-run; 200 fresh storms.
 ```
 
 After editing Zeptoverse, run `sha256sum Zeptoverse.lean > Zeptoverse.sha256`.
+
+**Upgrading a log from before per-transfer advice.** Advice used to name an account and an
+epoch; it now names one transfer. A log that holds old-style `advise` events refuses to replay
+(the server says which line). Nothing else in the log format changed, so a log with no `advise`
+events replays as before.

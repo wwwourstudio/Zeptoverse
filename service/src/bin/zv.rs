@@ -78,13 +78,19 @@ enum Cmd {
         #[arg(long)] amount: N,
         #[arg(long)] nonce: N,
     },
-    /// Sign advice (as the risk advisor): pause settling for ACCOUNT by EXTRA ticks, at its EPOCH
+    /// Sign advice (as the risk advisor): hold queued transfer ID for EXTRA more ticks
     Advise {
         #[arg(long, default_value = "deployment.json")] deployment: String,
         #[arg(long)] key: String,
-        #[arg(long)] account: N,
+        #[arg(long)] id: N,
         #[arg(long)] extra: N,
-        #[arg(long)] epoch: N,
+    },
+    /// Check that a backup key file is the key the deployment lists for ID — before you need it.
+    /// Run it on every backup copy, and again now and then: a backup that doesn't open is a loss.
+    CheckBackup {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] id: N,
     },
     /// Sign a new time (as the clock)
     Tick {
@@ -206,11 +212,16 @@ fn main() {
             eprintln!("zv: verified {}×{} · {}×{} result (error ≤ 2^-64); payment signed", ma.rows, ma.cols, mb.rows, mb.cols);
             print_event(&Event::Submit { payer, payee, amount, nonce, sig });
         }
-        Cmd::Advise { deployment: p, key, account, extra, epoch } => {
+        Cmd::Advise { deployment: p, key, id, extra } => {
             let (d, c) = deployment(&p);
             let advisor = d.advisor.as_ref().unwrap_or_else(|| die("this deployment has no advisor")).id;
             let k = key_for(&d, &key, advisor);
-            print_event(&Event::Advise { key: account, extra, sig: sign(&k, &engine::advise_msg(&c, account, extra, epoch)) });
+            print_event(&Event::Advise { id, extra, sig: sign(&k, &engine::advise_msg(&c, id, extra)) });
+        }
+        Cmd::CheckBackup { deployment: p, key, id } => {
+            let (d, _) = deployment(&p);
+            let _ = key_for(&d, &key, id); // exits with the reason if it doesn't match
+            println!("OK: {key} is the key the deployment lists for id {id}");
         }
         Cmd::Tick { deployment: p, key, time } => {
             let (d, c) = deployment(&p);

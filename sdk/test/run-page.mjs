@@ -13,16 +13,31 @@ const wsUrl = await new Promise((resolve) => {
   let buf = '';
   chrome.stderr.on('data', (d) => { buf += d; const m = buf.match(/DevTools listening on (ws:\S+)/); if (m) resolve(m[1]); });
 });
-const target = await (await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/new?${url}`, { method: 'PUT' })).json();
+const target = await (await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/new?about:blank`, { method: 'PUT' })).json();
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((r) => ws.addEventListener('open', r, { once: true }));
 let id = 0;
 const call = (method, params = {}) => new Promise((resolve) => {
   const my = ++id;
-  const on = (ev) => { const m = JSON.parse(ev.data); if (m.id === my) { ws.removeEventListener('message', on); resolve(m.result); } };
+  const on = (ev) => { const m = JSON.parse(ev.data); if (m.id === my) { ws.removeEventListener('message', on);
+    if (m.error) fail(`DevTools ${method} failed: ${JSON.stringify(m.error)}`); resolve(m.result); } };
   ws.addEventListener('message', on);
   ws.send(JSON.stringify({ id: my, method, params }));
 });
+// Passkeys: Chrome's own WebAuthn stack with a virtual platform authenticator (user present and
+// verified), preloaded with the credentials in $ZV_PASSKEYS. The page then calls the real
+// navigator.credentials API.
+if (process.env.ZV_PASSKEYS) {
+  const { readFileSync } = await import('node:fs');
+  await call('WebAuthn.enable', { enableUI: false });
+  const { authenticatorId } = await call('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+    isUserVerified: true, automaticPresenceSimulation: true } });
+  for (const c of JSON.parse(readFileSync(process.env.ZV_PASSKEYS, 'utf8'))) {
+    await call('WebAuthn.addCredential', { authenticatorId, credential: c });
+  }
+}
+await call('Page.navigate', { url });
 for (;;) {
   const r = await call('Runtime.evaluate', { expression: 'JSON.stringify(window.__zv ?? null)', returnByValue: true });
   const v = r?.result?.value && JSON.parse(r.result.value);

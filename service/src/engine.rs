@@ -9,7 +9,7 @@
 //! (an overflowing sum is larger than any `u128`), so results match Lean's unbounded arithmetic.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub type N = u128;
 
@@ -47,7 +47,7 @@ pub struct Config {
     pub max_queued: N,
     pub window_len: N,
     pub freeze_len: N,
-    /// The risk advisor's key: it can only pause settling, by at most `max_advice` (0 = none).
+    /// The risk advisor's key: it can only hold a queued transfer, by at most `max_advice` (0 = none).
     pub advisor_key: N,
     pub max_advice: N,
     /// `configHash`: computed once at genesis by the deployment's hasher.
@@ -145,15 +145,19 @@ pub struct State<S> {
     pub next_id: N,
     pub last_nonce: NatMap,
     pub queue: Vec<Entry<S>>,
-    pub settled: Vec<(Entry<S>, N)>,
+    /// Newest first, like Lean's list; a deque so each settle is O(1), not O(history).
+    pub settled: VecDeque<(Entry<S>, N)>,
     pub recent: Vec<(N, N, N)>,
-    pub cancelled: Vec<N>,
+    pub cancelled: VecDeque<N>,
     pub frozen: Vec<N>,
     pub temp_frozen: Vec<(N, N)>,
     pub temp_used: Vec<N>,
     pub captures: NatMap,
-    pub paused_until: NatMap,
-    pub advice_used: Vec<N>,
+    /// Advice: queued transfer `id` may not settle before `advice[id]`. An id is advised at most
+    /// once; Lean keeps the record forever, this keeps it only while the transfer is queued (a
+    /// transfer that left the queue can never be advised or settled again, so nothing observable
+    /// differs).
+    pub advice: BTreeMap<N, N>,
 }
 
 /// Events. The JSON wire format lives in `wire.rs`.
@@ -165,7 +169,7 @@ pub enum Event<S> {
     Freeze { key: N, approvals: Vec<(N, S)> },
     Release { key: N, approvals: Vec<(N, S)> },
     Tick { time: N, sig: S },
-    Advise { key: N, extra: N, sig: S },
+    Advise { id: N, extra: N, sig: S },
 }
 
 /* ---------- Signed messages ---------- */
@@ -185,8 +189,8 @@ pub fn rel_msg(c: &Config, k: N, n: N) -> Vec<N> {
 pub fn tick_msg(c: &Config, t: N) -> Vec<N> {
     vec![5, c.fingerprint, t]
 }
-pub fn advise_msg(c: &Config, k: N, d: N, n: N) -> Vec<N> {
-    vec![6, c.fingerprint, k, d, n]
+pub fn advise_msg(c: &Config, id: N, d: N) -> Vec<N> {
+    vec![6, c.fingerprint, id, d]
 }
 
 /* ---------- Exact arithmetic helpers ---------- */
@@ -221,16 +225,20 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             next_id: 0,
             last_nonce: NatMap::default(),
             queue: vec![],
-            settled: vec![],
+            settled: VecDeque::new(),
             recent: vec![],
-            cancelled: vec![],
+            cancelled: VecDeque::new(),
             frozen: vec![],
             temp_frozen: vec![],
             temp_used: vec![],
             captures: NatMap::default(),
-            paused_until: NatMap::default(),
-            advice_used: vec![],
+            advice: BTreeMap::new(),
         })
+    }
+
+    /// `adviceHold id`: when an advised transfer may settle (0 if never advised).
+    pub fn advice_hold(&self, id: N) -> N {
+        *self.advice.get(&id).unwrap_or(&0)
     }
 
     /// `qsum s.queue p` (exact; `None` if it exceeds u128).
@@ -319,8 +327,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
         if !self.is_oldest(e) {
             return Err("not the payer's oldest queued transfer");
         }
-        if self.paused_until.get(e.payer) > self.now {
-            return Err("paused by the risk advisor until a later time");
+        if self.advice_hold(e.id) > self.now {
+            return Err("held by the risk advisor until a later time");
         }
         Ok(())
     }
@@ -355,7 +363,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                     return false;
                 }
                 self.queue.retain(|e| e.id != *id);
-                self.cancelled.insert(0, *id);
+                self.advice.remove(id);
+                self.cancelled.push_front(*id);
                 true
             }
             Event::Settle { id } => {
@@ -368,8 +377,9 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 let qb = self.bal.get(e.payee);
                 self.bal.set(e.payee, qb + e.amount);
                 self.queue.retain(|x| x.id != *id);
+                self.advice.remove(id);
                 self.recent.insert(0, (e.payer, e.amount, self.now));
-                self.settled.insert(0, (e, self.now));
+                self.settled.push_front((e, self.now));
                 true
             }
             Event::Freeze { key, approvals } => {
@@ -404,20 +414,18 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.temp_frozen.retain(|x| x.0 != k);
                 self.temp_used.retain(|x| *x != k);
                 self.captures.set(k, self.captures.get(k) + 1);
-                self.paused_until.set(k, 0);
-                self.advice_used.retain(|x| *x != k);
                 true
             }
-            Event::Advise { key, extra, sig } => {
-                let (k, d) = (*key, *extra);
+            Event::Advise { id, extra, sig } => {
+                let (i, d) = (*id, *extra);
                 let c = &self.cfg;
-                if !(c.accounts.contains(&k) && 0 < d && d <= c.max_advice && !self.advice_used.contains(&k)
-                    && a.verify(c.advisor_key, &advise_msg(c, k, d, self.captures.get(k)), sig))
+                if !(self.queue.iter().any(|e| e.id == i) && 0 < d && d <= c.max_advice
+                    && !self.advice.contains_key(&i)
+                    && a.verify(c.advisor_key, &advise_msg(c, i, d), sig))
                 {
                     return false;
                 }
-                self.paused_until.set(k, self.now.saturating_add(d));
-                self.advice_used.insert(0, k);
+                self.advice.insert(i, self.now.saturating_add(d));
                 true
             }
             Event::Tick { time, sig } => {
@@ -460,15 +468,15 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 }
             }
             Event::Release { .. } => "needs two configured approvers signing the current epoch",
-            Event::Advise { key, extra, .. } => {
-                if !self.cfg.accounts.contains(key) {
-                    "unknown account"
+            Event::Advise { id, extra, .. } => {
+                if !self.queue.iter().any(|e| e.id == *id) {
+                    "no such queued transfer"
                 } else if *extra == 0 || *extra > self.cfg.max_advice {
                     "advice must be between 1 and the configured maximum"
-                } else if self.advice_used.contains(key) {
-                    "this account was already advised this epoch (two approvers can release it)"
+                } else if self.advice.contains_key(id) {
+                    "this transfer was already advised (advice holds each transfer once)"
                 } else {
-                    "advice must be signed by the advisor key over the account's current epoch"
+                    "advice must be signed by the advisor key over this transfer"
                 }
             }
             Event::Tick { time, .. } => {

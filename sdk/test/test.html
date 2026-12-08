@@ -98,13 +98,60 @@ try {
      && (await zv.account(333)).frozen === true);
   ok('wallets redact like keys', JSON.stringify(dana).includes('wallet') && !JSON.stringify(dana).includes(fx.eth.dana));
 
+  // ---- passkeys: Chrome's real WebAuthn (virtual platform authenticator, user verified) ----
+  const pk = Z.Passkey.from(fx.passkey);
+  const pp = await zv.pay({ key: pk, payer: 444, payee: 222, amount: 2500 });
+  ok('passkey-signed transfer accepted by the server', pp.applied === true, `${pp.event.sig.length} hex chars`);
+  ok('verify(): the passkey assertion checks out offline', zv.verify(pp.event).valid === true);
+  ok('…and settles', (await zv.settle(pp.id)).applied === true);
+  const pp2 = await zv.pay({ key: Z.Passkey.from({ rpId: 'localhost' }), payer: 444, payee: 222, amount: 7 });
+  ok('discoverable passkey (no credential id given) also works', pp2.applied === true);
+  const fresh = await Z.Passkey.create({ rpId: 'localhost', userName: 'eve' });
+  ok('Passkey.create registers a P-256 passkey', /^04[0-9a-f]{128}$/.test(fresh.publicKey) && fresh.credentialId.length > 10,
+     JSON.stringify(fresh.deploymentEntry(['https://pay.example.com'])).slice(0, 90) + '…');
+  await throws('a different passkey is caught before anything is sent', () => zv.pay({ key: fresh, payer: 444, payee: 222, amount: 1 }), "not from id 444's passkey");
+  await throws('a passkey for another site is refused before asking', () => zv.pay({ key: Z.Passkey.from({ credentialId: fx.passkey.credentialId, rpId: 'evil.example.com' }), payer: 444, payee: 222, amount: 1 }), 'belongs to localhost');
+  await throws('an Ed25519 key cannot sign for a passkey account', () => zv.pay({ key: K.alice, payer: 444, payee: 222, amount: 1 }), 'signs with a passkey');
+
   // ---- the risk advisor (a model's signing key): it may only delay ----
-  await throws('only the advisor key can sign advice', () => zv.advise({ key: K.alice, account: 222, extra: 10 }), 'not the one');
-  const adv = await zv.advise({ key: K.advisor, account: 222, extra: 30 });
-  ok('the advisor pauses Bob', adv.applied === true && (await zv.account(222)).paused === true);
-  ok('verify(): the advice signature checks out', zv.verify(adv.event, { epoch: 0 }).valid === true);
-  ok('a second piece of advice is refused', (await zv.advise({ key: K.advisor, account: 222, extra: 30 })).applied === false);
-  ok('advice over the cap is refused', (await zv.advise({ key: K.advisor, account: 777, extra: 51 })).applied === false);
+  const q = await zv.pay({ key: K.bob, payer: 222, payee: 777, amount: 5 });
+  await throws('only the advisor key can sign advice', () => zv.advise({ key: K.alice, id: q.id, extra: 10 }), 'not the one');
+  ok('advice over the cap is refused', (await zv.advise({ key: K.advisor, id: q.id, extra: 51 })).applied === false);
+  const adv = await zv.advise({ key: K.advisor, id: q.id, extra: 30 });
+  ok('the advisor holds that one transfer', adv.applied === true &&
+     (await zv.account(222)).queue.some((e) => e.id === String(q.id) && e.held === true && e.advised === true));
+  ok('verify(): the advice signature checks out', zv.verify(adv.event).valid === true);
+  ok("…and it can't settle yet", (await zv.settle(q.id)).applied === false);
+  ok('a second piece of advice is refused', (await zv.advise({ key: K.advisor, id: q.id, extra: 30 })).applied === false);
+  ok('advice for a transfer that is not queued is refused', (await zv.advise({ key: K.advisor, id: 999999, extra: 10 })).applied === false);
+
+  // ---- live alerts + the DON'T TRUST alarm (a server running the neural advisor) ----
+  const za = await Z.connect({ server: fx.advisorLedger, deployment: 'deployment.json', pin: fx.fingerprint });
+  const seen = [];
+  const stopWatch = za.watch({ account: 111, onAlert: (a) => seen.push(a) });
+  await new Promise((r) => setTimeout(r, 300));
+  for (let i = 1; i <= 4; i++) {        // a little history with Bob, over time
+    const p = await za.pay({ key: K.alice, payer: 111, payee: 222, amount: 1000 });
+    await za.tick({ key: K.clock, time: i * 150 });
+    await za.settle(p.id);
+  }
+  const theft = await za.pay({ key: K.alice, payer: 111, payee: 777, amount: '990000000' });
+  ok('the advisor holds a drain to an empty account the moment it is queued', theft.applied === true && theft.held === true, JSON.stringify(theft).slice(0, 80));
+  let alert = null;
+  for (let i = 0; i < 50 && !alert; i++) { alert = seen.find((x) => x.id === String(theft.id)) ?? null; if (!alert) await new Promise((r) => setTimeout(r, 100)); }
+  stopWatch();
+  ok('watch() hears the alert live', alert && alert.id === String(theft.id) && alert.reasons.length > 0, alert && alert.reasons.join('; '));
+  let cancelled = null;
+  const al = Z.alarm(alert, { onCancel: async (a) => { cancelled = await za.cancel({ key: K.alice, payer: 111, id: a.id }); } });
+  const sr = al.element.shadowRoot;
+  ok('the alarm says DON\'T TRUST, with the reasons', sr.textContent.includes("DON'T TRUST") && sr.querySelectorAll('li').length === alert.reasons.length);
+  sr.querySelector('.cancel').click();
+  await new Promise((r) => setTimeout(r, 500));
+  ok('"Cancel it" signs the cancel with the owner\'s key and closes', cancelled?.applied === true && !document.querySelector('[data-zeptoverse-alarm]'));
+  const evil = Z.alarm({ ...alert, reasons: ['<img src=x onerror="window.__pwned=1">'] });
+  await new Promise((r) => setTimeout(r, 100));
+  ok('alert text is never parsed as HTML', !window.__pwned && evil.element.shadowRoot.querySelector('img') === null);
+  evil.close();
 
   ok('keys never leak into JSON or strings', !JSON.stringify({ k: K.alice }).includes(fx.seeds.alice) && !String(K.alice).includes(fx.seeds.alice));
   ok('the global is frozen', Object.isFrozen(Z));

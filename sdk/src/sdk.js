@@ -111,6 +111,60 @@ export class Wallet {
   toString() { return `[Zeptoverse Wallet ${this.address}]`; }
 }
 
+/* ---------- passkeys (Face ID, fingerprint, PIN) ---------- */
+
+const b64u = {
+  enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  dec: (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0)),
+};
+
+/**
+ * A passkey as a signer: the key lives in the device's secure hardware (Secure Enclave, Android
+ * Keystore, Windows Hello, a security key) and every signature needs Face ID, a fingerprint or a PIN.
+ *   const p = await Zeptoverse.Passkey.create({ rpId: 'pay.example.com', userName: 'dana' });
+ *   p.deploymentEntry(['https://pay.example.com'])   // → put in deployment.json as {"passkey": …}
+ *   await zv.pay({ key: p, payer: 444, payee: 222, amount: 500 });
+ */
+export class Passkey {
+  /** Registers a new passkey on this device (P-256, user verification required). */
+  static async create({ rpId, rpName = 'Zeptoverse', userName, userId } = {}) {
+    if (!globalThis.navigator?.credentials?.create) throw new ZvError('this browser has no WebAuthn');
+    const id = userId ?? globalThis.crypto.getRandomValues(new Uint8Array(16));
+    const cred = await navigator.credentials.create({ publicKey: {
+      challenge: globalThis.crypto.getRandomValues(new Uint8Array(32)),
+      rp: { id: rpId, name: rpName },
+      user: { id, name: userName ?? 'zeptoverse', displayName: userName ?? 'Zeptoverse' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],                 // ES256 = P-256 only
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+      attestation: 'none',
+    } });
+    if (cred.response.getPublicKeyAlgorithm?.() !== -7) throw new ZvError('the authenticator did not create a P-256 key');
+    const spki = new Uint8Array(cred.response.getPublicKey());
+    if (spki.length !== 91 || spki[26] !== 4) throw new ZvError('unexpected public key format');
+    const p = new Passkey();
+    p.rpId = rpId;
+    p.credentialId = b64u.enc(cred.rawId);
+    p.publicKey = [...spki.slice(26)].map((x) => x.toString(16).padStart(2, '0')).join('');
+    return p;
+  }
+
+  /** A passkey already registered (from its deployment entry). */
+  static from({ credentialId, rpId }) {
+    const p = new Passkey();
+    p.credentialId = credentialId;
+    p.rpId = rpId;
+    return p;
+  }
+
+  /** What goes in deployment.json for this passkey. */
+  deploymentEntry(origins) {
+    return { publicKey: this.publicKey, rpId: this.rpId, origins, credentialId: this.credentialId };
+  }
+
+  toJSON() { return { passkey: this.credentialId }; }
+  toString() { return `[Zeptoverse Passkey ${this.credentialId}]`; }
+}
+
 /* ---------- client ---------- */
 
 function checkServer(url, allowInsecure) {
@@ -176,7 +230,23 @@ export class Client {
   async #sign(key, signer, request) {
     signer = nat(signer, 'signer');
     if (key instanceof Key) return coreCall(this.core, 'zv_sign', { seed: key[SEED], signer, request });
-    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key or Zeptoverse.Wallet');
+    if (key instanceof Passkey) {
+      const { challenge, rpId } = coreCall(this.core, 'zv_passkey_challenge', { signer, request });
+      if (key.rpId && key.rpId !== rpId) throw new ZvError(`id ${signer}'s passkey belongs to ${rpId}, not ${key.rpId}`);
+      let a;
+      try {
+        a = await navigator.credentials.get({ publicKey: {
+          challenge: b64u.dec(challenge), rpId, userVerification: 'required',
+          allowCredentials: key.credentialId ? [{ type: 'public-key', id: b64u.dec(key.credentialId) }] : [],
+        } });
+      } catch (e) {
+        throw new ZvError(e?.name === 'NotAllowedError' ? 'the passkey request was cancelled or timed out' : `passkey error: ${e?.message ?? e}`);
+      }
+      const r = a.response;
+      return coreCall(this.core, 'zv_attach', { signer, request, passkey: {
+        authenticatorData: b64u.enc(r.authenticatorData), clientDataJSON: b64u.enc(r.clientDataJSON), signature: b64u.enc(r.signature) } });
+    }
+    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key, Wallet or Passkey');
     const { typedData, address } = coreCall(this.core, 'zv_typed_data', { signer, request });
     if (address.toLowerCase() !== key.address.toLowerCase()) {
       throw new ZvError(`id ${signer} signs with wallet ${address}, but the connected wallet is ${key.address}`);
@@ -237,15 +307,37 @@ export class Client {
   release({ account, approvals }) { return this.post({ t: 'release', key: nat(account, 'account'), approvals }); }
 
   /**
-   * For a risk advisor (e.g. a model's signing service): pause settling of `account`'s transfers
-   * for `extra` ticks. Capped by the deployment, once per account per epoch; it can only delay.
+   * For a risk advisor (e.g. a model's signing service): hold queued transfer `id` for `extra`
+   * more ticks. Capped by the deployment, once per transfer; it can only delay.
    */
-  async advise({ key, account, extra, epoch }) {
+  async advise({ key, id, extra }) {
     if (!this.info.advisor) throw new ZvError('this deployment has no advisor');
-    account = nat(account, 'account');
-    const e = epoch === undefined ? (await this.account(account)).epoch : nat(epoch, 'epoch');
-    const event = await this.#sign(key, this.info.advisor, { t: 'advise', account, extra: nat(extra, 'extra'), epoch: e });
+    const event = await this.#sign(key, this.info.advisor, { t: 'advise', id: nat(id, 'id'), extra: nat(extra, 'extra') });
     return { ...(await this.post(event)), event };
+  }
+
+  /**
+   * Live alerts from the server's risk advisor (GET /v1/alerts): `onAlert(alert)` runs when it
+   * holds a transfer (`type: 'hold'`, with `heldUntil` and `reasons`) and when money goes to an
+   * address the payer has never paid (`type: 'notice'`, not held). Pass `account` to
+   * hear only about one payer. `onLagged(n)` runs if this reader fell behind and `n` alerts were
+   * skipped. Returns a function that stops listening. Pair it with
+   * `Zeptoverse.alarm(alert, {onCancel})` to put a DON'T TRUST warning in front of the person.
+   */
+  watch({ account, onAlert, onError, onLagged } = {}) {
+    if (typeof onAlert !== 'function') throw new ZvError('watch needs onAlert');
+    const url = new URL(this.server + '/v1/alerts');
+    if (account !== undefined) url.searchParams.set('account', String(nat(account, 'account')));
+    const es = new EventSource(url);
+    es.addEventListener('alert', (m) => {
+      let a;
+      try { a = JSON.parse(m.data); } catch { return; }
+      if (a && (a.type === 'hold' || a.type === 'notice')) onAlert(Object.freeze(a));
+    });
+    // The server says when this reader fell behind and alerts were skipped: check the account then.
+    es.addEventListener('lagged', (m) => { let n = 0; try { n = Number(JSON.parse(m.data).missed) || 0; } catch {} onLagged?.(n); });
+    if (onError) es.onerror = onError;
+    return () => es.close();
   }
 
   /** Checks an event's signatures against this deployment, offline. */
@@ -270,9 +362,44 @@ export class Client {
   }
 }
 
+/**
+ * Puts a full-screen DON'T TRUST alarm in front of the person for an advisor alert. Text only
+ * (no HTML from the alert is ever parsed). `onCancel(alert)` runs when they press "Cancel it" —
+ * sign the cancel there, with their own key. Returns {close, element}.
+ */
+export function alarm(alert, { onCancel, onDismiss, parent = globalThis.document?.body } = {}) {
+  if (!parent) throw new ZvError('alarm needs a page (document.body)');
+  const host = document.createElement('div');
+  host.setAttribute('data-zeptoverse-alarm', String(alert.id));
+  host.setAttribute('role', 'alertdialog');
+  const root = host.attachShadow({ mode: 'open' });
+  const css = document.createElement('style');
+  css.textContent = `:host{all:initial;position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;
+    background:rgba(120,0,0,.88);font:16px/1.45 system-ui,sans-serif;color:#fff}
+    .box{max-width:30rem;margin:1rem;padding:1.5rem;background:#1b0000;border:3px solid #ff4d4d;border-radius:12px}
+    h1{margin:0 0 .5rem;font-size:1.6rem;letter-spacing:.02em;color:#ff4d4d} ul{padding-left:1.2rem}
+    button{font:inherit;padding:.6rem 1rem;margin:.5rem .5rem 0 0;border-radius:8px;border:0;cursor:pointer}
+    .cancel{background:#ff4d4d;color:#fff;font-weight:700}.dismiss{background:#444;color:#fff}`;
+  const box = document.createElement('div'); box.className = 'box';
+  const h = document.createElement('h1'); h.textContent = "⚠ DON'T TRUST THIS TRANSFER";
+  const p = document.createElement('p');
+  p.textContent = `Transfer ${alert.id}: ${alert.amount} from account ${alert.payer} to account ${alert.payee}. ` +
+    `It is held until time ${alert.heldUntil}. If you didn't make it, cancel it now.`;
+  const ul = document.createElement('ul');
+  for (const r of alert.reasons ?? []) { const li = document.createElement('li'); li.textContent = String(r); ul.append(li); }
+  const close = () => host.remove();
+  const cancel = document.createElement('button'); cancel.className = 'cancel'; cancel.textContent = 'Cancel it';
+  cancel.onclick = async () => { cancel.disabled = true; try { await onCancel?.(alert); close(); } catch (e) { p.textContent = 'Cancel failed: ' + e.message; cancel.disabled = false; } };
+  const dismiss = document.createElement('button'); dismiss.className = 'dismiss'; dismiss.textContent = 'It was me';
+  dismiss.onclick = () => { close(); onDismiss?.(alert); };
+  box.append(h, p, ul, cancel, dismiss); root.append(css, box); parent.append(host);
+  cancel.focus?.();
+  return { close, element: host };
+}
+
 export const connect = (o) => Client.connect(o);
 export const ready = () => loadCore().then(() => true);
 export const gpu = { open: (o = {}) => ZvGpu.open({ kernelSource: ZV_WGSL, ...o }), freivalds, matmulCPU, encodeMatrix, decodeMatrix, runCheckedJob };
 export const version = ZV_VERSION;
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, Key, Wallet, Client, ZvError, gpu, version });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, Key, Wallet, Passkey, Client, ZvError, gpu, version });

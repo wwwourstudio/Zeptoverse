@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use zeptoverse::crypto::{msg_bytes, sign, Deployment, KeyAuth, PublicKey, Sig};
 use zeptoverse::eip712;
+use zeptoverse::webauthn::{self, Assertion};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine;
 use zeptoverse::engine::{self, Auth, Config, Event, N};
 use zeptoverse::wire::{event_from_json, event_to_json, num};
 
@@ -121,7 +124,7 @@ enum Shape {
     Submit { payer: N, payee: N, amount: N, nonce: N },
     Cancel { id: N },
     Tick { time: N },
-    Advise { key: N, extra: N },
+    Advise { id: N, extra: N },
     Approval { approver: N },
 }
 
@@ -161,8 +164,8 @@ fn plan(l: &Loaded, signer: N, req: &Value) -> Result<(Vec<N>, Shape), String> {
             if c.max_advice == 0 || signer != c.advisor_key {
                 return Err("only the deployment's advisor key can sign advice".into());
             }
-            let (key, extra, epoch) = (num(req, "account")?, num(req, "extra")?, num(req, "epoch")?);
-            Ok((engine::advise_msg(c, key, extra, epoch), Shape::Advise { key, extra }))
+            let (id, extra) = (num(req, "id")?, num(req, "extra")?);
+            Ok((engine::advise_msg(c, id, extra), Shape::Advise { id, extra }))
         }
         "approve-freeze" | "approve-release" => {
             if !c.approvers.contains(&signer) {
@@ -181,7 +184,7 @@ fn assemble(shape: Shape, sig: Sig) -> Value {
         Shape::Submit { payer, payee, amount, nonce } => event_to_json(&Event::Submit { payer, payee, amount, nonce, sig }),
         Shape::Cancel { id } => event_to_json(&Event::Cancel { id, sig }),
         Shape::Tick { time } => event_to_json(&Event::Tick { time, sig }),
-        Shape::Advise { key, extra } => event_to_json(&Event::Advise { key, extra, sig }),
+        Shape::Advise { id, extra } => event_to_json(&Event::Advise { id, extra, sig }),
         Shape::Approval { approver } => json!({ "approver": approver.to_string(), "sig": sig.to_hex() }),
     }
 }
@@ -198,6 +201,7 @@ pub extern "C" fn zv_sign(ptr: *const u8, len: usize) -> i32 {
             match l.auth.keys.get(&signer) {
                 Some(PublicKey::Ed25519(pk)) if *pk == key.verifying_key() => {}
                 Some(PublicKey::Eth(_)) => return Err(format!("id {signer} signs with an Ethereum wallet, not a seed")),
+                Some(PublicKey::Passkey(_)) => return Err(format!("id {signer} signs with a passkey, not a seed")),
                 Some(_) => return Err(format!("this key is not the one the deployment lists for id {signer}")),
                 None => return Err(format!("id {signer} is not in the deployment")),
             }
@@ -224,6 +228,23 @@ pub extern "C" fn zv_typed_data(ptr: *const u8, len: usize) -> i32 {
     })())
 }
 
+/// For passkeys, step 1: the WebAuthn challenge (base64url of SHA-256 of the exact message) and
+/// the site the passkey belongs to.   {signer, request} → {challenge, rpId}
+#[no_mangle]
+pub extern "C" fn zv_passkey_challenge(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let signer = num(&v, "signer")?;
+        with_dep(|l| {
+            let Some(PublicKey::Passkey(p)) = l.auth.keys.get(&signer) else {
+                return Err(format!("id {signer} does not sign with a passkey"));
+            };
+            let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
+            Ok(json!({ "challenge": webauthn::challenge(&msg), "rpId": p.rp_id }))
+        })
+    })())
+}
+
 /// For wallets, step 2: attach the wallet's signature. Refused unless it really is `signer`'s
 /// wallet signing exactly this request, so nothing wrong is ever sent.
 ///   {signer, request, sig} → event or approval
@@ -232,11 +253,29 @@ pub extern "C" fn zv_attach(ptr: *const u8, len: usize) -> i32 {
     finish((|| {
         let v = input(ptr, len)?;
         let signer = num(&v, "signer")?;
-        let sig = Sig::from_hex(v.get("sig").and_then(|x| x.as_str()).ok_or("missing sig")?)?;
+        // A wallet's hex signature, or a passkey's assertion (base64url parts, as the browser gives them).
+        let sig = match v.get("passkey") {
+            Some(p) => {
+                let part = |k: &str| -> Result<Vec<u8>, String> {
+                    B64.decode(p.get(k).and_then(|x| x.as_str()).ok_or(format!("passkey needs {k}"))?.trim_end_matches('='))
+                        .map_err(|_| format!("passkey {k} must be base64url"))
+                };
+                let a = Assertion { authenticator_data: part("authenticatorData")?, client_data_json: part("clientDataJSON")?, signature: part("signature")? };
+                Sig::from_hex(&hex::encode(a.encode()))? // the same size checks as the wire format
+            }
+            None => Sig::from_hex(v.get("sig").and_then(|x| x.as_str()).ok_or("missing sig")?)?,
+        };
         with_dep(|l| {
             let (msg, shape) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
             if !l.auth.verify(signer, &msg, &sig) {
-                return Err(format!("the wallet signature is not from id {signer}'s address for this exact request"));
+                return Err(match &sig {
+                    Sig::Passkey(a) => match (l.auth.keys.get(&signer), webauthn::challenge(&msg)) {
+                        (Some(PublicKey::Passkey(p)), _) => format!("the passkey signature is not from id {signer}'s passkey for this exact request ({})",
+                            webauthn::check(p, &msg, a).err().unwrap_or("?")),
+                        _ => format!("id {signer} does not sign with a passkey"),
+                    },
+                    _ => format!("the wallet signature is not from id {signer}'s address for this exact request"),
+                });
             }
             Ok(assemble(shape, sig))
         })
@@ -260,9 +299,8 @@ pub extern "C" fn zv_verify(ptr: *const u8, len: usize) -> i32 {
                     json!({ "valid": ok(*payer, &engine::pay_msg(c, *payer, *payee, *amount, *nonce), sig), "signer": payer.to_string() })
                 }
                 Event::Tick { time, sig } => json!({ "valid": ok(c.clock_key, &engine::tick_msg(c, *time), sig) }),
-                Event::Advise { key, extra, sig } => {
-                    let epoch = num(&v, "epoch")?;
-                    json!({ "valid": c.max_advice > 0 && ok(c.advisor_key, &engine::advise_msg(c, *key, *extra, epoch), sig) })
+                Event::Advise { id, extra, sig } => {
+                    json!({ "valid": c.max_advice > 0 && ok(c.advisor_key, &engine::advise_msg(c, *id, *extra), sig) })
                 }
                 Event::Settle { .. } => json!({ "valid": true, "note": "settle is unsigned by design: anyone may trigger it" }),
                 Event::Cancel { id, sig } => {

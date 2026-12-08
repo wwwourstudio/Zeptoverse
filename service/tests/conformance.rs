@@ -39,7 +39,7 @@ fn event(v: &Value) -> Event<DemoSig> {
         "freeze" => Event::Freeze { key: n(&v["key"]), approvals: approvals(&v["approvals"]) },
         "release" => Event::Release { key: n(&v["key"]), approvals: approvals(&v["approvals"]) },
         "tick" => Event::Tick { time: n(&v["time"]), sig: sig(&v["sig"]) },
-        "advise" => Event::Advise { key: n(&v["key"]), extra: n(&v["extra"]), sig: sig(&v["sig"]) },
+        "advise" => Event::Advise { id: n(&v["id"]), extra: n(&v["extra"]), sig: sig(&v["sig"]) },
         t => panic!("unknown event {t}"),
     }
 }
@@ -63,10 +63,10 @@ fn jstate(s: &State<DemoSig>) -> Value {
         "queue": s.queue.iter().map(jentry).collect::<Vec<_>>(),
         "settled": s.settled.iter().map(|x| json!([jentry(&x.0), x.1.to_string()])).collect::<Vec<_>>(),
         "recent": s.recent.iter().map(|r| json!([r.0.to_string(), r.1.to_string(), r.2.to_string()])).collect::<Vec<_>>(),
-        "cancelled": st(&s.cancelled), "frozen": st(&s.frozen),
+        "cancelled": s.cancelled.iter().map(|x| x.to_string()).collect::<Vec<_>>(), "frozen": st(&s.frozen),
         "tempFrozen": s.temp_frozen.iter().map(|x| json!([x.0.to_string(), x.1.to_string()])).collect::<Vec<_>>(),
         "tempUsed": st(&s.temp_used),
-        "pausedUntil": m(&s.paused_until), "adviceUsed": st(&s.advice_used),
+        "advice": s.queue.iter().map(|e| json!([e.id.to_string(), s.advice_hold(e.id).to_string(), if s.advice.contains_key(&e.id) { "1" } else { "0" }])).collect::<Vec<_>>(),
     })
 }
 

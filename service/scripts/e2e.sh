@@ -47,13 +47,14 @@ expect "Alice queues another" 200 "$($ZV pay --key alice.key --payer 111 --payee
 expect "Alice cancels it" 200 "$($ZV cancel --key alice.key --id 2)"
 
 echo "— risk advisor: it can only delay"
-expect "advice over the cap is refused" 422 "$($ZV advise --key advisor.key --account 111 --extra 51 --epoch 0)"
-expect "advice pauses Alice's settling for 50 ticks" 200 "$($ZV advise --key advisor.key --account 111 --extra 50 --epoch 0)"
-state; [ "$(field "[a['id'] for a in d['accounts'] if a['id']=='111'][0]")" = "111" ] && curl -sS $URL/v1/accounts/111 | grep -q '"paused":true' && ok "…Alice shows as paused" || bad "pause not visible"
-expect "Alice can still queue a transfer while paused" 200 "$($ZV pay --key alice.key --payer 111 --payee 222 --amount 999 --nonce 4)"
+expect "Alice queues a transfer" 200 "$($ZV pay --key alice.key --payer 111 --payee 222 --amount 999 --nonce 4)"
 PID=$(curl -sS $URL/v1/accounts/111 | python3 -c 'import json,sys; print(json.load(sys.stdin)["queue"][0]["id"])')
-expect "…but it can't settle yet" 422 "$($ZV settle --id $PID)"
-expect "a second piece of advice can't extend the pause" 422 "$($ZV advise --key advisor.key --account 111 --extra 50 --epoch 0)"
+expect "advice for a transfer that doesn't exist is refused" 422 "$($ZV advise --key advisor.key --id 999 --extra 50)"
+expect "advice over the cap is refused" 422 "$($ZV advise --key advisor.key --id $PID --extra 51)"
+expect "advice holds that transfer for 50 ticks" 200 "$($ZV advise --key advisor.key --id $PID --extra 50)"
+curl -sS $URL/v1/accounts/111 | grep -q '"held":true' && ok "…the transfer shows as held" || bad "hold not visible"
+expect "…it can't settle yet" 422 "$($ZV settle --id $PID)"
+expect "a second piece of advice can't extend the hold" 422 "$($ZV advise --key advisor.key --id $PID --extra 50)"
 expect "the clock passes the pause and the hold" 200 "$($ZV tick --key clock.key --time 260)"
 expect "…then it settles" 200 "$($ZV settle --id $PID)"
 
@@ -146,6 +147,70 @@ if kill -0 $P2 2>/dev/null; then kill $P2; bad "log replayed under a different d
 start; state; python3 -c "
 import json; a=json.load(open('before.json')); b=json.load(open('state.json')); a.pop('logHead',None); b.pop('logHead',None); raise SystemExit(a!=b)" && ok "restored log replays identically" || bad "restored log differs"
 stop
+
+echo "— backups: check them before you need them"
+$ZV check-backup --key alice.key --id 111 >/dev/null 2>&1 && ok "the right backup key checks out" || bad "good backup rejected"
+$ZV check-backup --key bob.key --id 111 >/dev/null 2>&1 && bad "wrong backup accepted" || ok "a wrong or damaged backup is caught now, not on the day it's needed"
+
+echo "— the neural advisor, inside the server"
+for k in dave erin; do eval "PK_$k=$($ZV keygen $k)"; done
+python3 - <<P
+import json; d=json.load(open('deployment.json'))
+d['accounts'] += [{"id": 333, "key": "$PK_dave", "balance": "900000"}, {"id": 444, "key": "$PK_erin", "balance": 0}]
+json.dump(d, open('adv.json','w'))
+P
+"$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --alert-cmd "cat >> alerts.jsonl" >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+curl -sN --max-time 4 "$URL/v1/alerts?account=333" > sse.txt & SSE=$!
+sleep 0.3
+heldv() { python3 -c "import json; print(json.load(open('body.json')).get('held', False))"; }
+# Dave builds a history with Bob over time (trust in a payee is earned: 3 payments, 500 ticks).
+for n in 1 2 3 4 5 6 7 8; do post "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 222 --amount 1000 --nonce $n)" >/dev/null
+  I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])")
+  post "$($ZV tick --deployment adv.json --key clock.key --time $((n * 100)))" >/dev/null; post "$($ZV settle --id $I)" >/dev/null; done
+expect "Dave pays Bob as usual" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 222 --amount 1100 --nonce 9)"
+[ "$(heldv)" = "False" ] && ok "…a usual payment to a usual payee is not held" || bad "routine payment was held"
+I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])")
+expect "…and settles at once" 200 "$($ZV settle --id $I)"
+expect "a thief with Dave's key sends almost everything to a new, empty account" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 444 --amount 880000 --nonce 10)"
+[ "$(heldv)" = "True" ] && ok "…the advisor held it before anyone could settle it" || bad "drain was not held: $(cat body.json)"
+T1=$(python3 -c "import json; print(json.load(open('body.json'))['id'])")
+expect "…so settling it now is refused (no velocity hold would have stopped this one)" 422 "$($ZV settle --id $T1)"
+expect "the owner cancels it" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $T1)"
+expect "the thief tries again" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 444 --amount 880000 --nonce 11)"
+[ "$(heldv)" = "True" ] && ok "…held again: advice is per transfer, so the first one didn't use it up" || bad "second attempt not held"
+T2=$(python3 -c "import json; print(json.load(open('body.json'))['id'])")
+expect "a second piece of advice can't extend the hold" 422 "$($ZV advise --deployment adv.json --key advisor.key --id $T2 --extra 50)"
+sleep 0.5
+[ "$(grep -c '"type":"hold"' alerts.jsonl 2>/dev/null)" = "2" ] && ok "the alert command got both alerts" || bad "alert command: $(cat alerts.jsonl 2>/dev/null)"
+grep -q "DON'T TRUST" alerts.jsonl && grep -q "never held any money" alerts.jsonl && ok "…saying DON'T TRUST, and why" || bad "alert text"
+wait $SSE 2>/dev/null; [ "$(grep -c '^event: alert' sse.txt)" = "2" ] && ok "GET /v1/alerts streamed both, live" || bad "SSE: $(head -c 300 sse.txt)"
+expect "the owner cancels the second one too" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $T2)"
+expect "Dave pays a little to someone new" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 777 --amount 500 --nonce 12)"
+N3=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); sleep 0.5
+[ "$(grep -c "\"id\":\"$N3\"" alerts.jsonl)" = "1" ] && ok "…the owner hears about money to a never-paid address, held or not ($(grep "\"id\":\"$N3\"" alerts.jsonl | python3 -c 'import json,sys; print(json.load(sys.stdin)["type"])'))" || bad "no alert for a new payee"
+expect "Dave cancels that too" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $N3)"
+state; cp state.json before.json; stop
+"$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+state; python3 -c "
+import json; a=json.load(open('before.json')); b=json.load(open('state.json')); a.pop('logHead',None); b.pop('logHead',None); raise SystemExit(a!=b)" && ok "advice is in the log: restart replays it exactly, without re-running the model" || bad "advisor state differs after restart"
+[ "$(bal 333)" = "890900" ] && ok "Dave lost nothing to the thief (900,000 − 9,100 to Bob)" || bad "Dave balance $(bal 333)"
+grep -q '"score"' alerts.jsonl && bad "alerts leak the model's score" || ok "alerts don't leak the model's score (it would teach a thief the boundary)"
+expect "the thief tries once more" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 444 --amount 880000 --nonce 13)"
+T3=$(python3 -c "import json; print(json.load(open('body.json'))['id'])")
+tail -2 adv.log | python3 -c "import sys,json; t=[json.loads(l)['event']['t'] for l in sys.stdin]; raise SystemExit(t!=['submit','advise'])" \
+  && ok "the transfer and its advice reach the log together" || bad "transfer and advice not adjacent in the log"
+kill -9 $SPID; wait $SPID 2>/dev/null
+head -n -1 adv.log > a2.log && mv a2.log adv.log   # as if the advice never reached the disk
+"$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+expect "after a crash that lost the advice, the restart assesses the transfer again: settling is refused" 422 "$($ZV settle --id $T3)"
+grep -q "on start" srv.err && ok "…and says so in its log" || bad "no startup message: $(cat srv.err)"
+expect "the owner cancels it" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $T3)"
+stop
+"$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key bob.key >/dev/null 2>err.txt & P2=$!; sleep 1
+if kill -0 $P2 2>/dev/null; then kill $P2; bad "server ran with a wrong advisor key"; else ok "a wrong advisor key is refused at start"; fi
 echo
 echo "E2E: $PASS passed, $FAIL failed  (workdir $W)"
 [ $FAIL -eq 0 ]

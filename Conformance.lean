@@ -15,7 +15,7 @@ def jevent : Event Sig → String
   | .freeze k ap => s!"\{\"t\":\"freeze\",\"key\":{k},\"approvals\":{japp ap}}"
   | .release k ap => s!"\{\"t\":\"release\",\"key\":{k},\"approvals\":{japp ap}}"
   | .tick t s => s!"\{\"t\":\"tick\",\"time\":{t},\"sig\":{jsig s}}"
-  | .advise k d s => s!"\{\"t\":\"advise\",\"key\":{k},\"extra\":{d},\"sig\":{jsig s}}"
+  | .advise i d s => s!"\{\"t\":\"advise\",\"id\":{i},\"extra\":{d},\"sig\":{jsig s}}"
 
 def jentry (e : Entry Sig) : String :=
   jl [jn e.id, jn e.payer, jn e.payee, jn e.amount, jn e.nonce, jsig e.sig, jn e.submittedAt, jn e.hold]
@@ -32,7 +32,7 @@ def jstate (s : State Sig) : String :=
     s!"\"cancelled\":{jl (s.cancelled.map jn)}", s!"\"frozen\":{jl (s.frozen.map jn)}",
     s!"\"tempFrozen\":{jl (s.tempFrozen.map fun x => jl [jn x.1, jn x.2])}",
     s!"\"tempUsed\":{jl (s.tempUsed.map jn)}",
-    s!"\"pausedUntil\":{jl (acc.map (jn ∘ s.pausedUntil))}", s!"\"adviceUsed\":{jl (s.adviceUsed.map jn)}"] ++ "}"
+    s!"\"advice\":{jl (s.queue.map fun e => jl [jn e.id, jn (s.adviceHold e.id), if s.advised.contains e.id then "1" else "0"])}"] ++ "}"
 
 def main (args : List String) : IO Unit := do
   let count := (args.getD 0 "200").toNat!

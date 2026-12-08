@@ -10,3 +10,8 @@
 
 /gpu/kernels/              @wwwourstudio
 /service/src/gpujob.rs     @wwwourstudio
+
+# The risk advisor's model: what it scores and the weights it scores with.
+/advisor/                  @wwwourstudio
+/service/src/risk.rs       @wwwourstudio
+/service/src/risk_weights.rs @wwwourstudio

@@ -53,6 +53,8 @@ pub struct Journal {
     file: File,
     pub seq: u64,
     head: String,
+    /// The newest event in the log when it was opened.
+    pub last: Option<Event<Sig>>,
 }
 
 impl Journal {
@@ -74,7 +76,7 @@ impl Journal {
             }
             let h = serde_json::to_string(&Header { zeptoverse_log: 1, fingerprint: fp.clone() }).unwrap();
             file.write_all(format!("{h}\n").as_bytes()).and_then(|_| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
-            return Ok(Journal { file, seq: 0, head: fp });
+            return Ok(Journal { file, seq: 0, head: fp, last: None });
         }
         let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         // Every acknowledged line ends in a newline (written in one call, then fsync'd, then
@@ -97,6 +99,7 @@ impl Journal {
         let mut head = fp;
         let mut seq = 0u64;
         let mut hashes: Vec<String> = Vec::new();
+        let mut last = None;
         for (i, l) in lines.enumerate() {
             let line: Line = serde_json::from_str(&l).map_err(|e| format!("log line {}: {e} — the log was altered", i + 2))?;
             let event = event_from_json(&line.event).map_err(|e| format!("log line {}: {e}", i + 2))?;
@@ -110,6 +113,7 @@ impl Journal {
             head = line.hash;
             seq = line.seq;
             hashes.push(head.clone());
+            last = Some(event);
         }
         for c in checkpoints {
             match hashes.get((c.seq as usize).wrapping_sub(1)) {
@@ -123,7 +127,7 @@ impl Journal {
             Self::drop_torn_tail(path)?;
             eprintln!("zeptoverse: dropped a partial last log line (crash during write; never acknowledged)");
         }
-        Ok(Journal { file, seq, head })
+        Ok(Journal { file, seq, head, last })
     }
 
     fn drop_torn_tail(path: &str) -> Result<(), String> {
@@ -136,15 +140,29 @@ impl Journal {
 
     /// Durably appends an accepted event. Call before committing it to memory.
     pub fn append(&mut self, event: &Event<Sig>) -> std::io::Result<u64> {
-        let canon = event_to_json(event);
-        let ev_json = serde_json::to_string(&canon).unwrap();
-        let hash = link(&self.head, &ev_json);
-        let line = Line { seq: self.seq + 1, prev: self.head.clone(), hash: hash.clone(), event: canon };
-        // One write call for the whole line, newline included: see the tail rule in `open`.
-        self.file.write_all(format!("{}\n", serde_json::to_string(&line).unwrap()).as_bytes())?;
+        self.append_all(std::slice::from_ref(event))
+    }
+
+    /// Appends events that belong together (a transfer and the advice that holds it) with one
+    /// write call and one fsync, so they reach the disk together or, after a crash mid-write, the
+    /// tail rule drops the partial one. Returns the last sequence number.
+    pub fn append_all(&mut self, events: &[Event<Sig>]) -> std::io::Result<u64> {
+        let (mut seq, mut head, mut buf) = (self.seq, self.head.clone(), String::new());
+        for event in events {
+            let canon = event_to_json(event);
+            let ev_json = serde_json::to_string(&canon).unwrap();
+            let hash = link(&head, &ev_json);
+            seq += 1;
+            let line = Line { seq, prev: head, hash: hash.clone(), event: canon };
+            buf.push_str(&serde_json::to_string(&line).unwrap());
+            buf.push('\n');
+            head = hash;
+        }
+        // One write call for all of it, newlines included: see the tail rule in `open`.
+        self.file.write_all(buf.as_bytes())?;
         self.file.sync_data()?;
-        self.seq += 1;
-        self.head = hash;
+        self.seq = seq;
+        self.head = head;
         Ok(self.seq)
     }
 

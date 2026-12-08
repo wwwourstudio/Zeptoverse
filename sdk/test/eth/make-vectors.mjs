@@ -13,7 +13,7 @@ const specs = [
   ['Freeze', ['account', 'epoch'], 3],
   ['Release', ['account', 'epoch'], 4],
   ['Tick', ['time'], 5],
-  ['Advise', ['account', 'extra', 'epoch'], 6],
+  ['Advise', ['id', 'extra'], 6],
 ];
 const big = (2n ** 128n - 1n).toString();
 const wallets = [1, 2, 3].map((i) => new Wallet('0x' + String(i).repeat(64)));

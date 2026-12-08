@@ -38,7 +38,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("freeze", &["t", "key", "approvals"]),
     ("release", &["t", "key", "approvals"]),
     ("tick", &["t", "time", "sig"]),
-    ("advise", &["t", "key", "extra", "sig"]),
+    ("advise", &["t", "id", "extra", "sig"]),
 ];
 
 pub fn event_from_json(v: &Value) -> Result<Event<Sig>, String> {
@@ -61,7 +61,7 @@ pub fn event_from_json(v: &Value) -> Result<Event<Sig>, String> {
         "settle" => Event::Settle { id: num(v, "id")? },
         "freeze" => Event::Freeze { key: num(v, "key")?, approvals: approvals(v)? },
         "release" => Event::Release { key: num(v, "key")?, approvals: approvals(v)? },
-        "advise" => Event::Advise { key: num(v, "key")?, extra: num(v, "extra")?, sig: sig(g("sig")?)? },
+        "advise" => Event::Advise { id: num(v, "id")?, extra: num(v, "extra")?, sig: sig(g("sig")?)? },
         _ => Event::Tick { time: num(v, "time")?, sig: sig(g("sig")?)? },
     })
 }
@@ -86,7 +86,7 @@ pub fn event_to_json(e: &Event<Sig>) -> Value {
         Event::Freeze { key, approvals } => json!({ "t": "freeze", "key": s(*key), "approvals": apps(approvals) }),
         Event::Release { key, approvals } => json!({ "t": "release", "key": s(*key), "approvals": apps(approvals) }),
         Event::Tick { time, sig } => json!({ "t": "tick", "time": s(*time), "sig": h(sig) }),
-        Event::Advise { key, extra, sig } => json!({ "t": "advise", "key": s(*key), "extra": s(*extra), "sig": h(sig) }),
+        Event::Advise { id, extra, sig } => json!({ "t": "advise", "id": s(*id), "extra": s(*extra), "sig": h(sig) }),
     }
 }
 

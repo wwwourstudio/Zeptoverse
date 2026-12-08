@@ -6,12 +6,13 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
-/// A signature: Ed25519 (64 bytes) or an Ethereum wallet's EIP-712 signature (65 bytes: r, s, v).
-/// Hex in JSON; the length says which.
+/// A signature: Ed25519 (64 bytes), an Ethereum wallet's EIP-712 signature (65 bytes: r, s, v),
+/// or a passkey's WebAuthn assertion (tagged 0x03). Hex in JSON; the form says which.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sig {
     Ed25519([u8; 64]),
     Eth([u8; 65]),
+    Passkey(crate::webauthn::Assertion),
 }
 
 impl Sig {
@@ -19,6 +20,7 @@ impl Sig {
         match self {
             Sig::Ed25519(b) => hex::encode(b),
             Sig::Eth(b) => hex::encode(b),
+            Sig::Passkey(a) => hex::encode(a.encode()),
         }
     }
     pub fn from_hex(s: &str) -> Result<Sig, String> {
@@ -26,7 +28,8 @@ impl Sig {
         match b.len() {
             64 => Ok(Sig::Ed25519(b.try_into().unwrap())),
             65 => Ok(Sig::Eth(b.try_into().unwrap())),
-            _ => Err("sig must be 64 bytes (Ed25519) or 65 bytes (Ethereum wallet)".into()),
+            _ if b.first() == Some(&3) => Ok(Sig::Passkey(crate::webauthn::Assertion::decode(&b)?)),
+            _ => Err("sig must be Ed25519 (64 bytes), an Ethereum wallet's (65 bytes) or a passkey's".into()),
         }
     }
 }
@@ -42,11 +45,12 @@ impl<'de> Deserialize<'de> for Sig {
     }
 }
 
-/// A public key in the deployment: Ed25519, or an Ethereum address (a wallet).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A public key in the deployment: Ed25519, an Ethereum address (a wallet), or a passkey.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublicKey {
     Ed25519(VerifyingKey),
     Eth([u8; 20]),
+    Passkey(crate::webauthn::Passkey),
 }
 
 impl PublicKey {
@@ -54,6 +58,16 @@ impl PublicKey {
         match self {
             PublicKey::Ed25519(k) => [&[1u8, 32][..], k.as_bytes()].concat(),
             PublicKey::Eth(a) => [&[2u8, 20][..], a].concat(),
+            PublicKey::Passkey(p) => {
+                // the key, the site and every allowed origin are part of the deployment
+                let mut v = vec![3u8, 65];
+                v.extend(p.key.to_encoded_point(false).as_bytes());
+                for part in std::iter::once(&p.rp_id).chain(p.origins.iter()) {
+                    v.extend((part.len() as u32).to_be_bytes());
+                    v.extend(part.as_bytes());
+                }
+                v
+            }
         }
     }
 }
@@ -83,6 +97,7 @@ impl Auth for KeyAuth {
         match (self.keys.get(&pk), sig) {
             (Some(PublicKey::Ed25519(k)), Sig::Ed25519(s)) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(s)).is_ok(),
             (Some(PublicKey::Eth(addr)), Sig::Eth(s)) => crate::eip712::recover(msg, s).is_some_and(|a| a == *addr),
+            (Some(PublicKey::Passkey(p)), Sig::Passkey(a)) => crate::webauthn::verify(p, msg, a),
             _ => false,
         }
     }
@@ -125,6 +140,9 @@ pub struct KeyedAccount {
     /// … or an Ethereum address, for a person who signs with their wallet.
     #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
     pub eth_address: Option<String>,
+    /// … or a passkey (Face ID, fingerprint, PIN on the person's own device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<PasskeySpec>,
     #[serde(default, deserialize_with = "de_u128")]
     pub balance: N,
 }
@@ -137,13 +155,46 @@ pub struct KeyedId {
     pub key: Option<String>,
     #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
     pub eth_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<PasskeySpec>,
 }
 
-fn public_key(id: N, key: &Option<String>, eth: &Option<String>) -> Result<PublicKey, String> {
-    match (key, eth) {
-        (Some(k), None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
-        (None, Some(a)) => Ok(PublicKey::Eth(crate::eip712::parse_address(a.trim())?)),
-        _ => Err(format!("id {id} needs exactly one of key (Ed25519) or ethAddress (wallet)")),
+/// A passkey in the deployment file, as `Zeptoverse.Passkey.create` produces it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySpec {
+    /// The 65-byte uncompressed P-256 public key, hex.
+    pub public_key: String,
+    /// The site the passkey belongs to, e.g. "gathered.ai.studio".
+    pub rp_id: String,
+    /// Pages allowed to ask for it, e.g. ["https://gathered.ai.studio"].
+    pub origins: Vec<String>,
+    /// Lets the browser pick the right passkey; not part of what's checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+}
+
+fn public_key(id: N, key: &Option<String>, eth: &Option<String>, passkey: &Option<PasskeySpec>) -> Result<PublicKey, String> {
+    match (key, eth, passkey) {
+        (Some(k), None, None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
+        (None, Some(a), None) => Ok(PublicKey::Eth(crate::eip712::parse_address(a.trim())?)),
+        (None, None, Some(p)) => {
+            if p.rp_id.is_empty() || p.origins.is_empty() {
+                return Err(format!("id {id}: a passkey needs its rpId and at least one origin"));
+            }
+            for o in &p.origins {
+                let local = o.starts_with("http://localhost") || o.starts_with("http://127.0.0.1");
+                if !(o.starts_with("https://") || local) || o.ends_with('/') {
+                    return Err(format!("id {id}: passkey origin {o} must be an exact https:// origin (no path, no trailing /)"));
+                }
+            }
+            Ok(PublicKey::Passkey(crate::webauthn::Passkey {
+                key: crate::webauthn::parse_public_key(&p.public_key)?,
+                rp_id: p.rp_id.clone(),
+                origins: p.origins.clone(),
+            }))
+        }
+        _ => Err(format!("id {id} needs exactly one of key (Ed25519), ethAddress (wallet) or passkey")),
     }
 }
 
@@ -157,8 +208,8 @@ pub struct Deployment {
     pub accounts: Vec<KeyedAccount>,
     pub approvers: Vec<KeyedId>,
     pub clock: KeyedId,
-    /// Optional risk advisor (e.g. a model's signing key). It can only pause settling, by at most
-    /// `maxAdvice` ticks, once per key per epoch.
+    /// Optional risk advisor (e.g. a model's signing key). It can only hold a queued transfer back,
+    /// by at most `maxAdvice` ticks, once per transfer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor: Option<KeyedId>,
     #[serde(default, deserialize_with = "de_u128")]
@@ -188,19 +239,25 @@ impl Deployment {
         let all = self
             .accounts
             .iter()
-            .map(|a| ("account", a.id, &a.key, &a.eth_address))
-            .chain(self.approvers.iter().map(|a| ("approver", a.id, &a.key, &a.eth_address)))
-            .chain(std::iter::once(("clock", self.clock.id, &self.clock.key, &self.clock.eth_address)))
-            .chain(self.advisor.iter().map(|a| ("advisor", a.id, &a.key, &a.eth_address)));
+            .map(|a| ("account", a.id, &a.key, &a.eth_address, &a.passkey))
+            .chain(self.approvers.iter().map(|a| ("approver", a.id, &a.key, &a.eth_address, &a.passkey)))
+            .chain(std::iter::once(("clock", self.clock.id, &self.clock.key, &self.clock.eth_address, &self.clock.passkey)))
+            .chain(self.advisor.iter().map(|a| ("advisor", a.id, &a.key, &a.eth_address, &a.passkey)));
         if self.advisor.is_some() != (self.max_advice > 0) {
             return Err("an advisor and a positive maxAdvice go together: set both, or neither".into());
         }
-        for (role, id, k, eth) in all {
-            let pk = public_key(id, k, eth)?;
+        for (role, id, k, eth, passkey) in all {
+            let pk = public_key(id, k, eth, passkey)?;
+            let tagged = match &pk {
+                // A passkey's identity is its key alone: the same passkey can't hide behind two ids
+                // by listing different origins.
+                PublicKey::Passkey(p) => [&[3u8][..], p.key.to_encoded_point(false).as_bytes()].concat(),
+                other => other.tagged_bytes(),
+            };
             if reg.insert(id, pk).is_some() {
                 return Err(format!("id {id} is used more than once (each account, approver and the clock need their own id)"));
             }
-            if let Some(other) = seen_keys.insert(pk.tagged_bytes(), id) {
+            if let Some(other) = seen_keys.insert(tagged, id) {
                 return Err(format!("the {role} {id} uses the same public key as id {other}; every id needs its own key"));
             }
         }
@@ -227,7 +284,7 @@ impl Deployment {
     /// to v2, where every key is tagged with its type and length, so no two deployments collide.
     pub fn fingerprint(&self) -> Result<N, String> {
         let reg = self.registry()?;
-        let v2 = reg.values().any(|k| matches!(k, PublicKey::Eth(_)));
+        let v2 = reg.values().any(|k| !matches!(k, PublicKey::Ed25519(_)));
         let mut h = blake3::Hasher::new_derive_key(if v2 { "zeptoverse config v2" } else { "zeptoverse config v1" });
         for x in self.config_unhashed().hash_input() {
             h.update(&x.to_be_bytes());
