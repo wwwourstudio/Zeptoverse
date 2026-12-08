@@ -11,14 +11,15 @@
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use zeptoverse::crypto::{msg_bytes, sign, Deployment, Ed25519Auth, Sig};
+use zeptoverse::crypto::{msg_bytes, sign, Deployment, KeyAuth, PublicKey, Sig};
+use zeptoverse::eip712;
 use zeptoverse::engine::{self, Auth, Config, Event, N};
 use zeptoverse::wire::{event_from_json, event_to_json, num};
 
 struct Loaded {
     deployment: Deployment,
     cfg: Config,
-    auth: Ed25519Auth,
+    auth: KeyAuth,
 }
 
 thread_local! {
@@ -97,8 +98,11 @@ pub extern "C" fn zv_load_deployment(ptr: *const u8, len: usize) -> i32 {
         let accounts: Vec<String> = cfg.accounts.iter().map(|a| a.to_string()).collect();
         let approvers: Vec<String> = cfg.approvers.iter().map(|a| a.to_string()).collect();
         let clock = cfg.clock_key.to_string();
+        let advisor = (cfg.max_advice > 0).then(|| cfg.advisor_key.to_string());
+        let max_advice = cfg.max_advice.to_string();
+        let wallets: Vec<String> = auth.keys.iter().filter(|(_, k)| matches!(k, PublicKey::Eth(_))).map(|(id, _)| id.to_string()).collect();
         DEP.with(|d| *d.borrow_mut() = Some(Loaded { deployment, cfg, auth }));
-        Ok(json!({ "fingerprint": fp, "accounts": accounts, "approvers": approvers, "clock": clock }))
+        Ok(json!({ "fingerprint": fp, "accounts": accounts, "approvers": approvers, "clock": clock, "advisor": advisor, "maxAdvice": max_advice, "wallets": wallets }))
     })())
 }
 
@@ -111,62 +115,130 @@ pub extern "C" fn zv_public_key(ptr: *const u8, len: usize) -> i32 {
     })())
 }
 
-/// Sign a request as `signer`, refusing unless the seed is the key the deployment lists for
-/// that id, and the id is allowed to sign that kind of request.
-///   {seed, signer, request: {t:"submit", payer, payee, amount, nonce}}       → event
-///   {seed, signer, request: {t:"cancel", id}}                                → event
-///   {seed, signer, request: {t:"tick", time}}                                → event
-///   {seed, signer, request: {t:"approve-freeze"|"approve-release", account, epoch}} → approval
+/// What a signer is about to sign: the exact message, and how to turn a signature into an event
+/// (or an approval). Built once, used by both Ed25519 keys and wallets, so both sign the same thing.
+enum Shape {
+    Submit { payer: N, payee: N, amount: N, nonce: N },
+    Cancel { id: N },
+    Tick { time: N },
+    Advise { key: N, extra: N },
+    Approval { approver: N },
+}
+
+/// Checks that `signer` may sign this kind of request, and builds its message.
+/// Requests: {t:"submit", payer, payee, amount, nonce} · {t:"cancel", id} · {t:"tick", time} ·
+/// {t:"approve-freeze"|"approve-release", account, epoch}.
+fn plan(l: &Loaded, signer: N, req: &Value) -> Result<(Vec<N>, Shape), String> {
+    let c = &l.cfg;
+    if !l.auth.keys.contains_key(&signer) {
+        return Err(format!("id {signer} is not in the deployment"));
+    }
+    let t = req.get("t").and_then(|x| x.as_str()).ok_or("request needs t")?;
+    let parsed = |mut r: Value| {
+        r["sig"] = json!("0".repeat(128));
+        event_from_json(&r)
+    };
+    match t {
+        "submit" => {
+            let Event::Submit { payer, payee, amount, nonce, .. } = parsed(req.clone())? else { unreachable!() };
+            if signer != payer {
+                return Err("only the payer can sign a transfer".into());
+            }
+            Ok((engine::pay_msg(c, payer, payee, amount, nonce), Shape::Submit { payer, payee, amount, nonce }))
+        }
+        "cancel" => {
+            let Event::Cancel { id, .. } = parsed(req.clone())? else { unreachable!() };
+            Ok((engine::cancel_msg(c, id), Shape::Cancel { id }))
+        }
+        "tick" => {
+            let Event::Tick { time, .. } = parsed(req.clone())? else { unreachable!() };
+            if signer != c.clock_key {
+                return Err("only the clock key can sign a tick".into());
+            }
+            Ok((engine::tick_msg(c, time), Shape::Tick { time }))
+        }
+        "advise" => {
+            if c.max_advice == 0 || signer != c.advisor_key {
+                return Err("only the deployment's advisor key can sign advice".into());
+            }
+            let (key, extra, epoch) = (num(req, "account")?, num(req, "extra")?, num(req, "epoch")?);
+            Ok((engine::advise_msg(c, key, extra, epoch), Shape::Advise { key, extra }))
+        }
+        "approve-freeze" | "approve-release" => {
+            if !c.approvers.contains(&signer) {
+                return Err(format!("id {signer} is not a configured approver"));
+            }
+            let (account, epoch) = (num(req, "account")?, num(req, "epoch")?);
+            let msg = if t == "approve-freeze" { engine::freeze_msg(c, account, epoch) } else { engine::rel_msg(c, account, epoch) };
+            Ok((msg, Shape::Approval { approver: signer }))
+        }
+        other => Err(format!("unknown request type {other}")),
+    }
+}
+
+fn assemble(shape: Shape, sig: Sig) -> Value {
+    match shape {
+        Shape::Submit { payer, payee, amount, nonce } => event_to_json(&Event::Submit { payer, payee, amount, nonce, sig }),
+        Shape::Cancel { id } => event_to_json(&Event::Cancel { id, sig }),
+        Shape::Tick { time } => event_to_json(&Event::Tick { time, sig }),
+        Shape::Advise { key, extra } => event_to_json(&Event::Advise { key, extra, sig }),
+        Shape::Approval { approver } => json!({ "approver": approver.to_string(), "sig": sig.to_hex() }),
+    }
+}
+
+/// Sign with an Ed25519 seed, refusing unless the seed is the key the deployment lists for `signer`.
+///   {seed, signer, request} → event or approval
 #[no_mangle]
 pub extern "C" fn zv_sign(ptr: *const u8, len: usize) -> i32 {
     finish((|| {
         let v = input(ptr, len)?;
         let key = seed_key(&v)?;
         let signer = num(&v, "signer")?;
-        let req = v.get("request").ok_or("missing request")?;
-        let t = req.get("t").and_then(|x| x.as_str()).ok_or("request needs t")?;
         with_dep(|l| {
             match l.auth.keys.get(&signer) {
-                Some(pk) if *pk == key.verifying_key() => {}
+                Some(PublicKey::Ed25519(pk)) if *pk == key.verifying_key() => {}
+                Some(PublicKey::Eth(_)) => return Err(format!("id {signer} signs with an Ethereum wallet, not a seed")),
                 Some(_) => return Err(format!("this key is not the one the deployment lists for id {signer}")),
                 None => return Err(format!("id {signer} is not in the deployment")),
             }
-            let c = &l.cfg;
-            let zero = "0".repeat(128);
-            let with_dummy = |mut r: Value| {
-                r["sig"] = json!(zero);
-                event_from_json(&r)
+            let (msg, shape) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
+            Ok(assemble(shape, sign(&key, &msg)))
+        })
+    })())
+}
+
+/// For wallets, step 1: the EIP-712 typed data to pass to `eth_signTypedData_v4`, and the address
+/// that must sign it.   {signer, request} → {typedData, address}
+#[no_mangle]
+pub extern "C" fn zv_typed_data(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let signer = num(&v, "signer")?;
+        with_dep(|l| {
+            let Some(PublicKey::Eth(addr)) = l.auth.keys.get(&signer) else {
+                return Err(format!("id {signer} does not sign with an Ethereum wallet"));
             };
-            match t {
-                "submit" => {
-                    let Event::Submit { payer, payee, amount, nonce, .. } = with_dummy(req.clone())? else { unreachable!() };
-                    if signer != payer {
-                        return Err("only the payer can sign a transfer".into());
-                    }
-                    let sig = sign(&key, &engine::pay_msg(c, payer, payee, amount, nonce));
-                    Ok(event_to_json(&Event::Submit { payer, payee, amount, nonce, sig }))
-                }
-                "cancel" => {
-                    let Event::Cancel { id, .. } = with_dummy(req.clone())? else { unreachable!() };
-                    Ok(event_to_json(&Event::Cancel { id, sig: sign(&key, &engine::cancel_msg(c, id)) }))
-                }
-                "tick" => {
-                    let Event::Tick { time, .. } = with_dummy(req.clone())? else { unreachable!() };
-                    if signer != c.clock_key {
-                        return Err("only the clock key can sign a tick".into());
-                    }
-                    Ok(event_to_json(&Event::Tick { time, sig: sign(&key, &engine::tick_msg(c, time)) }))
-                }
-                "approve-freeze" | "approve-release" => {
-                    if !c.approvers.contains(&signer) {
-                        return Err(format!("id {signer} is not a configured approver"));
-                    }
-                    let (account, epoch) = (num(req, "account")?, num(req, "epoch")?);
-                    let msg = if t == "approve-freeze" { engine::freeze_msg(c, account, epoch) } else { engine::rel_msg(c, account, epoch) };
-                    Ok(json!({ "approver": signer.to_string(), "sig": hex::encode(sign(&key, &msg).0) }))
-                }
-                other => Err(format!("unknown request type {other}")),
+            let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
+            Ok(json!({ "typedData": eip712::typed_data(&msg).ok_or("no typed form")?, "address": format!("0x{}", eip712::checksum(addr)) }))
+        })
+    })())
+}
+
+/// For wallets, step 2: attach the wallet's signature. Refused unless it really is `signer`'s
+/// wallet signing exactly this request, so nothing wrong is ever sent.
+///   {signer, request, sig} → event or approval
+#[no_mangle]
+pub extern "C" fn zv_attach(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let signer = num(&v, "signer")?;
+        let sig = Sig::from_hex(v.get("sig").and_then(|x| x.as_str()).ok_or("missing sig")?)?;
+        with_dep(|l| {
+            let (msg, shape) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
+            if !l.auth.verify(signer, &msg, &sig) {
+                return Err(format!("the wallet signature is not from id {signer}'s address for this exact request"));
             }
+            Ok(assemble(shape, sig))
         })
     })())
 }
@@ -188,6 +260,10 @@ pub extern "C" fn zv_verify(ptr: *const u8, len: usize) -> i32 {
                     json!({ "valid": ok(*payer, &engine::pay_msg(c, *payer, *payee, *amount, *nonce), sig), "signer": payer.to_string() })
                 }
                 Event::Tick { time, sig } => json!({ "valid": ok(c.clock_key, &engine::tick_msg(c, *time), sig) }),
+                Event::Advise { key, extra, sig } => {
+                    let epoch = num(&v, "epoch")?;
+                    json!({ "valid": c.max_advice > 0 && ok(c.advisor_key, &engine::advise_msg(c, *key, *extra, epoch), sig) })
+                }
                 Event::Settle { .. } => json!({ "valid": true, "note": "settle is unsigned by design: anyone may trigger it" }),
                 Event::Cancel { id, sig } => {
                     let payer = num(&v, "payer")?;

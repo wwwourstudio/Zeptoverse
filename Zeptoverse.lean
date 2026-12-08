@@ -73,11 +73,15 @@ structure Config where
   maxQueued : Nat
   windowLen : Nat                  -- how far back velocity looks
   freezeLen : Nat                  -- how long a one-approver freeze lasts
+  advisorKey : Nat                 -- the risk advisor (a model's signing key): it can only delay
+  maxAdvice : Nat                  -- the longest delay one piece of advice can impose (0 = no advisor)
 
-/-- Fingerprint of the whole configuration; every signed message carries it. -/
+/-- Fingerprint of the whole configuration; every signed message carries it. A deployment with no
+advisor (`maxAdvice = 0`) hashes exactly as before advice existed. -/
 def configHash (c : Config) : Nat :=
   hashList ([c.salt, c.accounts.length] ++ c.accounts ++ [c.approvers.length] ++ c.approvers ++
-            [c.clockKey, c.maxQueued, c.windowLen, c.freezeLen])
+            [c.clockKey, c.maxQueued, c.windowLen, c.freezeLen] ++
+            (if c.maxAdvice = 0 then [] else [c.advisorKey, c.maxAdvice]))
 
 /-- **A valid configuration can always release:** if every approver signs, two different ones did. -/
 theorem config_can_release (c : Config) : twoApprove c.approvers c.approvers = true := by
@@ -114,6 +118,8 @@ structure State (S : Type) where
   tempFrozen : List (Nat × Nat)      -- one-approver freezes: (key, until)
   tempUsed : List Nat                -- keys that already had their one single-approver freeze
   captures : Nat → Nat               -- freeze count per key
+  pausedUntil : Nat → Nat            -- advice: the key's transfers may not settle before this time
+  adviceUsed : List Nat              -- keys that already had their one piece of advice this epoch
 
 inductive Event (S : Type)
   | submit (payer payee amount nonce : Nat) (sig : S)
@@ -122,6 +128,7 @@ inductive Event (S : Type)
   | freeze (key : Nat) (approvals : List (Nat × S))
   | release (key : Nat) (approvals : List (Nat × S))
   | tick (newNow : Nat) (sig : S)
+  | advise (key extra : Nat) (sig : S)
 
 /-! ## Signed messages: every one carries the configuration fingerprint -/
 
@@ -130,6 +137,7 @@ def cancelMsg (c : Config) (id : Nat) : List Nat := [2, configHash c, id]
 def freezeMsg (c : Config) (k n : Nat) : List Nat := [3, configHash c, k, n]
 def relMsg (c : Config) (k n : Nat) : List Nat := [4, configHash c, k, n]
 def tickMsg (c : Config) (t : Nat) : List Nat := [5, configHash c, t]
+def adviseMsg (c : Config) (k d n : Nat) : List Nat := [6, configHash c, k, d, n]
 
 /-- **Every signed message is bound to one configuration.** -/
 theorem pay_binds_config (c c' : Config) (p q a n : Nat) (h : payMsg c p q a n = payMsg c' p q a n) :
@@ -180,7 +188,8 @@ def submitOK {S : Type} (A : AuthScheme S) (s : State S) (payer payee amount non
 def isOldest {S : Type} (s : State S) (e : Entry S) : Bool := s.queue.all fun x => x.payer != e.payer || decide (e.id ≤ x.id)
 
 def settleOK {S : Type} (s : State S) (e : Entry S) : Bool :=
-  decide (e.submittedAt + e.hold ≤ s.now) && !isFrozen s e.payer && decide (e.amount ≤ s.bal e.payer) && isOldest s e
+  decide (e.submittedAt + e.hold ≤ s.now) && !isFrozen s e.payer && decide (e.amount ≤ s.bal e.payer) && isOldest s e &&
+  decide (s.pausedUntil e.payer ≤ s.now)
 
 def newEntry {S : Type} (s : State S) (payer payee amount nonce : Nat) (sig : S) : Entry S :=
   ⟨s.nextId, payer, payee, amount, nonce, sig, s.now, holdOf s payer amount⟩
@@ -224,12 +233,18 @@ def step {S : Type} (A : AuthScheme S) (s : State S) : Event S → State S
   | .release k approvals =>
     if twoApprove s.cfg.approvers (verifiedBy A (relMsg s.cfg k (s.captures k)) approvals) then
       { s with frozen := s.frozen.filter (· != k), tempFrozen := s.tempFrozen.filter (·.1 != k),
-               tempUsed := s.tempUsed.filter (· != k), captures := upd s.captures k (s.captures k + 1) }
+               tempUsed := s.tempUsed.filter (· != k), captures := upd s.captures k (s.captures k + 1),
+               pausedUntil := upd s.pausedUntil k 0, adviceUsed := s.adviceUsed.filter (· != k) }
     else s
   | .tick t sig =>
     if decide (s.now < t) && A.verify s.cfg.clockKey (tickMsg s.cfg t) sig then
       { s with now := t, recent := s.recent.filter (fun r => decide (t < r.2.2 + s.cfg.windowLen)),
                tempFrozen := s.tempFrozen.filter (fun x => decide (t < x.2)) }
+    else s
+  | .advise k d sig =>
+    if s.cfg.accounts.contains k && decide (0 < d) && decide (d ≤ s.cfg.maxAdvice) && !s.adviceUsed.contains k &&
+        A.verify s.cfg.advisorKey (adviseMsg s.cfg k d (s.captures k)) sig then
+      { s with pausedUntil := upd s.pausedUntil k (s.now + d), adviceUsed := k :: s.adviceUsed }
     else s
 
 def run {S : Type} (A : AuthScheme S) : State S → List (Event S) → State S
@@ -237,7 +252,7 @@ def run {S : Type} (A : AuthScheme S) : State S → List (Event S) → State S
   | s, e :: es => run A (step A s e) es
 
 def genesis {S : Type} (cfg : Config) (bal : Nat → Nat) : State S :=
-  ⟨cfg, 0, bal, total cfg.accounts bal, 0, fun _ => 0, [], [], [], [], [], [], [], fun _ => 0⟩
+  ⟨cfg, 0, bal, total cfg.accounts bal, 0, fun _ => 0, [], [], [], [], [], [], [], fun _ => 0, fun _ => 0, []⟩
 
 /-! ## Ledger arithmetic -/
 
@@ -498,7 +513,7 @@ theorem inv_settle (id : Nat) : Inv A (step A s (.settle id)) := by
     by_cases hok : settleOK s e = true
     · simp only [hok, ↓reduceIte]
       simp only [settleOK, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hok
-      obtain ⟨⟨⟨haged, _⟩, hamt⟩, _⟩ := hok
+      obtain ⟨⟨⟨⟨haged, _⟩, hamt⟩, _⟩, _⟩ := hok
       obtain ⟨hne, hp, hq⟩ := h.qwf e he
       have hsub : ∀ x, x ∈ entries { s with
           bal := upd (upd s.bal e.payer (s.bal e.payer - e.amount)) e.payee (s.bal e.payee + e.amount),
@@ -577,6 +592,12 @@ theorem inv_tick (t : Nat) (sig : S) : Inv A (step A s (.tick t sig)) := by
   · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl
   · exact h
 
+theorem inv_advise (k d : Nat) (sig : S) : Inv A (step A s (.advise k d sig)) := by
+  simp only [step]
+  split
+  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl
+  · exact h
+
 /-- **Every event preserves the invariant.** -/
 theorem inv_step (e : Event S) : Inv A (step A s e) := by
   cases e with
@@ -586,6 +607,7 @@ theorem inv_step (e : Event S) : Inv A (step A s e) := by
   | freeze k approvals => exact inv_freeze A s h k approvals
   | release k approvals => exact inv_release A s h k approvals
   | tick t sig => exact inv_tick A s h t sig
+  | advise k d sig => exact inv_advise A s h k d sig
 
 end Preserve
 
@@ -663,7 +685,8 @@ theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat)
     (hd : (step A s e).bal k < s.bal k) :
     ∃ x ∈ s.queue, x.payer = k ∧ x.amount ≤ s.bal k ∧ (step A s e).bal k = s.bal k - x.amount ∧
       A.verify k (payMsg s.cfg k x.payee x.amount x.nonce) x.sig = true ∧
-      x.submittedAt + x.hold ≤ s.now ∧ x.id ∉ s.cancelled ∧ isFrozen s k = false ∧ isOldest s x = true := by
+      x.submittedAt + x.hold ≤ s.now ∧ x.id ∉ s.cancelled ∧ isFrozen s k = false ∧ isOldest s x = true ∧
+      s.pausedUntil k ≤ s.now := by
   cases e with
   | settle id =>
     simp only [step] at hd ⊢
@@ -676,11 +699,11 @@ theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat)
       · simp only [hok, ↓reduceIte] at hd ⊢
         have hok' := hok
         simp only [settleOK, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hok'
-        obtain ⟨⟨⟨haged, hnf⟩, hamt⟩, hold⟩ := hok'
+        obtain ⟨⟨⟨⟨haged, hnf⟩, hamt⟩, hold⟩, hpause⟩ := hok'
         obtain ⟨hne, _, _⟩ := h.qwf x hx
         by_cases hkp : k = x.payer
         · subst hkp
-          refine ⟨x, hx, rfl, hamt, ?_, h.qauth x hx, haged, h.qNotCancelled x hx, hnf, hold⟩
+          refine ⟨x, hx, rfl, hamt, ?_, h.qauth x hx, haged, h.qNotCancelled x hx, hnf, hold, hpause⟩
           simp [upd, hne]
         · exfalso
           by_cases hkq : k = x.payee
@@ -696,16 +719,18 @@ theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat)
   | freeze => simp only [step] at hd; (repeat' split at hd) <;> simp at hd
   | release => simp only [step] at hd; split at hd <;> simp at hd
   | tick => simp only [step] at hd; split at hd <;> simp at hd
+  | advise => simp only [step] at hd; split at hd <;> simp at hd
 
 theorem debit_only_by_owner_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, t.2.2.bal k < t.1.bal k →
       ∃ x ∈ t.1.queue, x.payer = k ∧ x.amount ≤ t.1.bal k ∧ t.2.2.bal k = t.1.bal k - x.amount ∧
         A.verify k (payMsg t.1.cfg k x.payee x.amount x.nonce) x.sig = true ∧
         x.submittedAt + x.hold ≤ t.1.now ∧ x.id ∉ t.1.cancelled ∧ isFrozen t.1 k = false ∧
-        isOldest t.1 x = true :=
+        isOldest t.1 x = true ∧ t.1.pausedUntil k ≤ t.1.now :=
   every_transition A (fun a _ b => ∀ k, b.bal k < a.bal k → ∃ x ∈ a.queue, x.payer = k ∧ x.amount ≤ a.bal k ∧
       b.bal k = a.bal k - x.amount ∧ A.verify k (payMsg a.cfg k x.payee x.amount x.nonce) x.sig = true ∧
-      x.submittedAt + x.hold ≤ a.now ∧ x.id ∉ a.cancelled ∧ isFrozen a k = false ∧ isOldest a x = true)
+      x.submittedAt + x.hold ≤ a.now ∧ x.id ∉ a.cancelled ∧ isFrozen a k = false ∧ isOldest a x = true ∧
+      a.pausedUntil k ≤ a.now)
     (fun s e h k hd => debit_only_by_owner A s h e k hd) _ (inv_genesis A cfg bal0) es
 
 /-- **3. Every settled transfer was signed by its payer, waited out its hold, and was never
@@ -729,7 +754,7 @@ theorem freeze_freezes (s : State S) (h : Inv A s) (e : Event S) (k : Nat) (hk :
     s.bal k ≤ (step A s e).bal k := by
   apply Nat.le_of_not_lt
   intro hlt
-  obtain ⟨_, _, _, _, _, _, _, _, hnf, _⟩ := debit_only_by_owner A s h e k hlt
+  obtain ⟨_, _, _, _, _, _, _, _, hnf, _, _⟩ := debit_only_by_owner A s h e k hlt
   rw [hk] at hnf; exact Bool.noConfusion hnf
 
 theorem freeze_freezes_always (es : List (Event S)) :
@@ -768,6 +793,7 @@ theorem release_needs_two_approvers (s : State S) (e : Event S) (k : Nat) (hk : 
     exfalso; apply hout; simp only [step]
     (repeat' split) <;> simp [hk]
   | tick => exfalso; apply hout; simp only [step]; split <;> simp [hk]
+  | advise => exfalso; apply hout; simp only [step]; split <;> simp [hk]
 
 /-- **5b. Only two configured approvers can impose a lasting freeze.** One approver alone can
 freeze a key only temporarily (`freezeLen`), so a single stolen approver key can't lock an
@@ -805,6 +831,7 @@ theorem lasting_freeze_needs_two (s : State S) (e : Event S) (k : Nat) (hk : k �
     · exact (List.mem_filter.1 hin).1
     · exact hin
   | tick => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa using hin
+  | advise => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa using hin
 
 theorem release_needs_two_approvers_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k ∈ t.1.frozen, k ∉ t.2.2.frozen →
@@ -875,6 +902,7 @@ theorem one_temp_freeze_per_key (s : State S) (e : Event S) (k : Nat) (hk : k �
     split at hx
     · exact (List.mem_filter.1 hx).1
     · exact hx
+  | advise => simp only [step] at hx; split at hx <;> exact hx
 
 /-- **6. Nothing replays.** No two transfers — queued or settled, after any sequence — share a
 payer and nonce. -/
@@ -910,6 +938,7 @@ theorem clock_only_by_clock_key (s : State S) (e : Event S) (hne : (step A s e).
   | settle => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
   | freeze => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
   | release => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
+  | advise => exfalso; apply hne; simp only [step]; split <;> rfl
 
 theorem clock_only_by_clock_key_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.2.2.now ≠ t.1.now →
@@ -928,13 +957,14 @@ theorem always_solvent (es : List (Event S)) (p : Nat) :
   (inv_run A _ (inv_genesis A cfg bal0) es).solvent p
 
 /-- **9. Honest transfers can't be starved.** In any reachable state, a payer's oldest queued
-transfer that has waited out its hold and isn't frozen settles — the funds are guaranteed to be
+transfer that has waited out its hold and isn't frozen or paused settles — the funds are guaranteed to be
 there. -/
 theorem oldest_funded_settles (s : State S) (h : Inv A s) (e : Entry S) (he : e ∈ s.queue)
-    (hold : isOldest s e = true) (haged : e.submittedAt + e.hold ≤ s.now) (hnf : isFrozen s e.payer = false) :
+    (hold : isOldest s e = true) (haged : e.submittedAt + e.hold ≤ s.now) (hnf : isFrozen s e.payer = false)
+    (hpause : s.pausedUntil e.payer ≤ s.now) :
     (step A s (.settle e.id)).settled = (e, s.now) :: s.settled := by
   have hamt : e.amount ≤ s.bal e.payer := Nat.le_trans (amount_le_qsum _ e he) (h.solvent _)
-  have hok : settleOK s e = true := by simp [settleOK, haged, hnf, hamt, hold]
+  have hok : settleOK s e = true := by simp [settleOK, haged, hnf, hamt, hold, hpause]
   have hsome : (s.queue.find? (·.id == e.id)).isSome := List.find?_isSome.2 ⟨e, he, by simp⟩
   cases hf : s.queue.find? (·.id == e.id) with
   | none => simp [hf] at hsome
@@ -948,6 +978,89 @@ theorem oldest_funded_settles (s : State S) (h : Inv A s) (e : Entry S) (he : e 
 shorten the wait: the hold covers recent outflow + queued + this transfer. -/
 theorem hold_counts_recent (s : State S) (p amt : Nat) :
     holdFor (recentOut s p + queuedBy s p + amt) ≤ holdOf s p amt := Nat.le_max_left _ _
+
+/-- **11. Advice only delays.** An `advise` event moves no money, queues and cancels nothing,
+freezes nobody and leaves time alone: the only thing it can do is pause settling. -/
+theorem advice_only_delays (s : State S) (k d : Nat) (sig : S) :
+    let s' := step A s (.advise k d sig)
+    s'.bal = s.bal ∧ s'.queue = s.queue ∧ s'.settled = s.settled ∧ s'.cancelled = s.cancelled ∧
+      s'.frozen = s.frozen ∧ s'.tempFrozen = s.tempFrozen ∧ s'.now = s.now ∧ s'.lastNonce = s.lastNonce := by
+  simp only [step]
+  split <;> simp
+
+/-- **12. Only the advisor pauses, and only within its cap; only two approvers un-pause.** If an
+event changes when a key may next settle, it is either signed advice — 0 < d ≤ maxAdvice, the
+first this epoch, over the key's current epoch — setting the pause to exactly `now + d`, or a
+two-approver release lifting it entirely. -/
+theorem pause_only_by_advisor_or_release (s : State S) (e : Event S) (k : Nat)
+    (hne : (step A s e).pausedUntil k ≠ s.pausedUntil k) :
+    (∃ d sig, e = .advise k d sig ∧ 0 < d ∧ d ≤ s.cfg.maxAdvice ∧ k ∉ s.adviceUsed ∧
+        A.verify s.cfg.advisorKey (adviseMsg s.cfg k d (s.captures k)) sig = true ∧
+        (step A s e).pausedUntil k = s.now + d) ∨
+    (∃ approvals, e = .release k approvals ∧
+        twoApprove s.cfg.approvers (verifiedBy A (relMsg s.cfg k (s.captures k)) approvals) = true ∧
+        (step A s e).pausedUntil k = 0) := by
+  cases e with
+  | advise k' d sig =>
+    by_cases hok : (s.cfg.accounts.contains k' && decide (0 < d) && decide (d ≤ s.cfg.maxAdvice) &&
+        !s.adviceUsed.contains k' && A.verify s.cfg.advisorKey (adviseMsg s.cfg k' d (s.captures k')) sig) = true
+    · have hs : step A s (.advise k' d sig) =
+          { s with pausedUntil := upd s.pausedUntil k' (s.now + d), adviceUsed := k' :: s.adviceUsed } := by
+        simp only [step, hok, ↓reduceIte]
+      rw [hs] at hne ⊢
+      by_cases hkk : k' = k
+      · subst hkk
+        have h' := hok
+        simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h'
+        obtain ⟨⟨⟨⟨_, hd0⟩, hdm⟩, hused⟩, hv⟩ := h'
+        refine Or.inl ⟨d, sig, rfl, hd0, hdm, ?_, hv, by simp [upd]⟩
+        intro hm
+        rw [List.contains_iff_mem.2 hm] at hused
+        exact Bool.noConfusion hused
+      · exfalso; apply hne; simp [upd, Ne.symm hkk]
+    · exfalso; apply hne; simp only [step, hok]; rfl
+  | release k' approvals =>
+    by_cases hok : twoApprove s.cfg.approvers (verifiedBy A (relMsg s.cfg k' (s.captures k')) approvals) = true
+    · have hs : step A s (.release k' approvals) =
+          { s with frozen := s.frozen.filter (· != k'), tempFrozen := s.tempFrozen.filter (·.1 != k'),
+                   tempUsed := s.tempUsed.filter (· != k'), captures := upd s.captures k' (s.captures k' + 1),
+                   pausedUntil := upd s.pausedUntil k' 0, adviceUsed := s.adviceUsed.filter (· != k') } := by
+        simp only [step, hok, ↓reduceIte]
+      rw [hs] at hne ⊢
+      by_cases hkk : k' = k
+      · subst hkk; exact Or.inr ⟨approvals, rfl, hok, by simp [upd]⟩
+      · exfalso; apply hne; simp [upd, Ne.symm hkk]
+    · exfalso; apply hne; simp only [step, hok]; rfl
+  | submit => exfalso; apply hne; simp only [step]; split <;> rfl
+  | cancel => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
+  | settle => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
+  | freeze => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
+  | tick => exfalso; apply hne; simp only [step]; split <;> rfl
+
+theorem pause_only_by_advisor_or_release_always (es : List (Event S)) :
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, t.2.2.pausedUntil k ≠ t.1.pausedUntil k →
+      (∃ d sig, t.2.1 = .advise k d sig ∧ 0 < d ∧ d ≤ cfg.maxAdvice ∧ k ∉ t.1.adviceUsed ∧
+          A.verify cfg.advisorKey (adviseMsg cfg k d (t.1.captures k)) sig = true ∧
+          t.2.2.pausedUntil k = t.1.now + d) ∨
+      (∃ approvals, t.2.1 = .release k approvals ∧
+          twoApprove cfg.approvers (verifiedBy A (relMsg cfg k (t.1.captures k)) approvals) = true ∧
+          t.2.2.pausedUntil k = 0) := by
+  have hstep : ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.2.2 = step A t.1 t.2.1 :=
+    every_transition A (fun a e b => b = step A a e) (fun _ _ _ => rfl) _ (inv_genesis A cfg bal0) es
+  intro t ht k hne
+  have hc := transitions_cfg A _ es t ht
+  have hs := hstep t ht
+  rw [hs] at hne ⊢
+  rcases pause_only_by_advisor_or_release A t.1 t.2.1 k hne with ⟨d, sig, he, h0, hm, hu, hv, hp⟩ | ⟨ap, he, hok, hp⟩
+  · rw [hc] at hm hv; exact Or.inl ⟨d, sig, he, h0, hm, hu, hv, hp⟩
+  · rw [hc] at hok; exact Or.inr ⟨ap, he, hok, hp⟩
+
+/-- **13. One piece of advice per key per epoch.** Once a key has been advised, more advice
+changes nothing until two approvers release it — so the advisor can't keep extending a pause:
+it delays a key's transfers by at most `maxAdvice`, once. -/
+theorem one_advice_per_epoch (s : State S) (k d : Nat) (sig : S) (hk : k ∈ s.adviceUsed) :
+    step A s (.advise k d sig) = s := by
+  simp [step, hk]
 
 end Guarantees
 
@@ -991,10 +1104,12 @@ def mallory : Nat := 666
 def carol : Nat := 777
 def clock : Nat := 9000
 
-def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300⟩
+def advisor : Nat := 8000
+
+def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50⟩
 
 /-- The same deployment with a different salt: a different fingerprint. -/
-def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300⟩
+def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50⟩
 
 def bal0 : Nat → Nat := fun k => if k = alice ∨ k = mallory then 1000000000 else 0
 
@@ -1017,11 +1132,14 @@ def releaseBy (signers : List Nat) (k n : Nat) : Event Sig :=
 /-- The clock service, signing the new time with the clock key. -/
 def at' (t : Nat) : Event Sig := .tick t (sign clock (tickMsg demoCfg t))
 
+/-- Advice from the risk advisor's key (or whoever `signer` is) at the key's epoch `n`. -/
+def adviseBy (signer k d n : Nat) : Event Sig := .advise k d (sign signer (adviseMsg demoCfg k d n))
+
 def go (es : List (Event Sig)) : State Sig := run demoAuth g0 es
 
 /-! ## The attacks, rerun against Zeptoverse
 
-Every attack from six red-team rounds. Each is a real sequence of events; each test passes only
+Every attack from seven red-team rounds. Each is a real sequence of events; each test passes only
 if the attack fails. Times are absolute and signed by the clock key; 200 outlasts any hold (max 102). -/
 
 def attackTests : List (String × Bool) :=
@@ -1144,7 +1262,32 @@ def attackTests : List (String × Bool) :=
    ("6.B history doesn't slow the door: velocity keeps only the window, replay checks are O(1)",
       let s := go [pay alice bob 1000 1, pay alice bob 1000 2, at' 200, .settle 0, .settle 1, at' 300,
                    pay alice bob 1000 3, pay alice bob 1000 2, at' 2000]
-      s.recent.isEmpty && s.settled.length == 2 && s.queue.length == 1 && s.lastNonce alice == 3)]
+      s.recent.isEmpty && s.settled.length == 2 && s.queue.length == 1 && s.lastNonce alice == 3),
+   -- Round 7: the risk advisor (a neural net's signing key) — it may only delay
+   ("7.A advice pauses settling, exactly until now + d",
+      let s := go [pay alice bob 1000 1, adviseBy advisor alice 50 0, .settle 0]
+      let s2 := run demoAuth s [at' 49, .settle 0]
+      let s3 := run demoAuth s2 [at' 50, .settle 0]
+      s.bal bob == 0 && s2.bal bob == 0 && s3.bal bob == 1000),
+   ("7.B advice is capped and must be real: over the cap, zero, the wrong key, another deployment — all refused",
+      (go [adviseBy advisor alice 51 0]).pausedUntil alice == 0 &&
+      (go [adviseBy advisor alice 0 0]).adviceUsed.isEmpty &&
+      (go [adviseBy mallory alice 50 0]).pausedUntil alice == 0 &&
+      (go [.advise alice 50 (sign advisor (adviseMsg otherCfg alice 50 0))]).pausedUntil alice == 0),
+   ("7.C the advisor can't keep extending a pause: one piece of advice per key per epoch",
+      let s := go [adviseBy advisor alice 50 0, at' 49, adviseBy advisor alice 50 0, adviseBy advisor alice 10 0]
+      s.pausedUntil alice == 50),
+   ("7.D two approvers lift a pause at once, and old advice signatures die with the epoch",
+      let s := go [pay alice bob 1000 1, adviseBy advisor alice 50 0, releaseBy [1, 2] alice 0, .settle 0]
+      let s2 := run demoAuth s [adviseBy advisor alice 50 0]
+      s.bal bob == 1000 && s2.pausedUntil alice == 0 && (run demoAuth s [adviseBy advisor alice 50 1]).pausedUntil alice == 50),
+   ("7.E advice moves nothing: the paused key still receives money and can still queue",
+      let s := go [adviseBy advisor alice 50 0, pay mallory alice 700 1, .settle 0, pay alice bob 5 1]
+      s.bal alice == 1000000700 && s.queue.length == 1 && !isFrozen s alice),
+   ("7.F a stolen advisor key can't steal or freeze: it only delays, once, by at most 50 ticks",
+      let s := go [pay alice mallory 1000 1, adviseBy advisor alice 50 0, adviseBy advisor bob 50 0,
+                   adviseBy advisor mallory 50 0, at' 50, .settle 0]
+      s.bal mallory == 1000001000 && s.frozen.isEmpty && s.tempFrozen.isEmpty)]
 
 def attackTestsOK : Bool := attackTests.all (·.2)
 
@@ -1167,12 +1310,15 @@ def stormEvent (r : UInt64) (s : State Sig) : Event Sig :=
   | 10 => freezeBy ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
   | 11 => releaseBy ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
   | 12 => .tick (s.now + 500) (sign mallory (tickMsg demoCfg (s.now + 500)))
+  | 13 => adviseBy ([advisor, advisor, mallory].getD ((n / 59) % 3) 0) (pick 31) ((n / 53) % 70) (s.captures (pick 31))
   | _ => at' (s.now + (n / 41) % 60 + 1)
 
 def stepOK (a b : State Sig) : Bool :=
   total demoCfg.accounts b.bal == total demoCfg.accounts bal0 &&
   demoCfg.accounts.all (fun p => decide (queuedBy b p ≤ b.bal p)) &&
-  demoCfg.accounts.all (fun p => !isFrozen a p || decide (a.bal p ≤ b.bal p))
+  demoCfg.accounts.all (fun p => !isFrozen a p || decide (a.bal p ≤ b.bal p)) &&
+  demoCfg.accounts.all (fun p => decide (a.pausedUntil p ≤ a.now) || decide (a.bal p ≤ b.bal p)) &&
+  demoCfg.accounts.all (fun p => decide (b.pausedUntil p ≤ b.now + demoCfg.maxAdvice))
 
 def storm (seed : UInt64) (len : Nat) : Bool := Id.run do
   let mut r := seed
@@ -1192,7 +1338,7 @@ open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let failing := attackTests.filter (!·.2)
   if failing.isEmpty && stormsOK 300 200 then
-    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from six red-team rounds fails; 300 random storms × 200 events, no violation."
+    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from seven red-team rounds fails; 300 random storms × 200 events, no violation."
   else
     throwError m!"🚨 ATTACK TESTS FAILED — everything fails:\n{failing.map (·.1)}"
 

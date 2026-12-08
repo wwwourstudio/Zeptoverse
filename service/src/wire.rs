@@ -18,9 +18,7 @@ pub fn num(v: &Value, field: &str) -> Result<N, String> {
 }
 
 fn sig(v: &Value) -> Result<Sig, String> {
-    let s = v.as_str().ok_or("sig must be a hex string")?;
-    let b = hex::decode(s).map_err(|_| "sig must be hex")?;
-    Ok(Sig(b.try_into().map_err(|_| "sig must be 64 bytes")?))
+    Sig::from_hex(v.as_str().ok_or("sig must be a hex string")?)
 }
 
 fn approvals(v: &Value) -> Result<Vec<(N, Sig)>, String> {
@@ -40,6 +38,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("freeze", &["t", "key", "approvals"]),
     ("release", &["t", "key", "approvals"]),
     ("tick", &["t", "time", "sig"]),
+    ("advise", &["t", "key", "extra", "sig"]),
 ];
 
 pub fn event_from_json(v: &Value) -> Result<Event<Sig>, String> {
@@ -62,6 +61,7 @@ pub fn event_from_json(v: &Value) -> Result<Event<Sig>, String> {
         "settle" => Event::Settle { id: num(v, "id")? },
         "freeze" => Event::Freeze { key: num(v, "key")?, approvals: approvals(v)? },
         "release" => Event::Release { key: num(v, "key")?, approvals: approvals(v)? },
+        "advise" => Event::Advise { key: num(v, "key")?, extra: num(v, "extra")?, sig: sig(g("sig")?)? },
         _ => Event::Tick { time: num(v, "time")?, sig: sig(g("sig")?)? },
     })
 }
@@ -70,7 +70,7 @@ fn s(n: N) -> String {
     n.to_string()
 }
 fn h(x: &Sig) -> String {
-    hex::encode(x.0)
+    x.to_hex()
 }
 fn apps(a: &[(N, Sig)]) -> Vec<Value> {
     a.iter().map(|(id, x)| json!({ "approver": s(*id), "sig": h(x) })).collect()
@@ -86,6 +86,7 @@ pub fn event_to_json(e: &Event<Sig>) -> Value {
         Event::Freeze { key, approvals } => json!({ "t": "freeze", "key": s(*key), "approvals": apps(approvals) }),
         Event::Release { key, approvals } => json!({ "t": "release", "key": s(*key), "approvals": apps(approvals) }),
         Event::Tick { time, sig } => json!({ "t": "tick", "time": s(*time), "sig": h(sig) }),
+        Event::Advise { key, extra, sig } => json!({ "t": "advise", "key": s(*key), "extra": s(*extra), "sig": h(sig) }),
     }
 }
 

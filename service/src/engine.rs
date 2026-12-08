@@ -47,6 +47,9 @@ pub struct Config {
     pub max_queued: N,
     pub window_len: N,
     pub freeze_len: N,
+    /// The risk advisor's key: it can only pause settling, by at most `max_advice` (0 = none).
+    pub advisor_key: N,
+    pub max_advice: N,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -65,6 +68,9 @@ impl Config {
         v.push(self.approvers.len() as N);
         v.extend(&self.approvers);
         v.extend([self.clock_key, self.max_queued, self.window_len, self.freeze_len]);
+        if self.max_advice != 0 {
+            v.extend([self.advisor_key, self.max_advice]);
+        }
         v
     }
 
@@ -146,6 +152,8 @@ pub struct State<S> {
     pub temp_frozen: Vec<(N, N)>,
     pub temp_used: Vec<N>,
     pub captures: NatMap,
+    pub paused_until: NatMap,
+    pub advice_used: Vec<N>,
 }
 
 /// Events. The JSON wire format lives in `wire.rs`.
@@ -157,6 +165,7 @@ pub enum Event<S> {
     Freeze { key: N, approvals: Vec<(N, S)> },
     Release { key: N, approvals: Vec<(N, S)> },
     Tick { time: N, sig: S },
+    Advise { key: N, extra: N, sig: S },
 }
 
 /* ---------- Signed messages ---------- */
@@ -175,6 +184,9 @@ pub fn rel_msg(c: &Config, k: N, n: N) -> Vec<N> {
 }
 pub fn tick_msg(c: &Config, t: N) -> Vec<N> {
     vec![5, c.fingerprint, t]
+}
+pub fn advise_msg(c: &Config, k: N, d: N, n: N) -> Vec<N> {
+    vec![6, c.fingerprint, k, d, n]
 }
 
 /* ---------- Exact arithmetic helpers ---------- */
@@ -216,6 +228,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             temp_frozen: vec![],
             temp_used: vec![],
             captures: NatMap::default(),
+            paused_until: NatMap::default(),
+            advice_used: vec![],
         })
     }
 
@@ -305,6 +319,9 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
         if !self.is_oldest(e) {
             return Err("not the payer's oldest queued transfer");
         }
+        if self.paused_until.get(e.payer) > self.now {
+            return Err("paused by the risk advisor until a later time");
+        }
         Ok(())
     }
 
@@ -387,6 +404,20 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.temp_frozen.retain(|x| x.0 != k);
                 self.temp_used.retain(|x| *x != k);
                 self.captures.set(k, self.captures.get(k) + 1);
+                self.paused_until.set(k, 0);
+                self.advice_used.retain(|x| *x != k);
+                true
+            }
+            Event::Advise { key, extra, sig } => {
+                let (k, d) = (*key, *extra);
+                let c = &self.cfg;
+                if !(c.accounts.contains(&k) && 0 < d && d <= c.max_advice && !self.advice_used.contains(&k)
+                    && a.verify(c.advisor_key, &advise_msg(c, k, d, self.captures.get(k)), sig))
+                {
+                    return false;
+                }
+                self.paused_until.set(k, self.now.saturating_add(d));
+                self.advice_used.insert(0, k);
                 true
             }
             Event::Tick { time, sig } => {
@@ -429,6 +460,17 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 }
             }
             Event::Release { .. } => "needs two configured approvers signing the current epoch",
+            Event::Advise { key, extra, .. } => {
+                if !self.cfg.accounts.contains(key) {
+                    "unknown account"
+                } else if *extra == 0 || *extra > self.cfg.max_advice {
+                    "advice must be between 1 and the configured maximum"
+                } else if self.advice_used.contains(key) {
+                    "this account was already advised this epoch (two approvers can release it)"
+                } else {
+                    "advice must be signed by the advisor key over the account's current epoch"
+                }
+            }
             Event::Tick { time, .. } => {
                 if *time <= self.now {
                     "time only moves forward"

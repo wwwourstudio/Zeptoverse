@@ -2,6 +2,7 @@
 //! `journal` makes it durable and tamper-evident.
 #![forbid(unsafe_code)]
 pub mod crypto;
+pub mod eip712;
 pub mod engine;
 #[cfg(feature = "native")]
 pub mod gpujob;

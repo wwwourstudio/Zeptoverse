@@ -39,6 +39,7 @@ fn event(v: &Value) -> Event<DemoSig> {
         "freeze" => Event::Freeze { key: n(&v["key"]), approvals: approvals(&v["approvals"]) },
         "release" => Event::Release { key: n(&v["key"]), approvals: approvals(&v["approvals"]) },
         "tick" => Event::Tick { time: n(&v["time"]), sig: sig(&v["sig"]) },
+        "advise" => Event::Advise { key: n(&v["key"]), extra: n(&v["extra"]), sig: sig(&v["sig"]) },
         t => panic!("unknown event {t}"),
     }
 }
@@ -65,6 +66,7 @@ fn jstate(s: &State<DemoSig>) -> Value {
         "cancelled": st(&s.cancelled), "frozen": st(&s.frozen),
         "tempFrozen": s.temp_frozen.iter().map(|x| json!([x.0.to_string(), x.1.to_string()])).collect::<Vec<_>>(),
         "tempUsed": st(&s.temp_used),
+        "pausedUntil": m(&s.paused_until), "adviceUsed": st(&s.advice_used),
     })
 }
 
@@ -93,6 +95,8 @@ fn rust_matches_lean_on_every_step() {
         max_queued: n(&h["maxQueued"]),
         window_len: n(&h["windowLen"]),
         freeze_len: n(&h["freezeLen"]),
+        advisor_key: n(&h["advisorKey"]),
+        max_advice: n(&h["maxAdvice"]),
         fingerprint: 0,
     };
     cfg.validate().unwrap();

@@ -28,7 +28,7 @@ example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) 
       ∃ x ∈ t.1.queue, x.payer = k ∧ x.amount ≤ t.1.bal k ∧ t.2.2.bal k = t.1.bal k - x.amount ∧
         A.verify k (payMsg t.1.cfg k x.payee x.amount x.nonce) x.sig = true ∧
         x.submittedAt + x.hold ≤ t.1.now ∧ x.id ∉ t.1.cancelled ∧ isFrozen t.1 k = false ∧
-        isOldest t.1 x = true := @debit_only_by_owner_always
+        isOldest t.1 x = true ∧ t.1.pausedUntil k ≤ t.1.now := @debit_only_by_owner_always
 -- 3. every settled transfer was signed, aged and never cancelled
 example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
     ∀ p ∈ (run A (genesis (S := S) cfg bal0) es).settled,
@@ -73,7 +73,26 @@ example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) 
 -- 9. honest transfers can't be starved
 example : ∀ {S : Type} (A : AuthScheme S) (s : State S), Inv A s → ∀ (e : Entry S), e ∈ s.queue →
     isOldest s e = true → e.submittedAt + e.hold ≤ s.now → isFrozen s e.payer = false →
+    s.pausedUntil e.payer ≤ s.now →
     (step A s (.settle e.id)).settled = (e, s.now) :: s.settled := @oldest_funded_settles
+-- 11. advice only delays
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (k d : Nat) (sig : S),
+    let s' := step A s (.advise k d sig)
+    s'.bal = s.bal ∧ s'.queue = s.queue ∧ s'.settled = s.settled ∧ s'.cancelled = s.cancelled ∧
+      s'.frozen = s.frozen ∧ s'.tempFrozen = s.tempFrozen ∧ s'.now = s.now ∧ s'.lastNonce = s.lastNonce :=
+  @advice_only_delays
+-- 12. only the advisor pauses (capped), only two approvers un-pause
+example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, t.2.2.pausedUntil k ≠ t.1.pausedUntil k →
+      (∃ d sig, t.2.1 = .advise k d sig ∧ 0 < d ∧ d ≤ cfg.maxAdvice ∧ k ∉ t.1.adviceUsed ∧
+          A.verify cfg.advisorKey (adviseMsg cfg k d (t.1.captures k)) sig = true ∧
+          t.2.2.pausedUntil k = t.1.now + d) ∨
+      (∃ approvals, t.2.1 = .release k approvals ∧
+          twoApprove cfg.approvers (verifiedBy A (relMsg cfg k (t.1.captures k)) approvals) = true ∧
+          t.2.2.pausedUntil k = 0) := @pause_only_by_advisor_or_release_always
+-- 13. one piece of advice per key per epoch
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (k d : Nat) (sig : S), k ∈ s.adviceUsed →
+    step A s (.advise k d sig) = s := @one_advice_per_epoch
 -- 10. the hold counts recent outflow
 example : ∀ {S : Type} (s : State S) (p amt : Nat),
     holdFor (recentOut s p + queuedBy s p + amt) ≤ holdOf s p amt := @hold_counts_recent
@@ -206,11 +225,36 @@ def auditTests : List (String × Bool) :=
    ("6.B history doesn't slow the door: velocity keeps only the window, replay checks are O(1)",
       let s := go [pay alice bob 1000 1, pay alice bob 1000 2, at' 200, .settle 0, .settle 1, at' 300,
                    pay alice bob 1000 3, pay alice bob 1000 2, at' 2000]
-      s.recent.isEmpty && s.settled.length == 2 && s.queue.length == 1 && s.lastNonce alice == 3)]
+      s.recent.isEmpty && s.settled.length == 2 && s.queue.length == 1 && s.lastNonce alice == 3),
+   -- Round 7: the risk advisor (a neural net's signing key) — it may only delay
+   ("7.A advice pauses settling, exactly until now + d",
+      let s := go [pay alice bob 1000 1, adviseBy advisor alice 50 0, .settle 0]
+      let s2 := run demoAuth s [at' 49, .settle 0]
+      let s3 := run demoAuth s2 [at' 50, .settle 0]
+      s.bal bob == 0 && s2.bal bob == 0 && s3.bal bob == 1000),
+   ("7.B advice is capped and must be real: over the cap, zero, the wrong key, another deployment — all refused",
+      (go [adviseBy advisor alice 51 0]).pausedUntil alice == 0 &&
+      (go [adviseBy advisor alice 0 0]).adviceUsed.isEmpty &&
+      (go [adviseBy mallory alice 50 0]).pausedUntil alice == 0 &&
+      (go [.advise alice 50 (sign advisor (adviseMsg otherCfg alice 50 0))]).pausedUntil alice == 0),
+   ("7.C the advisor can't keep extending a pause: one piece of advice per key per epoch",
+      let s := go [adviseBy advisor alice 50 0, at' 49, adviseBy advisor alice 50 0, adviseBy advisor alice 10 0]
+      s.pausedUntil alice == 50),
+   ("7.D two approvers lift a pause at once, and old advice signatures die with the epoch",
+      let s := go [pay alice bob 1000 1, adviseBy advisor alice 50 0, releaseBy [1, 2] alice 0, .settle 0]
+      let s2 := run demoAuth s [adviseBy advisor alice 50 0]
+      s.bal bob == 1000 && s2.pausedUntil alice == 0 && (run demoAuth s [adviseBy advisor alice 50 1]).pausedUntil alice == 50),
+   ("7.E advice moves nothing: the paused key still receives money and can still queue",
+      let s := go [adviseBy advisor alice 50 0, pay mallory alice 700 1, .settle 0, pay alice bob 5 1]
+      s.bal alice == 1000000700 && s.queue.length == 1 && !isFrozen s alice),
+   ("7.F a stolen advisor key can't steal or freeze: it only delays, once, by at most 50 ticks",
+      let s := go [pay alice mallory 1000 1, adviseBy advisor alice 50 0, adviseBy advisor bob 50 0,
+                   adviseBy advisor mallory 50 0, at' 50, .settle 0]
+      s.bal mallory == 1000001000 && s.frozen.isEmpty && s.tempFrozen.isEmpty)]
 
 end ZeptoverseAudit
 
-def declarationFloor : Nat := 300
+def declarationFloor : Nat := 340
 
 #eval show CommandElabM Unit from do
   let env ← getEnv

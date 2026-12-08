@@ -131,3 +131,24 @@ fn randomly_damaged_logs_never_panic_and_never_replay_a_changed_history() {
         }
     }
 }
+
+
+#[test]
+fn advisor_rules() {
+    let base = || serde_json::to_value(deployment(&key(3), &key(4), &key(8), &key(1))).unwrap();
+    let with = |advisor: Option<serde_json::Value>, max: u64| {
+        let mut v = base();
+        if let Some(a) = advisor { v["advisor"] = a; }
+        v["maxAdvice"] = serde_json::json!(max);
+        serde_json::from_value::<Deployment>(v).unwrap()
+    };
+    let adv = |seed: u8, id: u64| Some(serde_json::json!({"id": id, "key": pk(&key(seed))}));
+    assert!(with(adv(6, 8000), 50).genesis().is_ok());
+    assert!(with(adv(6, 8000), 0).genesis().is_err(), "an advisor with no maximum");
+    assert!(with(None, 50).genesis().is_err(), "a maximum with no advisor");
+    assert!(with(adv(1, 8000), 50).genesis().is_err(), "the advisor reusing an account's key");
+    assert!(with(adv(6, 111), 50).genesis().is_err(), "the advisor reusing an account's id");
+    // Adding an advisor makes a different deployment; leaving it out keeps the old fingerprint.
+    assert_ne!(with(adv(6, 8000), 50).fingerprint().unwrap(), with(None, 0).fingerprint().unwrap());
+    assert_eq!(with(None, 0).fingerprint().unwrap(), deployment(&key(3), &key(4), &key(8), &key(1)).fingerprint().unwrap());
+}

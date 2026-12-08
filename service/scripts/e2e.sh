@@ -19,7 +19,7 @@ start() { "$SRV" --deployment deployment.json --log zeptoverse.log --listen "127
           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; sleep 0.1; done; cat srv.err; return 1; }
 stop()  { kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; }
 
-for k in alice bob mallory carol ap1 ap2 ap3 clock; do eval "PK_$k=$($ZV keygen $k)"; done
+for k in alice bob mallory carol ap1 ap2 ap3 clock advisor; do eval "PK_$k=$($ZV keygen $k)"; done
 cat > deployment.json <<J
 { "salt": "$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')",
   "accounts": [ {"id": 111, "key": "$PK_alice",   "balance": "1000000000"},
@@ -27,7 +27,7 @@ cat > deployment.json <<J
                 {"id": 666, "key": "$PK_mallory", "balance": "1000000000"},
                 {"id": 777, "key": "$PK_carol",   "balance": 0} ],
   "approvers": [ {"id": 1, "key": "$PK_ap1"}, {"id": 2, "key": "$PK_ap2"}, {"id": 3, "key": "$PK_ap3"} ],
-  "clock": {"id": 9000, "key": "$PK_clock"},
+  "clock": {"id": 9000, "key": "$PK_clock"}, "advisor": {"id": 8000, "key": "$PK_advisor"}, "maxAdvice": 50,
   "maxQueued": 3, "windowLen": 500, "freezeLen": 300 }
 J
 FP=$($ZV fingerprint)
@@ -45,6 +45,17 @@ expect "after the hold it settles" 200 "$($ZV settle --id 1)"
 [ "$(bal 222)" = "500001000" ] && ok "Bob has 500,001,000" || bad "Bob balance $(bal 222)"
 expect "Alice queues another" 200 "$($ZV pay --key alice.key --payer 111 --payee 777 --amount 5 --nonce 3)"
 expect "Alice cancels it" 200 "$($ZV cancel --key alice.key --id 2)"
+
+echo "— risk advisor: it can only delay"
+expect "advice over the cap is refused" 422 "$($ZV advise --key advisor.key --account 111 --extra 51 --epoch 0)"
+expect "advice pauses Alice's settling for 50 ticks" 200 "$($ZV advise --key advisor.key --account 111 --extra 50 --epoch 0)"
+state; [ "$(field "[a['id'] for a in d['accounts'] if a['id']=='111'][0]")" = "111" ] && curl -sS $URL/v1/accounts/111 | grep -q '"paused":true' && ok "…Alice shows as paused" || bad "pause not visible"
+expect "Alice can still queue a transfer while paused" 200 "$($ZV pay --key alice.key --payer 111 --payee 222 --amount 999 --nonce 4)"
+PID=$(curl -sS $URL/v1/accounts/111 | python3 -c 'import json,sys; print(json.load(sys.stdin)["queue"][0]["id"])')
+expect "…but it can't settle yet" 422 "$($ZV settle --id $PID)"
+expect "a second piece of advice can't extend the pause" 422 "$($ZV advise --key advisor.key --account 111 --extra 50 --epoch 0)"
+expect "the clock passes the pause and the hold" 200 "$($ZV tick --key clock.key --time 260)"
+expect "…then it settles" 200 "$($ZV settle --id $PID)"
 
 echo "— GPU work: paid only when the result checks out"
 C0=$(bal 777)

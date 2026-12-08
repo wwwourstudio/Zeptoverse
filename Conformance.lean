@@ -15,6 +15,7 @@ def jevent : Event Sig → String
   | .freeze k ap => s!"\{\"t\":\"freeze\",\"key\":{k},\"approvals\":{japp ap}}"
   | .release k ap => s!"\{\"t\":\"release\",\"key\":{k},\"approvals\":{japp ap}}"
   | .tick t s => s!"\{\"t\":\"tick\",\"time\":{t},\"sig\":{jsig s}}"
+  | .advise k d s => s!"\{\"t\":\"advise\",\"key\":{k},\"extra\":{d},\"sig\":{jsig s}}"
 
 def jentry (e : Entry Sig) : String :=
   jl [jn e.id, jn e.payer, jn e.payee, jn e.amount, jn e.nonce, jsig e.sig, jn e.submittedAt, jn e.hold]
@@ -30,13 +31,14 @@ def jstate (s : State Sig) : String :=
     s!"\"recent\":{jl (s.recent.map fun r => jl [jn r.1, jn r.2.1, jn r.2.2])}",
     s!"\"cancelled\":{jl (s.cancelled.map jn)}", s!"\"frozen\":{jl (s.frozen.map jn)}",
     s!"\"tempFrozen\":{jl (s.tempFrozen.map fun x => jl [jn x.1, jn x.2])}",
-    s!"\"tempUsed\":{jl (s.tempUsed.map jn)}"] ++ "}"
+    s!"\"tempUsed\":{jl (s.tempUsed.map jn)}",
+    s!"\"pausedUntil\":{jl (acc.map (jn ∘ s.pausedUntil))}", s!"\"adviceUsed\":{jl (s.adviceUsed.map jn)}"] ++ "}"
 
 def main (args : List String) : IO Unit := do
   let count := (args.getD 0 "200").toNat!
   let len := (args.getD 1 "200").toNat!
   let out ← IO.FS.Handle.mk (args.getD 2 "vectors.jsonl") .write
-  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
+  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"advisorKey\":{demoCfg.advisorKey},\"maxAdvice\":{demoCfg.maxAdvice},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
   for i in [0:count] do
     let mut r : UInt64 := UInt64.ofNat (i * 7919 + 31337)
     let mut s := g0

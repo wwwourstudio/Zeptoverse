@@ -146,6 +146,7 @@ async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> 
         "id": s(k), "balance": s(st.bal.get(k)), "queued": s(st.queued_by(k)),
         "available": s(st.bal.get(k).saturating_sub(st.queued_by(k))),
         "lastNonce": s(st.last_nonce.get(k)), "frozen": st.is_frozen(k), "epoch": s(st.captures.get(k)),
+        "pausedUntil": s(st.paused_until.get(k)), "paused": st.paused_until.get(k) > st.now,
         "queue": st.queue.iter().filter(|e| e.payer == k).map(entry_json).collect::<Vec<_>>(),
     }))
     .into_response()

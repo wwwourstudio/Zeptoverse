@@ -1,25 +1,60 @@
-//! Real signatures (Ed25519) and a real fingerprint (BLAKE3), and the deployment file.
+//! Real signatures (Ed25519, or Ethereum wallets via EIP-712), a real fingerprint (BLAKE3), and the
+//! deployment file.
 
 use crate::engine::{Auth, Config, NatMap, State, N};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
-/// An Ed25519 signature, hex-encoded in JSON.
+/// A signature: Ed25519 (64 bytes) or an Ethereum wallet's EIP-712 signature (65 bytes: r, s, v).
+/// Hex in JSON; the length says which.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Sig(pub [u8; 64]);
+pub enum Sig {
+    Ed25519([u8; 64]),
+    Eth([u8; 65]),
+}
+
+impl Sig {
+    pub fn to_hex(&self) -> String {
+        match self {
+            Sig::Ed25519(b) => hex::encode(b),
+            Sig::Eth(b) => hex::encode(b),
+        }
+    }
+    pub fn from_hex(s: &str) -> Result<Sig, String> {
+        let b = hex::decode(s.strip_prefix("0x").unwrap_or(s)).map_err(|_| "sig must be hex".to_string())?;
+        match b.len() {
+            64 => Ok(Sig::Ed25519(b.try_into().unwrap())),
+            65 => Ok(Sig::Eth(b.try_into().unwrap())),
+            _ => Err("sig must be 64 bytes (Ed25519) or 65 bytes (Ethereum wallet)".into()),
+        }
+    }
+}
 
 impl Serialize for Sig {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(self.0))
+        s.serialize_str(&self.to_hex())
     }
 }
 impl<'de> Deserialize<'de> for Sig {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        let b = hex::decode(s).map_err(serde::de::Error::custom)?;
-        let a: [u8; 64] = b.try_into().map_err(|_| serde::de::Error::custom("signature must be 64 bytes"))?;
-        Ok(Sig(a))
+        Sig::from_hex(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A public key in the deployment: Ed25519, or an Ethereum address (a wallet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicKey {
+    Ed25519(VerifyingKey),
+    Eth([u8; 20]),
+}
+
+impl PublicKey {
+    fn tagged_bytes(&self) -> Vec<u8> {
+        match self {
+            PublicKey::Ed25519(k) => [&[1u8, 32][..], k.as_bytes()].concat(),
+            PublicKey::Eth(a) => [&[2u8, 20][..], a].concat(),
+        }
     }
 }
 
@@ -33,23 +68,28 @@ pub fn msg_bytes(msg: &[N]) -> Vec<u8> {
     out
 }
 
-/// Ed25519 over the deployment's fixed key registry (id → public key).
-pub struct Ed25519Auth {
-    pub keys: BTreeMap<N, VerifyingKey>,
+/// Signature checks over the deployment's fixed key registry (id → public key). An Ed25519 key
+/// accepts only Ed25519 signatures and a wallet address only EIP-712 wallet signatures.
+pub struct KeyAuth {
+    pub keys: BTreeMap<N, PublicKey>,
 }
 
-impl Auth for Ed25519Auth {
+/// The old name, kept so existing code reads naturally.
+pub type Ed25519Auth = KeyAuth;
+
+impl Auth for KeyAuth {
     type Sig = Sig;
     fn verify(&self, pk: N, msg: &[N], sig: &Sig) -> bool {
-        match self.keys.get(&pk) {
-            Some(k) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(&sig.0)).is_ok(),
-            None => false,
+        match (self.keys.get(&pk), sig) {
+            (Some(PublicKey::Ed25519(k)), Sig::Ed25519(s)) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(s)).is_ok(),
+            (Some(PublicKey::Eth(addr)), Sig::Eth(s)) => crate::eip712::recover(msg, s).is_some_and(|a| a == *addr),
+            _ => false,
         }
     }
 }
 
 pub fn sign(key: &SigningKey, msg: &[N]) -> Sig {
-    Sig(key.sign(&msg_bytes(msg)).to_bytes())
+    Sig::Ed25519(key.sign(&msg_bytes(msg)).to_bytes())
 }
 
 /* ---------- Deployment file ---------- */
@@ -79,7 +119,12 @@ fn de_u128<'de, D: Deserializer<'de>>(d: D) -> Result<N, D::Error> {
 pub struct KeyedAccount {
     #[serde(deserialize_with = "de_u128")]
     pub id: N,
-    pub key: String,
+    /// An Ed25519 public key (hex) …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// … or an Ethereum address, for a person who signs with their wallet.
+    #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
+    pub eth_address: Option<String>,
     #[serde(default, deserialize_with = "de_u128")]
     pub balance: N,
 }
@@ -88,7 +133,18 @@ pub struct KeyedAccount {
 pub struct KeyedId {
     #[serde(deserialize_with = "de_u128")]
     pub id: N,
-    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
+    pub eth_address: Option<String>,
+}
+
+fn public_key(id: N, key: &Option<String>, eth: &Option<String>) -> Result<PublicKey, String> {
+    match (key, eth) {
+        (Some(k), None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
+        (None, Some(a)) => Ok(PublicKey::Eth(crate::eip712::parse_address(a.trim())?)),
+        _ => Err(format!("id {id} needs exactly one of key (Ed25519) or ethAddress (wallet)")),
+    }
 }
 
 /// Everything fixed at genesis. Every public key is hashed into the fingerprint, so swapping a
@@ -101,6 +157,12 @@ pub struct Deployment {
     pub accounts: Vec<KeyedAccount>,
     pub approvers: Vec<KeyedId>,
     pub clock: KeyedId,
+    /// Optional risk advisor (e.g. a model's signing key). It can only pause settling, by at most
+    /// `maxAdvice` ticks, once per key per epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor: Option<KeyedId>,
+    #[serde(default, deserialize_with = "de_u128")]
+    pub max_advice: N,
     #[serde(deserialize_with = "de_u128")]
     pub max_queued: N,
     #[serde(deserialize_with = "de_u128")]
@@ -120,21 +182,25 @@ impl Deployment {
     /// approvers" means two people), so every id must be used once, in one role, and every key
     /// must belong to exactly one id. One key behind two approver ids would let one person freeze
     /// or release alone; an account's key as the clock key would let its owner skip every hold.
-    pub fn registry(&self) -> Result<BTreeMap<N, VerifyingKey>, String> {
-        let mut reg: BTreeMap<N, VerifyingKey> = BTreeMap::new();
-        let mut seen_keys: BTreeMap<[u8; 32], N> = BTreeMap::new();
+    pub fn registry(&self) -> Result<BTreeMap<N, PublicKey>, String> {
+        let mut reg: BTreeMap<N, PublicKey> = BTreeMap::new();
+        let mut seen_keys: BTreeMap<Vec<u8>, N> = BTreeMap::new();
         let all = self
             .accounts
             .iter()
-            .map(|a| ("account", a.id, &a.key))
-            .chain(self.approvers.iter().map(|a| ("approver", a.id, &a.key)))
-            .chain(std::iter::once(("clock", self.clock.id, &self.clock.key)));
-        for (role, id, k) in all {
-            let vk = parse_key(k)?;
-            if reg.insert(id, vk).is_some() {
+            .map(|a| ("account", a.id, &a.key, &a.eth_address))
+            .chain(self.approvers.iter().map(|a| ("approver", a.id, &a.key, &a.eth_address)))
+            .chain(std::iter::once(("clock", self.clock.id, &self.clock.key, &self.clock.eth_address)))
+            .chain(self.advisor.iter().map(|a| ("advisor", a.id, &a.key, &a.eth_address)));
+        if self.advisor.is_some() != (self.max_advice > 0) {
+            return Err("an advisor and a positive maxAdvice go together: set both, or neither".into());
+        }
+        for (role, id, k, eth) in all {
+            let pk = public_key(id, k, eth)?;
+            if reg.insert(id, pk).is_some() {
                 return Err(format!("id {id} is used more than once (each account, approver and the clock need their own id)"));
             }
-            if let Some(other) = seen_keys.insert(vk.to_bytes(), id) {
+            if let Some(other) = seen_keys.insert(pk.tagged_bytes(), id) {
                 return Err(format!("the {role} {id} uses the same public key as id {other}; every id needs its own key"));
             }
         }
@@ -150,21 +216,29 @@ impl Deployment {
             max_queued: self.max_queued,
             window_len: self.window_len,
             freeze_len: self.freeze_len,
+            advisor_key: self.advisor.as_ref().map_or(0, |a| a.id),
+            max_advice: self.max_advice,
             fingerprint: 0,
         }
     }
 
     /// BLAKE3 over Lean's `configHash` input plus every (id, public key), truncated to 128 bits.
+    /// Deployments with only Ed25519 keys hash exactly as before (v1); any wallet address switches
+    /// to v2, where every key is tagged with its type and length, so no two deployments collide.
     pub fn fingerprint(&self) -> Result<N, String> {
         let reg = self.registry()?;
-        let mut h = blake3::Hasher::new_derive_key("zeptoverse config v1");
+        let v2 = reg.values().any(|k| matches!(k, PublicKey::Eth(_)));
+        let mut h = blake3::Hasher::new_derive_key(if v2 { "zeptoverse config v2" } else { "zeptoverse config v1" });
         for x in self.config_unhashed().hash_input() {
             h.update(&x.to_be_bytes());
         }
         h.update(&(reg.len() as u64).to_be_bytes());
         for (id, k) in &reg {
             h.update(&id.to_be_bytes());
-            h.update(k.as_bytes());
+            match (v2, k) {
+                (false, PublicKey::Ed25519(vk)) => h.update(vk.as_bytes()),
+                _ => h.update(&k.tagged_bytes()),
+            };
         }
         let out = h.finalize();
         Ok(u128::from_be_bytes(out.as_bytes()[..16].try_into().unwrap()))
@@ -177,8 +251,8 @@ impl Deployment {
         Ok(c)
     }
 
-    pub fn auth(&self) -> Result<Ed25519Auth, String> {
-        Ok(Ed25519Auth { keys: self.registry()? })
+    pub fn auth(&self) -> Result<KeyAuth, String> {
+        Ok(KeyAuth { keys: self.registry()? })
     }
 
     pub fn genesis(&self) -> Result<State<Sig>, String> {

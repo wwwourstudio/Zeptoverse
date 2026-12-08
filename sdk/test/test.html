@@ -18,7 +18,7 @@ try {
   await throws('refuses plain http to a non-local server', () => Z.connect({ server: 'http://example.com', deployment: 'deployment.json' }), 'https');
   await throws('a server without this origin in --cors-origin is unreachable', () => Z.connect({ server: fx.noCorsLedger, deployment: 'deployment.json' }));
 
-  const signed = zv.signPay({ key: K.alice, payer: 111, payee: 222, amount: '12345', nonce: 7 });
+  const signed = await zv.signPay({ key: K.alice, payer: 111, payee: 222, amount: '12345', nonce: 7 });
   ok('browser signature is byte-identical to the zv CLI', JSON.stringify(signed) === JSON.stringify(fx.cliEvent));
   ok('verify(): genuine signature', zv.verify(signed).valid === true);
   const altered = { ...signed, amount: '99999' };
@@ -65,6 +65,46 @@ try {
   ok('honest GPU result: paid', j2.paid === true);
   await zv.settle(j2.id);
   ok('the worker received exactly 700', BigInt((await zv.account(777)).balance) === carol0 + 700n);
+
+  // ---- Ethereum wallets (an EIP-1193 provider backed by ethers.js, standing in for MetaMask) ----
+  const { Wallet: EthersWallet } = await import('./ethers.min.js');
+  const provider = (pk, { refuse = false, cheat = false } = {}) => {
+    const w = new EthersWallet(pk);
+    return { prompts: 0, async request({ method, params }) {
+      if (method === 'eth_requestAccounts') return [w.address];
+      if (method !== 'eth_signTypedData_v4') throw new Error('unsupported ' + method);
+      this.prompts++;
+      if (refuse) throw Object.assign(new Error('User rejected the request.'), { code: 4001 });
+      const td = JSON.parse(params[1]);
+      const { EIP712Domain, ...types } = td.types;
+      if (cheat) td.message.amount = String(BigInt(td.message.amount) + 1n);  // a wallet that signs something else
+      return w.signTypedData(td.domain, types, td.message);
+    } };
+  };
+  const dana = await Z.Wallet.connect(provider(fx.eth.dana));
+  ok('wallet connects (address shared, key stays in the wallet)', dana.address === fx.eth.danaAddress, dana.address);
+  const wp = await zv.pay({ key: dana, payer: 333, payee: 222, amount: 1500 });
+  ok('wallet-signed transfer accepted by the server', wp.applied === true, wp.event.sig.length + ' hex chars');
+  ok('verify(): the wallet signature checks out offline', zv.verify(wp.event).valid === true);
+  ok('…and settles', (await zv.settle(wp.id)).applied === true);
+  const other = await Z.Wallet.connect(provider(fx.eth.ap4));
+  await throws('the wrong wallet is refused before the wallet is even asked', () => zv.pay({ key: other, payer: 333, payee: 222, amount: 1 }), 'signs with wallet');
+  const refuser = provider(fx.eth.dana, { refuse: true });
+  await throws('refused in the wallet: nothing is sent', async () => zv.pay({ key: await Z.Wallet.connect(refuser), payer: 333, payee: 222, amount: 2 }), 'refused in the wallet');
+  await throws('a wallet that signs a different amount is caught before sending', async () => zv.pay({ key: await Z.Wallet.connect(provider(fx.eth.dana, { cheat: true })), payer: 333, payee: 222, amount: 3 }), 'not from id 333');
+  ok('Ed25519 and wallet approvers combine: ap1 (key) + ap4 (wallet) freeze Dana',
+     (await zv.freeze({ account: 333, approvals: [await zv.approveFreeze({ key: K.ap1, approver: 1, account: 333 }),
+                                                    await zv.approveFreeze({ key: other, approver: 4, account: 333 })] })).applied === true
+     && (await zv.account(333)).frozen === true);
+  ok('wallets redact like keys', JSON.stringify(dana).includes('wallet') && !JSON.stringify(dana).includes(fx.eth.dana));
+
+  // ---- the risk advisor (a model's signing key): it may only delay ----
+  await throws('only the advisor key can sign advice', () => zv.advise({ key: K.alice, account: 222, extra: 10 }), 'not the one');
+  const adv = await zv.advise({ key: K.advisor, account: 222, extra: 30 });
+  ok('the advisor pauses Bob', adv.applied === true && (await zv.account(222)).paused === true);
+  ok('verify(): the advice signature checks out', zv.verify(adv.event, { epoch: 0 }).valid === true);
+  ok('a second piece of advice is refused', (await zv.advise({ key: K.advisor, account: 222, extra: 30 })).applied === false);
+  ok('advice over the cap is refused', (await zv.advise({ key: K.advisor, account: 777, extra: 51 })).applied === false);
 
   ok('keys never leak into JSON or strings', !JSON.stringify({ k: K.alice }).includes(fx.seeds.alice) && !String(K.alice).includes(fx.seeds.alice));
   ok('the global is frozen', Object.isFrozen(Z));

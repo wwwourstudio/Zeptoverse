@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use zeptoverse::{
-    crypto::{load_signing_key, sign, Deployment, Sig},
+    crypto::{load_signing_key, sign, Deployment, PublicKey, Sig},
     engine::{self, Event, N},
     gpujob::{self, Matrix},
     wire::{approval_json, event_from_json, event_to_json},
@@ -78,6 +78,14 @@ enum Cmd {
         #[arg(long)] amount: N,
         #[arg(long)] nonce: N,
     },
+    /// Sign advice (as the risk advisor): pause settling for ACCOUNT by EXTRA ticks, at its EPOCH
+    Advise {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] key: String,
+        #[arg(long)] account: N,
+        #[arg(long)] extra: N,
+        #[arg(long)] epoch: N,
+    },
     /// Sign a new time (as the clock)
     Tick {
         #[arg(long, default_value = "deployment.json")] deployment: String,
@@ -103,7 +111,7 @@ fn key_for(d: &Deployment, path: &str, id: N) -> SigningKey {
     let k = load_signing_key(path).unwrap_or_else(|e| die(e));
     let reg = d.registry().unwrap_or_else(|e| die(e));
     match reg.get(&id) {
-        Some(pk) if *pk == k.verifying_key() => k,
+        Some(pk) if *pk == PublicKey::Ed25519(k.verifying_key()) => k,
         Some(_) => die(format!("{path} is not the key the deployment lists for id {id}")),
         None => die(format!("id {id} is not in the deployment")),
     }
@@ -158,7 +166,7 @@ fn main() {
             let (d, c) = deployment(&p);
             let sk = load_signing_key(&key).unwrap_or_else(|e| die(e));
             let reg = d.registry().unwrap_or_else(|e| die(e));
-            if !reg.values().any(|pk| *pk == sk.verifying_key()) {
+            if !reg.values().any(|pk| *pk == PublicKey::Ed25519(sk.verifying_key())) {
                 die(format!("{key} is not a key in this deployment"));
             }
             print_event(&Event::Cancel { id, sig: sign(&sk, &engine::cancel_msg(&c, id)) });
@@ -197,6 +205,12 @@ fn main() {
             let sig = sign(&k, &engine::pay_msg(&cfg, payer, payee, amount, nonce));
             eprintln!("zv: verified {}×{} · {}×{} result (error ≤ 2^-64); payment signed", ma.rows, ma.cols, mb.rows, mb.cols);
             print_event(&Event::Submit { payer, payee, amount, nonce, sig });
+        }
+        Cmd::Advise { deployment: p, key, account, extra, epoch } => {
+            let (d, c) = deployment(&p);
+            let advisor = d.advisor.as_ref().unwrap_or_else(|| die("this deployment has no advisor")).id;
+            let k = key_for(&d, &key, advisor);
+            print_event(&Event::Advise { key: account, extra, sig: sign(&k, &engine::advise_msg(&c, account, extra, epoch)) });
         }
         Cmd::Tick { deployment: p, key, time } => {
             let (d, c) = deployment(&p);

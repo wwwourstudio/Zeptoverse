@@ -88,6 +88,29 @@ export class Key {
   toString() { return '[Zeptoverse Key]'; }
 }
 
+/* ---------- wallets (MetaMask or any EIP-1193 wallet) ---------- */
+
+/**
+ * A person's Ethereum wallet as a signer. The private key never enters the page: the wallet shows
+ * the transfer field by field (EIP-712) and the person approves or refuses it there.
+ *   const w = await Zeptoverse.Wallet.connect();          // window.ethereum by default
+ *   await zv.pay({ key: w, payer: 333, payee: 222, amount: 500 });
+ */
+export class Wallet {
+  static async connect(provider = globalThis.ethereum) {
+    if (!provider?.request) throw new ZvError('no Ethereum wallet found (window.ethereum)');
+    const accounts = await provider.request({ method: 'eth_requestAccounts' });
+    if (!accounts?.length) throw new ZvError('the wallet shared no account');
+    const w = new Wallet();
+    w.provider = provider;
+    w.address = String(accounts[0]);
+    return w;
+  }
+
+  toJSON() { return { wallet: this.address }; }
+  toString() { return `[Zeptoverse Wallet ${this.address}]`; }
+}
+
 /* ---------- client ---------- */
 
 function checkServer(url, allowInsecure) {
@@ -148,9 +171,23 @@ export class Client {
   state() { return this.#get('/v1/state'); }
   account(id) { return this.#get(`/v1/accounts/${nat(id, 'account')}`); }
 
-  #sign(key, signer, request) {
-    if (!(key instanceof Key)) throw new ZvError('key must be a Zeptoverse.Key');
-    return coreCall(this.core, 'zv_sign', { seed: key[SEED], signer: nat(signer, 'signer'), request });
+  /** Signs with a seed Key or a Wallet. Either way, nothing is returned unless the signature is
+   *  provably from `signer` for this exact request. */
+  async #sign(key, signer, request) {
+    signer = nat(signer, 'signer');
+    if (key instanceof Key) return coreCall(this.core, 'zv_sign', { seed: key[SEED], signer, request });
+    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key or Zeptoverse.Wallet');
+    const { typedData, address } = coreCall(this.core, 'zv_typed_data', { signer, request });
+    if (address.toLowerCase() !== key.address.toLowerCase()) {
+      throw new ZvError(`id ${signer} signs with wallet ${address}, but the connected wallet is ${key.address}`);
+    }
+    let sig;
+    try {
+      sig = await key.provider.request({ method: 'eth_signTypedData_v4', params: [key.address, JSON.stringify(typedData)] });
+    } catch (e) {
+      throw new ZvError(e?.code === 4001 ? 'the request was refused in the wallet' : `wallet error: ${e?.message ?? e}`);
+    }
+    return coreCall(this.core, 'zv_attach', { signer, request, sig: String(sig) });
   }
 
   async #nextNonce(payer) {
@@ -162,7 +199,7 @@ export class Client {
   }
 
   /** Signs a transfer without sending it (offline signing, receipts, other transports). */
-  signPay({ key, payer, payee, amount, nonce }) {
+  async signPay({ key, payer, payee, amount, nonce }) {
     payer = nat(payer, 'payer');
     return this.#sign(key, payer, { t: 'submit', payer, payee: nat(payee, 'payee'), amount: nat(amount, 'amount'), nonce: nat(nonce, 'nonce') });
   }
@@ -171,12 +208,12 @@ export class Client {
   async pay({ key, payer, payee, amount, nonce }) {
     payer = nat(payer, 'payer');
     const n = nonce === undefined ? await this.#nextNonce(payer) : nat(nonce, 'nonce');
-    const event = this.#sign(key, payer, { t: 'submit', payer, payee: nat(payee, 'payee'), amount: nat(amount, 'amount'), nonce: n });
+    const event = await this.#sign(key, payer, { t: 'submit', payer, payee: nat(payee, 'payee'), amount: nat(amount, 'amount'), nonce: n });
     return { ...(await this.post(event)), event };
   }
 
   async cancel({ key, payer, id }) {
-    const event = this.#sign(key, payer, { t: 'cancel', id: nat(id, 'id') });
+    const event = await this.#sign(key, payer, { t: 'cancel', id: nat(id, 'id') });
     return { ...(await this.post(event)), event };
   }
 
@@ -184,7 +221,7 @@ export class Client {
 
   /** For a clock service: sign and send the new time. */
   async tick({ key, time }) {
-    const event = this.#sign(key, this.info.clock, { t: 'tick', time: nat(time, 'time') });
+    const event = await this.#sign(key, this.info.clock, { t: 'tick', time: nat(time, 'time') });
     return { ...(await this.post(event)), event };
   }
 
@@ -198,6 +235,18 @@ export class Client {
   approveRelease(o) { return this.#approval('approve-release', o); }
   freeze({ account, approvals }) { return this.post({ t: 'freeze', key: nat(account, 'account'), approvals }); }
   release({ account, approvals }) { return this.post({ t: 'release', key: nat(account, 'account'), approvals }); }
+
+  /**
+   * For a risk advisor (e.g. a model's signing service): pause settling of `account`'s transfers
+   * for `extra` ticks. Capped by the deployment, once per account per epoch; it can only delay.
+   */
+  async advise({ key, account, extra, epoch }) {
+    if (!this.info.advisor) throw new ZvError('this deployment has no advisor');
+    account = nat(account, 'account');
+    const e = epoch === undefined ? (await this.account(account)).epoch : nat(epoch, 'epoch');
+    const event = await this.#sign(key, this.info.advisor, { t: 'advise', account, extra: nat(extra, 'extra'), epoch: e });
+    return { ...(await this.post(event)), event };
+  }
 
   /** Checks an event's signatures against this deployment, offline. */
   verify(event, { payer, epoch } = {}) {
@@ -226,4 +275,4 @@ export const ready = () => loadCore().then(() => true);
 export const gpu = { open: (o = {}) => ZvGpu.open({ kernelSource: ZV_WGSL, ...o }), freivalds, matmulCPU, encodeMatrix, decodeMatrix, runCheckedJob };
 export const version = ZV_VERSION;
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, Key, Client, ZvError, gpu, version });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, Key, Wallet, Client, ZvError, gpu, version });
