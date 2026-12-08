@@ -1,0 +1,31 @@
+// Opens a URL in headless Chrome (WebGPU enabled via SwiftShader) and waits for the page to set
+// window.__zv = {pass, lines}. Prints the lines; exits 0 only if pass is true.
+//   node sdk/test/run-page.mjs http://127.0.0.1:PORT/test.html
+import { spawn } from 'node:child_process';
+const url = process.argv[2];
+const chrome = spawn(process.env.CHROME ?? 'google-chrome', [
+  '--headless=new', '--no-sandbox', '--disable-gpu-sandbox', '--remote-debugging-port=0',
+  '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-webgpu-adapter=swiftshader',
+  `--user-data-dir=/tmp/zv-page-${process.pid}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+const fail = (m) => { console.error(m); chrome.kill(); process.exit(1); };
+setTimeout(() => fail('timed out'), 120000).unref();
+const wsUrl = await new Promise((resolve) => {
+  let buf = '';
+  chrome.stderr.on('data', (d) => { buf += d; const m = buf.match(/DevTools listening on (ws:\S+)/); if (m) resolve(m[1]); });
+});
+const target = await (await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/new?${url}`, { method: 'PUT' })).json();
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener('open', r, { once: true }));
+let id = 0;
+const call = (method, params = {}) => new Promise((resolve) => {
+  const my = ++id;
+  const on = (ev) => { const m = JSON.parse(ev.data); if (m.id === my) { ws.removeEventListener('message', on); resolve(m.result); } };
+  ws.addEventListener('message', on);
+  ws.send(JSON.stringify({ id: my, method, params }));
+});
+for (;;) {
+  const r = await call('Runtime.evaluate', { expression: 'JSON.stringify(window.__zv ?? null)', returnByValue: true });
+  const v = r?.result?.value && JSON.parse(r.result.value);
+  if (v) { console.log(v.lines.join('\n')); chrome.kill(); process.exit(v.pass ? 0 : 1); }
+  await new Promise((r) => setTimeout(r, 300));
+}

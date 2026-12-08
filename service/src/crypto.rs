@@ -116,20 +116,26 @@ pub fn parse_key(hexkey: &str) -> Result<VerifyingKey, String> {
 }
 
 impl Deployment {
+    /// id → public key. The proofs treat different ids as different signers ("two different
+    /// approvers" means two people), so every id must be used once, in one role, and every key
+    /// must belong to exactly one id. One key behind two approver ids would let one person freeze
+    /// or release alone; an account's key as the clock key would let its owner skip every hold.
     pub fn registry(&self) -> Result<BTreeMap<N, VerifyingKey>, String> {
         let mut reg: BTreeMap<N, VerifyingKey> = BTreeMap::new();
+        let mut seen_keys: BTreeMap<[u8; 32], N> = BTreeMap::new();
         let all = self
             .accounts
             .iter()
-            .map(|a| (a.id, &a.key))
-            .chain(self.approvers.iter().map(|a| (a.id, &a.key)))
-            .chain(std::iter::once((self.clock.id, &self.clock.key)));
-        for (id, k) in all {
+            .map(|a| ("account", a.id, &a.key))
+            .chain(self.approvers.iter().map(|a| ("approver", a.id, &a.key)))
+            .chain(std::iter::once(("clock", self.clock.id, &self.clock.key)));
+        for (role, id, k) in all {
             let vk = parse_key(k)?;
-            if let Some(old) = reg.insert(id, vk) {
-                if old != vk {
-                    return Err(format!("id {id} is listed with two different keys"));
-                }
+            if reg.insert(id, vk).is_some() {
+                return Err(format!("id {id} is used more than once (each account, approver and the clock need their own id)"));
+            }
+            if let Some(other) = seen_keys.insert(vk.to_bytes(), id) {
+                return Err(format!("the {role} {id} uses the same public key as id {other}; every id needs its own key"));
             }
         }
         Ok(reg)
@@ -185,6 +191,7 @@ impl Deployment {
 }
 
 /// Secret key files: 32 bytes, hex.
+#[cfg(feature = "native")]
 pub fn load_signing_key(path: &str) -> Result<SigningKey, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let b = hex::decode(s.trim()).map_err(|e| format!("{path}: bad hex: {e}"))?;

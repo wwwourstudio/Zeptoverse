@@ -5,7 +5,8 @@ use crate::crypto::Sig;
 use crate::engine::{Event, N};
 use serde_json::{json, Map, Value};
 
-fn num(v: &Value, field: &str) -> Result<N, String> {
+/// A non-negative integer field: a decimal string (any size up to 2^128-1) or a JSON number up to 2^64.
+pub fn num(v: &Value, field: &str) -> Result<N, String> {
     match v.get(field) {
         Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
             s.parse().map_err(|_| format!("{field}: out of range (max 2^128-1)"))

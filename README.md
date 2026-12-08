@@ -1,5 +1,7 @@
 # Zeptoverse
 
+*Web 4.0: money and computation with proofs, not promises.*
+
 Zeptoverse is a small state machine that holds money and decides who may move it, formally
 verified in Lean 4. Each guarantee is proved to hold after **every possible sequence of
 events**, not just for individual calls. It uses plain Lean with no Mathlib and builds in
@@ -75,8 +77,9 @@ tests, plus 300 random storms of 200 signed and forged events. After every step 
 `ZeptoverseAudit.lean` re-runs all 38 tests with its own copy, plus 200 storms on seeds the
 build didn't use.
 
-Each fix was mutation-tested: removing it fails its attack test, and the proofs stop
-compiling. The fixes covered:
+Each fix was mutation-tested: removing any one of them makes at least one proof stop compiling,
+and all but one also fail an attack test. The exception is the payer's own velocity term, which
+the global term always dominates, so only its proof notices it. The fixes covered:
 - the clock signature;
 - funding;
 - FIFO;
@@ -151,17 +154,41 @@ Three layers of evidence:
    every event with the *entire state* after it, 60,000 steps in all.
    `tests/conformance.rs` replays them in Rust and requires an identical state after every step,
    and the same accept/reject decision. I broke the Rust on purpose (FIFO, the temporary-freeze
-   limit, window pruning, the global hold), and every break was caught within a few dozen steps.
+   limit, window pruning, the global hold), and every break was caught within the first few
+   hundred steps.
    CI regenerates the traces from Lean on every push.
-2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 38 checks:
+2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 49 checks:
    - the happy path;
    - forged, lifted, altered, replayed and stale signatures;
    - a thief's tick;
    - overdraft;
    - 40 parallel transfers trying to double-spend;
    - malformed, oversized and out-of-range input;
-   - restart, crash mid-write, a tampered log, and a log from a changed deployment.
-3. **The proofs** cover the engine's logic. Conformance ties this code to it.
+   - restart, crash mid-write, a tampered log, and a log from a changed deployment;
+   - a log cut short (rollback), a second server on the same log, and deployments that reuse a key;
+   - GPU work paid only when its result checks out.
+3. **Hardening and fuzz tests (`tests/hardening.rs`, `tests/fuzz.rs`).**
+   - Every hole the service audit found has a regression test.
+   - 200,000 mutated events go through the parser, and 3,000 randomly damaged logs through
+     replay. Nothing panics, and a damaged log either refuses to open or replays an untouched
+     prefix of the real history.
+4. **The proofs** cover the engine's logic. Conformance ties this code to it.
+
+### Guards the deployment and log enforce
+
+- **One id, one role, one key.** The proofs treat different ids as different people ("two
+  different approvers"). So every account, approver and the clock needs its own id and its own
+  public key, and a deployment that reuses either is refused. Without this, one key behind two
+  approver ids could freeze or release alone. An account's key as the clock key would let its
+  owner skip every hold.
+- **One writer per log.** The log file is locked by the operating system, so a second server on
+  the same log refuses to start.
+- **Crash tail.** Only bytes after the last newline can be dropped. That's a crash during a
+  write, which was never acknowledged. Any complete line that doesn't verify is tampering.
+- **Rollback.** The hash chain catches edits but not a log cut short. `/health` reports a
+  `checkpoint` (`SEQ:HASH`); store it somewhere the server can't write. Start with
+  `--checkpoint SEQ:HASH`, and a log that no longer reaches it, or differs at it, refuses to
+  start.
 
 ### Quickstart
 
@@ -191,19 +218,167 @@ $B/zv freeze --account 111 --approval "$A1" --approval "$A2" | post
 Amounts are in minor units. Transfers under 1,000,000 units carry no hold of their own;
 velocity adds it as the totals grow.
 
+### Choosing units
+
+The hold rules are fixed in the proved code, so pick units that make them mean something:
+- **Holds run from 0 up to a cap of 102 ticks.**
+- **Size tiers start at 1,000,000 minor units** and double 16 times, up to about 65.5 billion.
+- **A tick is whatever the clock signs.**
+  - If ticks are seconds, the longest hold is under 2 minutes.
+  - If ticks are minutes, it's about 1.7 hours, which gives an owner or the approvers real time to
+    cancel or freeze.
+  - Choose minutes or longer.
+- **18-decimal tokens.** For those, almost every transfer lands in the top tier. Configurable
+  tiers and hold length are a change to the Lean model (and its proofs), not to the service.
+
 ### Running it for real
 
 - **Key custody.** Approver and clock keys belong on separate hardware (HSMs, or passkeys
   behind a signer), never on the server. The server holds only public keys.
 - **The clock.** A small service that signs `tick` every few seconds with the clock key.
+- **Reads are public.** `GET /v1/state` and `/v1/accounts/{id}` show every balance to anyone who
+  can reach the server, so keep them on a private network or behind authentication.
+- **Keep the latest checkpoint** from `/health` off the server (a monitor, a second machine), and
+  start with `--checkpoint`.
 - **Place it behind TLS** and a rate limiter. The service itself trusts nothing it receives;
   every event carries its own authority.
 - **Back up the log.** It *is* the ledger. Copy it anywhere: a copy can't be altered without
   breaking the chain.
+- **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
+  higher nonce is refused, and is re-signed.
 - **Not yet built:**
-  - snapshots, so a very long log doesn't need a full replay on start;
+  - snapshots, so a very long log doesn't need a full replay on start (memory and start time
+    grow with history, because settled transfers are kept);
   - replication to a standby;
   - a dashboard.
+
+## GPU work (`gpu/`)
+
+Heavy computation runs on GPUs through WebGPU compute shaders. It reaches the ledger only as an
+ordinary signed payment, and only after the result has been checked. The Lean kernel and its
+proofs are unchanged: a GPU can never move money by itself.
+
+**The loop:**
+1. A requester sends a job (C = A × B) to a worker.
+2. The worker runs it on its GPU and returns C.
+3. The requester checks C with **Freivalds**: O(n²) instead of redoing the O(n³) work, with an
+   error of at most 2⁻⁶⁴.
+4. Only if the check passes does the requester sign a Zeptoverse transfer to the worker. A wrong,
+   lazy or tampered result gets nothing.
+
+**What's here:**
+- `gpu/kernels/matmul.wgsl`: a tiled integer matrix multiply. It uses `u32` arithmetic modulo
+  2³², so every GPU produces the same bits and the result can be checked exactly.
+- `gpu/zv-gpu.js`: a dependency-free ES module.
+  - `ZvGpu.open()` uses WebGPU if present and otherwise falls back to the CPU with the same
+    bits; it also survives a lost device.
+  - `matmul` runs in short dispatches of row bands, because browsers kill long GPU work.
+  - `freivalds` draws its random vectors from `crypto.getRandomValues`, so a worker can't
+    predict them.
+  - `runCheckedJob` calls the payment only on a pass.
+  - `encodeMatrix` / `decodeMatrix` read and write the shared `ZVM1` file format.
+- `service/src/gpujob.rs` is the same check in Rust. `zv verify-job --a A --b B --c C …` prints
+  a signed payment only if C checks out; otherwise it exits 1 and prints nothing.
+
+**How it's tested:**
+- **On a real WebGPU device.** `node gpu/test/run-browser.mjs` runs the kernel in headless
+  Chrome and requires bit-for-bit equality with the CPU across odd shapes and multi-band
+  dispatches. I broke one output entry in the kernel on purpose, and the run failed.
+- **Across languages.** JavaScript writes the vectors, and Rust must compute identical bits,
+  accept the honest result and reject tampered ones. Every single-entry error is caught,
+  including the hardest (+2³¹). One round alone misses that error about half the time, which
+  confirms the bound is real.
+- **End to end.** A tampered result gets no payment. An honest one is verified, paid and
+  settled through the live server, subject to the same holds as any transfer.
+
+```bash
+node --test gpu/test/*.test.mjs     # CPU path, Freivalds, file format, pay-only-on-pass
+node gpu/test/run-browser.mjs       # the WGSL kernel on WebGPU, bit-for-bit with the CPU
+```
+
+**Limits:**
+- Freivalds covers matrix products, and anything expressed as them: linear layers, many video
+  and image filters, transforms.
+- Other kinds of work need their own check or a proof.
+- Payment happens after the check, so a worker trusts the requester to pay. Escrow (funds locked
+  up front, released on a pass) would be a new event in the Lean model with its own proofs.
+
+## Browser SDK (`sdk/`)
+
+One script tag gives a site signing, verification and GPU work.
+
+```html
+<script type="module" src="zeptoverse.js"></script>
+<script type="module">
+  const zv = await Zeptoverse.connect({
+    server: 'https://ledger.example.com',
+    deployment: '/deployment.json',
+    pin: '9c5a3256e37d5a722226c49bc87612c6',   // refuse any other deployment
+  });
+  const key = Zeptoverse.Key.fromSeed(seedHex);  // or Zeptoverse.Key.generate()
+
+  await zv.pay({ key, payer: 111, payee: 222, amount: 500 });   // nonce picked for you
+  await zv.account(222);                                        // balance, queue, frozen, epoch
+
+  // two approvers, each in their own browser:
+  const a1 = await zv.approveFreeze({ key: ap1, approver: 1, account: 666 });
+  await zv.freeze({ account: 666, approvals: [a1, a2] });
+
+  // GPU work, paid only if the result checks out:
+  const gpu = await zv.gpu();                    // WebGPU, or the CPU with the same bits
+  await zv.payForJob({ key, payer: 111, worker: 777, amount: 700, A, B, C, M, K, N });
+</script>
+```
+
+**Also available:**
+- `cancel`, `settle`, `tick` (for a clock service), `approveRelease` / `release`;
+- `signPay`, for offline signing;
+- `verify(event)`, which checks signatures against the deployment with no server involved;
+- `post(event)`, which sends any signed event.
+
+**How it's built:**
+- **The server's own code, compiled to WebAssembly.** `sdk/wasm` compiles `service/` (engine,
+  crypto, wire format) with no server parts.
+  - A payment signed in the browser is byte-identical to one signed by the `zv` CLI. The test
+    checks exactly that.
+  - The module has **no imports**: it can't reach the network, the page or storage. The build
+    refuses a module that has any.
+- **One file.** `node sdk/build.mjs` produces `sdk/dist/zeptoverse.js` (about 312 KB, 219 KB of
+  it the WebAssembly core). It holds the WebAssembly core, the WGSL kernel, the GPU module and
+  the SDK. Serve it compressed.
+
+**Safe defaults:**
+- **Fingerprint checks.** `connect` computes the deployment fingerprint in the browser and refuses
+  a server, or a pin, that doesn't match.
+- **HTTPS only.** Plain `http://` is refused except to localhost.
+- **Signer checks.** A key is refused unless it is the one the deployment lists for that id and
+  role. Only the payer can sign a transfer, only approvers can sign approvals, and only the clock
+  key can sign a tick.
+- **Keys stay hidden.** They redact themselves in `JSON.stringify` and `String()`; the seed comes
+  out only through an explicit `exportSeed()`.
+
+**The server's side.** The server must allow the site's origin:
+`zeptoverse … --cors-origin https://your.site`. Only exact `https://` origins are accepted, with
+no wildcard and no cookies, because every event carries its own signature.
+
+**Tested in headless Chrome:** `./sdk/test/e2e.sh` puts the SDK on its own origin, talking to a
+live ledger on another origin through real CORS. It runs 29 checks:
+- byte-identical signatures with the CLI;
+- pinning, HTTPS and CORS refusals;
+- pay, settle and automatic nonces;
+- wrong keys, altered and replayed events;
+- a two-approver freeze and release, stale approvals, clock-only ticks;
+- GPU jobs: a tampered result is not paid, an honest one is;
+- key redaction.
+
+I broke the SDK on purpose, and exactly the two affected checks failed.
+
+**Limits:**
+- **Keys in a web page are only as safe as the page.** A script injected into the page could sign
+  with a key it can reach. For real money, keep keys in a passkey or hardware signer, and use
+  the SDK's `verify` and `post` with signatures made there. Never store seeds in `localStorage`.
+- **Reads are trusted over TLS but not signed.** A state root would make them checkable; that's
+  on the roadmap.
 
 ## Build
 
@@ -212,6 +387,8 @@ lake build                                               # Zeptoverse + audit
 lean Zeptoverse.lean                                     # Zeptoverse alone (also works in the Lean web editor)
 lake env lean --run Conformance.lean 300 200 vectors.jsonl   # traces for the service
 cd service && ZV_VECTORS=../vectors.jsonl cargo test --release -- --nocapture && ./scripts/e2e.sh
+node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
+./sdk/test/e2e.sh                                                   # browser SDK
 ```
 
 A clean build prints:

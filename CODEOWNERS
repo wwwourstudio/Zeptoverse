@@ -7,3 +7,6 @@
 /Conformance.lean          @wwwourstudio
 /service/tests/            @wwwourstudio
 /service/src/engine.rs     @wwwourstudio
+
+/gpu/kernels/              @wwwourstudio
+/service/src/gpujob.rs     @wwwourstudio

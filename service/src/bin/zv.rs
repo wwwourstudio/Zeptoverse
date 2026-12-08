@@ -9,6 +9,7 @@ use serde_json::json;
 use zeptoverse::{
     crypto::{load_signing_key, sign, Deployment, Sig},
     engine::{self, Event, N},
+    gpujob::{self, Matrix},
     wire::{approval_json, event_from_json, event_to_json},
 };
 
@@ -62,6 +63,21 @@ enum Cmd {
     Freeze { #[arg(long)] account: N, #[arg(long = "approval", required = true)] approvals: Vec<String> },
     /// Combine approvals (outputs of approve-release) into a release event
     Release { #[arg(long)] account: N, #[arg(long = "approval", required = true)] approvals: Vec<String> },
+    /// Check a GPU worker's result (C = A×B, ZVM1 files) and, only if it checks out, print the
+    /// signed payment to the worker. Exits 1 and prints nothing to stdout if the check fails.
+    VerifyJob {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        #[arg(long)] a: String,
+        #[arg(long)] b: String,
+        #[arg(long)] c: String,
+        /// Requester's key, to sign the payment
+        #[arg(long)] key: String,
+        #[arg(long)] payer: N,
+        /// The worker's account
+        #[arg(long)] payee: N,
+        #[arg(long)] amount: N,
+        #[arg(long)] nonce: N,
+    },
     /// Sign a new time (as the clock)
     Tick {
         #[arg(long, default_value = "deployment.json")] deployment: String,
@@ -114,15 +130,18 @@ fn main() {
         Cmd::Keygen { name } => {
             let k = SigningKey::generate(&mut rand::rngs::OsRng);
             let path = format!("{name}.key");
-            if std::path::Path::new(&path).exists() {
-                die(format!("{path} already exists; not overwriting a key"));
-            }
-            std::fs::write(&path, hex::encode(k.to_bytes())).unwrap_or_else(|e| die(e));
+            // Created owner-only and only if new: no window where the secret is readable by
+            // others, and never overwriting an existing key.
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap_or_else(|e| die(e));
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
             }
+            let mut f = o.open(&path).unwrap_or_else(|e| die(format!("{path}: {e} (not overwriting a key)")));
+            use std::io::Write;
+            f.write_all(hex::encode(k.to_bytes()).as_bytes()).and_then(|_| f.sync_all()).unwrap_or_else(|e| die(e));
             println!("{}", hex::encode(k.verifying_key().to_bytes()));
         }
         Cmd::Fingerprint { deployment: p } => {
@@ -162,6 +181,22 @@ fn main() {
         }
         Cmd::Release { account, approvals } => {
             print_event(&Event::Release { key: account, approvals: parse_approvals(&approvals) })
+        }
+        Cmd::VerifyJob { deployment: p, a, b, c, key, payer, payee, amount, nonce } => {
+            let load = |path: &str| {
+                let bytes = std::fs::read(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
+                Matrix::decode(&bytes).unwrap_or_else(|e| die(format!("{path}: {e}")))
+            };
+            let (ma, mb, mc) = (load(&a), load(&b), load(&c));
+            if !gpujob::check(&ma, &mb, &mc) {
+                eprintln!("zv: REJECTED — {c} is not {a} × {b}; no payment made");
+                std::process::exit(1);
+            }
+            let (d, cfg) = deployment(&p);
+            let k = key_for(&d, &key, payer);
+            let sig = sign(&k, &engine::pay_msg(&cfg, payer, payee, amount, nonce));
+            eprintln!("zv: verified {}×{} · {}×{} result (error ≤ 2^-64); payment signed", ma.rows, ma.cols, mb.rows, mb.cols);
+            print_event(&Event::Submit { payer, payee, amount, nonce, sig });
         }
         Cmd::Tick { deployment: p, key, time } => {
             let (d, c) = deployment(&p);

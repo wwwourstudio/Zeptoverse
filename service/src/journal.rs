@@ -33,6 +33,22 @@ fn link(prev: &str, event_json: &str) -> String {
     h.finalize().to_hex().to_string()
 }
 
+/// A (seq, hash) the log must still contain: kept outside the server (a monitor, a witness,
+/// a printout), it turns "the log was cut short" from silent into fatal.
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub seq: u64,
+    pub hash: String,
+}
+
+impl std::str::FromStr for Checkpoint {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (a, b) = s.split_once(':').ok_or("checkpoint must be SEQ:HASH")?;
+        Ok(Checkpoint { seq: a.parse().map_err(|_| "bad checkpoint seq")?, hash: b.to_lowercase() })
+    }
+}
+
 pub struct Journal {
     file: File,
     pub seq: u64,
@@ -42,17 +58,33 @@ pub struct Journal {
 impl Journal {
     /// Opens (or creates) the log for this deployment and replays it onto `state`.
     pub fn open(path: &str, state: &mut State<Sig>, auth: &Ed25519Auth) -> Result<Journal, String> {
+        Self::open_checked(path, state, auth, &[])
+    }
+
+    /// As `open`, and fails unless the log still contains every checkpoint.
+    pub fn open_checked(path: &str, state: &mut State<Sig>, auth: &Ed25519Auth, checkpoints: &[Checkpoint]) -> Result<Journal, String> {
         let fp = format!("{:032x}", state.cfg.fingerprint);
-        let exists = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+        // One writer per log, enforced by the OS: a second server would fork the chain.
+        let mut file = OpenOptions::new().create(true).append(true).read(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+        file.try_lock().map_err(|_| format!("{path} is locked by another running zeptoverse; refusing to start a second writer"))?;
+        let exists = file.metadata().map(|m| m.len() > 0).unwrap_or(false);
         if !exists {
-            let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+            if let Some(c) = checkpoints.first() {
+                return Err(format!("log is empty but must contain checkpoint {}:{}", c.seq, c.hash));
+            }
             let h = serde_json::to_string(&Header { zeptoverse_log: 1, fingerprint: fp.clone() }).unwrap();
-            writeln!(file, "{h}").and_then(|_| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
+            file.write_all(format!("{h}\n").as_bytes()).and_then(|_| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
             return Ok(Journal { file, seq: 0, head: fp });
         }
+        let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        // Every acknowledged line ends in a newline (written in one call, then fsync'd, then
+        // acknowledged). Only bytes after the last newline can be a crash's torn write.
+        let torn = !raw.ends_with(b"\n");
         let reader = BufReader::new(File::open(path).map_err(|e| format!("{path}: {e}"))?);
-        let all: Vec<String> = reader.lines().collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-        let last_idx = all.len().saturating_sub(1);
+        let mut all: Vec<String> = reader.lines().collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        if torn {
+            all.pop();
+        }
         let mut lines = all.into_iter();
         let first = lines.next().ok_or("empty log")?;
         let header: Header = serde_json::from_str(&first).map_err(|e| format!("log header: {e}"))?;
@@ -64,21 +96,9 @@ impl Journal {
         }
         let mut head = fp;
         let mut seq = 0u64;
-        let mut torn = false;
+        let mut hashes: Vec<String> = Vec::new();
         for (i, l) in lines.enumerate() {
-            if l.trim().is_empty() {
-                continue;
-            }
-            let line: Line = match serde_json::from_str(&l) {
-                Ok(x) => x,
-                // A crash mid-write leaves a partial last line. It was never fsync'd, so it was
-                // never acknowledged: drop it. A bad line anywhere else is tampering.
-                Err(_) if i + 1 == last_idx => {
-                    torn = true;
-                    break;
-                }
-                Err(e) => return Err(format!("log line {}: {e}", i + 2)),
-            };
+            let line: Line = serde_json::from_str(&l).map_err(|e| format!("log line {}: {e} — the log was altered", i + 2))?;
             let event = event_from_json(&line.event).map_err(|e| format!("log line {}: {e}", i + 2))?;
             let ev_json = serde_json::to_string(&event_to_json(&event)).unwrap();
             if line.seq != seq + 1 || line.prev != head || line.hash != link(&head, &ev_json) {
@@ -89,12 +109,20 @@ impl Journal {
             }
             head = line.hash;
             seq = line.seq;
+            hashes.push(head.clone());
+        }
+        for c in checkpoints {
+            match hashes.get((c.seq as usize).wrapping_sub(1)) {
+                _ if c.seq == 0 => {}
+                Some(h) if *h == c.hash => {}
+                Some(_) => return Err(format!("checkpoint {}:{} does not match the log — the log was rewritten", c.seq, c.hash)),
+                None => return Err(format!("log ends at {seq} but checkpoint {} exists — the log was cut short (rollback)", c.seq)),
+            }
         }
         if torn {
             Self::drop_torn_tail(path)?;
             eprintln!("zeptoverse: dropped a partial last log line (crash during write; never acknowledged)");
         }
-        let file = OpenOptions::new().append(true).open(path).map_err(|e| format!("{path}: {e}"))?;
         Ok(Journal { file, seq, head })
     }
 
@@ -112,11 +140,17 @@ impl Journal {
         let ev_json = serde_json::to_string(&canon).unwrap();
         let hash = link(&self.head, &ev_json);
         let line = Line { seq: self.seq + 1, prev: self.head.clone(), hash: hash.clone(), event: canon };
-        writeln!(self.file, "{}", serde_json::to_string(&line).unwrap())?;
+        // One write call for the whole line, newline included: see the tail rule in `open`.
+        self.file.write_all(format!("{}\n", serde_json::to_string(&line).unwrap()).as_bytes())?;
         self.file.sync_data()?;
         self.seq += 1;
         self.head = hash;
         Ok(self.seq)
+    }
+
+    /// `SEQ:HASH` of the newest entry, for storing outside the server as a checkpoint.
+    pub fn checkpoint(&self) -> String {
+        format!("{}:{}", self.seq, self.head)
     }
 
     pub fn head(&self) -> &str {

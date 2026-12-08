@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>zv-gpu WebGPU parity</title>
+<pre id="out">running</pre>
+<script type="module">
+import { ZvGpu, matmulCPU, freivalds } from '../zv-gpu.js';
+const out = document.getElementById('out');
+const lines = [];
+function rand(n, seed) { const m = new Uint32Array(n); let x = seed >>> 0 || 1;
+  for (let i = 0; i < n; i++) { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; m[i] = x; } return m; }
+try {
+  const g = await ZvGpu.open();
+  lines.push(`backend ${g.backend} ${JSON.stringify(g.info)}`);
+  if (g.backend !== 'webgpu') throw new Error('no WebGPU device');
+  let all = true;
+  for (const [M, K, N, band] of [[1,1,1,256],[16,16,16,256],[17,33,9,256],[100,37,61,32],[256,256,256,64],[513,129,257,256]]) {
+    const A = rand(M*K, M+K), B = rand(K*N, K*3+N);
+    const t0 = performance.now();
+    const C = await g.matmul(A, B, M, K, N, { bandRows: band });
+    const t1 = performance.now();
+    const ref = matmulCPU(A, B, M, K, N);
+    const same = C.length === ref.length && C.every((v, i) => v === ref[i]);
+    const checked = freivalds(A, B, C, M, K, N);
+    const bad = C.slice(); bad[bad.length >> 1] ^= 1;
+    const catches = !freivalds(A, B, bad, M, K, N);
+    all &&= same && checked && catches;
+    lines.push(`${M}x${K}x${N} band ${band}: gpu==cpu ${same}, freivalds ${checked}, catches tamper ${catches}, ${(t1-t0).toFixed(1)} ms`);
+  }
+  // Device lost mid-use: the next call must still return the right bits (CPU fallback), not throw.
+  {
+    const A = rand(40 * 30, 77), B = rand(30 * 20, 78);
+    g.device.destroy();
+    let lost;
+    try { const C = await g.matmul(A, B, 40, 30, 20); const ref = matmulCPU(A, B, 40, 30, 20);
+          lost = C.every((v, i) => v === ref[i]) ? 'ok' : 'wrong bits'; }
+    catch (e) { lost = 'threw: ' + e.message; }
+    lines.push(`after device lost: ${lost} (backend now ${g.backend})`);
+    all &&= lost === 'ok';
+  }
+  window.__zv = { pass: all, lines };
+} catch (e) { lines.push('error: ' + e.message); window.__zv = { pass: false, lines }; }
+out.textContent = lines.join('\n');
+</script>

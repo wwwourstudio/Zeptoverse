@@ -1,6 +1,10 @@
 //! Zeptoverse as a service. `engine` is the proved state machine; `crypto` binds it to real keys;
 //! `journal` makes it durable and tamper-evident.
+#![forbid(unsafe_code)]
 pub mod crypto;
 pub mod engine;
+#[cfg(feature = "native")]
+pub mod gpujob;
+#[cfg(feature = "native")]
 pub mod journal;
 pub mod wire;

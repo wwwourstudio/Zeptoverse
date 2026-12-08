@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use zeptoverse::{
     crypto::{Deployment, Ed25519Auth, Sig},
     engine::{Event, State, N},
-    journal::Journal,
+    journal::{Checkpoint, Journal},
     wire::event_from_json,
 };
 
@@ -32,6 +32,14 @@ struct Args {
     /// Address to listen on
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: String,
+    /// SEQ:HASH the log must still contain (repeatable). Keep the latest from /health somewhere
+    /// the server can't write; a log cut short or rewritten then refuses to start.
+    #[arg(long = "checkpoint")]
+    checkpoints: Vec<Checkpoint>,
+    /// Web origin allowed to call this server from a browser (repeatable), e.g.
+    /// https://gathered.ai.studio. Without it, browsers on other sites are refused (no CORS).
+    #[arg(long = "cors-origin")]
+    cors_origins: Vec<String>,
 }
 
 /// Largest number of approvals one event may carry (approver sets are small).
@@ -62,11 +70,12 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
     let node = node.clone();
     // Signature checks and the fsync are blocking work: keep them off the async workers.
     tokio::task::spawn_blocking(move || {
-        let mut n = node.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = lock(&node);
         let Node { state, auth, journal } = &mut *n;
         let new_id = state.next_id;
-        let reason = state.explain(auth, &ev);
         if !state.apply(auth, &ev) {
+            // A rejected event changed nothing, so explaining it afterwards sees the same state.
+            let reason = state.explain(auth, &ev);
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason })))
                 .into_response();
         }
@@ -90,6 +99,15 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
     .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))
 }
 
+/// A panic while holding the lock could leave a half-applied event in memory. Never serve from
+/// that: exit, and let the restart rebuild the state from the log.
+fn lock(node: &Shared) -> std::sync::MutexGuard<'_, Node> {
+    node.lock().unwrap_or_else(|_| {
+        eprintln!("zeptoverse: FATAL: a request panicked mid-event; exiting so the log stays the truth");
+        std::process::exit(70)
+    })
+}
+
 fn s(n: N) -> String {
     n.to_string()
 }
@@ -101,7 +119,7 @@ fn entry_json(e: &zeptoverse::engine::Entry<Sig>) -> Value {
 }
 
 async fn get_state(AxState(node): AxState<Shared>) -> Json<Value> {
-    let n = node.lock().unwrap_or_else(|p| p.into_inner());
+    let n = lock(&node);
     let st = &n.state;
     Json(json!({
         "fingerprint": format!("{:032x}", st.cfg.fingerprint),
@@ -119,7 +137,7 @@ async fn get_state(AxState(node): AxState<Shared>) -> Json<Value> {
 
 async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> Response {
     let Ok(k) = id.parse::<N>() else { return err(StatusCode::BAD_REQUEST, "bad account id") };
-    let n = node.lock().unwrap_or_else(|p| p.into_inner());
+    let n = lock(&node);
     let st = &n.state;
     if !st.cfg.accounts.contains(&k) {
         return err(StatusCode::NOT_FOUND, "unknown account");
@@ -134,8 +152,32 @@ async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> 
 }
 
 async fn health(AxState(node): AxState<Shared>) -> Json<Value> {
-    let n = node.lock().unwrap_or_else(|p| p.into_inner());
-    Json(json!({ "ok": true, "seq": n.journal.seq, "fingerprint": format!("{:032x}", n.state.cfg.fingerprint) }))
+    let n = lock(&node);
+    Json(json!({ "ok": true, "seq": n.journal.seq, "checkpoint": n.journal.checkpoint(),
+                 "fingerprint": format!("{:032x}", n.state.cfg.fingerprint) }))
+}
+
+/// Exactly the listed origins, only GET/POST, only the content-type header, no credentials:
+/// every event carries its own signature, so the browser never needs cookies here.
+fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
+    use axum::http::{header, HeaderValue, Method};
+    let list: Vec<HeaderValue> = origins
+        .iter()
+        .map(|o| {
+            if o == "*" || !(o.starts_with("https://") || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")) {
+                eprintln!("zeptoverse: --cors-origin must be an exact https:// origin (or localhost for testing), got {o}");
+                std::process::exit(1);
+            }
+            HeaderValue::from_str(o.trim_end_matches('/')).unwrap_or_else(|_| {
+                eprintln!("zeptoverse: bad --cors-origin {o}");
+                std::process::exit(1)
+            })
+        })
+        .collect();
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(list)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE])
 }
 
 #[tokio::main]
@@ -146,7 +188,7 @@ async fn main() {
         let d: Deployment = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", a.deployment))?;
         let auth = d.auth()?;
         let mut state = d.genesis()?;
-        let journal = Journal::open(&a.log, &mut state, &auth)?;
+        let journal = Journal::open_checked(&a.log, &mut state, &auth, &a.checkpoints)?;
         Ok(Node { state, auth, journal })
     };
     let node = match run() {
@@ -157,8 +199,8 @@ async fn main() {
         }
     };
     eprintln!(
-        "zeptoverse: deployment {:032x}, {} events replayed, listening on {}",
-        node.state.cfg.fingerprint, node.journal.seq, a.listen
+        "zeptoverse: deployment {:032x}, {} events replayed, checkpoint {}, listening on {}",
+        node.state.cfg.fingerprint, node.journal.seq, node.journal.checkpoint(), a.listen
     );
     let shared: Shared = Arc::new(Mutex::new(node));
     let app = Router::new()
@@ -167,6 +209,7 @@ async fn main() {
         .route("/v1/accounts/:id", get(get_account))
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(cors(&a.cors_origins))
         .with_state(shared);
     let listener = tokio::net::TcpListener::bind(&a.listen).await.unwrap_or_else(|e| {
         eprintln!("zeptoverse: cannot listen on {}: {e}", a.listen);

@@ -1,0 +1,25 @@
+[package]
+name = "zeptoverse-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Zeptoverse's signing, fingerprint and verification code, compiled to WebAssembly for the browser SDK"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# The exact same code the server runs: no browser re-implementation that could drift.
+zeptoverse = { path = "../../service", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+serde_json = "1"
+hex = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
