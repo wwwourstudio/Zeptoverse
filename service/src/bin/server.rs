@@ -53,6 +53,16 @@ struct Args {
     /// pushes it to the owner's phone). Alerts also stream at GET /v1/alerts.
     #[arg(long)]
     alert_cmd: Option<String>,
+    /// Settled transfers kept in memory (the log keeps them all). 0 keeps every one.
+    #[arg(long, default_value_t = 1_000_000)]
+    keep_settled: usize,
+    /// Save a snapshot (LOG.snap) every this many events, so a restart re-checks signatures only
+    /// for events after it. 0 turns snapshots off.
+    #[arg(long, default_value_t = 100_000)]
+    snapshot_every: u64,
+    /// Ignore any snapshot and re-check every event since genesis.
+    #[arg(long)]
+    full_replay: bool,
 }
 
 /// The advisor running inside the server: it must see a transfer before anyone can settle it.
@@ -283,6 +293,9 @@ impl zeptoverse::engine::Auth for Pre<'_> {
 
 #[derive(Clone)]
 struct Shared {
+    snap_path: Arc<String>,
+    snap_every: u64,
+    snap_busy: Arc<std::sync::atomic::AtomicBool>,
     node: Arc<Mutex<Node>>,
     commit: Arc<Commit>,
     auth: Arc<Ed25519Auth>,
@@ -319,7 +332,7 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             }
         };
         let presig = sig_of(&ev);
-        let (seq, out, alert) = {
+        let (seq, out, alert, snap) = {
             let mut n = lock(&app);
             let Node { state, auth, journal, advisor } = &mut *n;
             let checks = Pre { inner: auth, ok: pre.zip(presig.as_ref()).map(|((p, m), s)| (p, m, s)) };
@@ -353,8 +366,14 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
                 }
             }
             // Staged under the lock, so the log order is the order events were applied.
+            let before = journal.seq;
             let (bytes, seq, head) = journal.stage(&batch);
             app.commit.push(bytes, seq, head.clone());
+            // Crossed a snapshot boundary: copy the state now (it matches `seq` exactly), write it
+            // once those events are on disk, off the lock. One snapshot at a time.
+            let snap = (app.snap_every > 0 && seq / app.snap_every > before / app.snap_every
+                && !app.snap_busy.swap(true, std::sync::atomic::Ordering::AcqRel))
+                .then(|| (seq, head.clone(), state.clone()));
             let mut out = json!({ "applied": true, "seq": seq, "logHead": head });
             if matches!(ev, Event::Submit { .. }) {
                 out["id"] = json!(new_id.to_string());
@@ -365,10 +384,19 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
                     out["heldUntil"] = al["heldUntil"].clone();
                 }
             }
-            (seq, out, alert)
+            (seq, out, alert, snap)
         };
         // Answer only once it's on disk; alerts likewise.
         app.commit.wait(seq);
+        if let Some((sq, hd, st)) = snap {
+            let (path, busy) = (app.snap_path.clone(), app.snap_busy.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = zeptoverse::journal::Snapshot::write(&path, sq, &hd, &st) {
+                    eprintln!("zeptoverse: snapshot at {sq} failed ({e}); the log is unaffected");
+                }
+                busy.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
         if let Some(al) = &alert {
             if let Some(adv) = lock(&app).advisor.as_ref() {
                 raise(adv, al);
@@ -426,7 +454,7 @@ async fn get_state(AxState(node): AxState<Shared>, axum::extract::Query(q): axum
         let frozen: Vec<N> = st.frozen.iter().take(PAGE_MAX).copied().collect();
         let temp: Vec<(N, N)> = st.temp_frozen.iter().take(PAGE_MAX).copied().collect();
         ((st.now, st.next_id, st.supply, n.journal.seq, n.journal.head().to_string()), accts, next, queue, more_q, frozen, temp,
-         (st.account_set.len(), st.queue.len(), st.settled.len()))
+         (st.account_set.len(), st.queue.len(), st.settled_total))
     };
     let (now, next_id, supply, seq, log_head) = head;
     let durable = node.commit.durable().0;
@@ -530,7 +558,24 @@ async fn main() {
         let d: Deployment = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", a.deployment))?;
         let auth = Arc::new(d.auth()?);
         let mut state = d.genesis()?;
-        let journal = Journal::open_checked(&a.log, &mut state, &auth, &a.checkpoints)?;
+        state.settled_cap = (a.keep_settled > 0).then_some(a.keep_settled);
+        let snap_path = format!("{}.snap", a.log);
+        let snap = if a.full_replay {
+            None
+        } else {
+            match zeptoverse::journal::Snapshot::read(&snap_path, state.cfg.fingerprint) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("zeptoverse: ignoring snapshot ({e}); re-checking the whole log");
+                    None
+                }
+            }
+        };
+        let from = snap.as_ref().map_or(0, |s| s.seq);
+        let journal = Journal::open_from(&a.log, &mut state, &auth, &a.checkpoints, snap)?;
+        if from > 0 {
+            eprintln!("zeptoverse: started from the snapshot at {from}; signatures re-checked for the {} events after it", journal.seq - from);
+        }
         let advisor = match &a.advisor_key {
             None => None,
             Some(path) => {
@@ -590,7 +635,8 @@ async fn main() {
         std::process::exit(1)
     });
     let commit = Arc::new(Commit::new(file, node.journal.seq, node.journal.head().to_string()));
-    let shared = Shared { auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()), node: Arc::new(Mutex::new(node)), commit };
+    let shared = Shared { snap_path: Arc::new(format!("{}.snap", a.log)), snap_every: a.snapshot_every,
+        snap_busy: Default::default(), auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()), node: Arc::new(Mutex::new(node)), commit };
     let app = Router::new()
         .route("/v1/events", post(post_event))
         .route("/v1/state", get(get_state))

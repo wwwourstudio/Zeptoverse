@@ -316,6 +316,12 @@ pub struct State<S> {
     pub advice: BTreeMap<N, N>,
     /// `cfg.accounts` as a set, for O(log n) membership.
     pub account_set: BTreeSet<N>,
+    /// Service-only, not part of Lean's state: keep at most this many settled transfers in
+    /// memory (the log holds them all; nothing at run time reads old ones). `None` keeps all,
+    /// as the conformance tests do.
+    pub settled_cap: Option<usize>,
+    /// Settled transfers ever, including those dropped from memory.
+    pub settled_total: u64,
 }
 
 /// Events. The JSON wire format lives in `wire.rs`.
@@ -389,6 +395,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             captures: NatMap::default(),
             advice: BTreeMap::new(),
             account_set,
+            settled_cap: None,
+            settled_total: 0,
         })
     }
 
@@ -537,6 +545,10 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.advice.remove(id);
                 self.recent.push((e.payer, e.amount, self.now));
                 self.settled.push_front((e, self.now));
+                self.settled_total += 1;
+                if let Some(cap) = self.settled_cap {
+                    self.settled.truncate(cap);
+                }
                 true
             }
             Event::Freeze { key, approvals } => {

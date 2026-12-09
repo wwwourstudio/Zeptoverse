@@ -15,7 +15,7 @@ fn key(seed: u8) -> P256 {
     P256::from_slice(&[seed; 32]).unwrap()
 }
 fn pk_hex(k: &P256) -> String {
-    hex::encode(k.verifying_key().to_encoded_point(false).as_bytes())
+    hex::encode(k.verifying_key().to_sec1_point(false).as_bytes())
 }
 fn passkey(k: &P256) -> Passkey {
     Passkey { key: *k.verifying_key(), rp_id: RP.into(), origins: vec![ORIGIN.into()] }

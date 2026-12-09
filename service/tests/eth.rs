@@ -1,7 +1,6 @@
 //! Ethereum wallet signatures, checked against ethers.js (an independent EIP-712 implementation):
 //! same digest, same typed data, same signer, and every tampered or malleated form refused.
 use serde_json::Value;
-use k256::elliptic_curve::bigint::Encoding;
 use zeptoverse::eip712;
 use zeptoverse::engine::N;
 
@@ -35,7 +34,7 @@ fn ethers_signatures_recover_to_the_signer() {
 
 #[test]
 fn tampering_and_malleability_are_refused() {
-    let n: k256::U256 = <k256::Secp256k1 as k256::elliptic_curve::Curve>::ORDER; // secp256k1 group order
+    let n: k256::U256 = *<k256::Secp256k1 as k256::elliptic_curve::Curve>::ORDER; // secp256k1 group order
     for v in vectors() {
         let (m, s, a) = (msg(&v), sig(&v), addr(&v));
         // any changed field (amount, id, epoch, time, or the deployment) → a different signer

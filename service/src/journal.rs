@@ -5,7 +5,7 @@
 //! and the chain must be unbroken. Anything else means tampering, and the server refuses to start.
 
 use crate::crypto::{Ed25519Auth, Sig};
-use crate::engine::{Event, State};
+use crate::engine::{Event, State, N};
 use crate::wire::{event_from_json, event_to_json};
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,14 @@ impl Journal {
 
     /// As `open`, and fails unless the log still contains every checkpoint.
     pub fn open_checked(path: &str, state: &mut State<Sig>, auth: &Ed25519Auth, checkpoints: &[Checkpoint]) -> Result<Journal, String> {
+        Self::open_from(path, state, auth, checkpoints, None)
+    }
+
+    /// As `open_checked`, starting from a snapshot: every log line's hash chain is still checked,
+    /// but events up to the snapshot aren't re-applied (no signature checks), and the snapshot's
+    /// position must be on the chain with the same head.
+    pub fn open_from(path: &str, state: &mut State<Sig>, auth: &Ed25519Auth, checkpoints: &[Checkpoint],
+                     snap: Option<Snapshot>) -> Result<Journal, String> {
         let fp = format!("{:032x}", state.cfg.fingerprint);
         // One writer per log, enforced by the OS: a second server would fork the chain.
         let mut file = OpenOptions::new().create(true).append(true).read(true).open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -100,6 +108,15 @@ impl Journal {
         let mut seq = 0u64;
         let mut hashes: Vec<String> = Vec::new();
         let mut last = None;
+        let mut snap = snap;
+        if let Some(sn) = &snap {
+            if sn.state.cfg != state.cfg {
+                return Err("snapshot is of a different deployment".into());
+            }
+            if sn.seq == 0 {
+                snap = None;
+            }
+        }
         for (i, l) in lines.enumerate() {
             let line: Line = serde_json::from_str(&l).map_err(|e| format!("log line {}: {e} — the log was altered", i + 2))?;
             let event = event_from_json(&line.event).map_err(|e| format!("log line {}: {e}", i + 2))?;
@@ -107,13 +124,27 @@ impl Journal {
             if line.seq != seq + 1 || line.prev != head || line.hash != link(&head, &ev_json) {
                 return Err(format!("log line {}: hash chain broken — the log was altered", i + 2));
             }
-            if !state.apply(auth, &event) {
+            let covered = snap.as_ref().is_some_and(|sn| line.seq <= sn.seq);
+            if covered {
+                if snap.as_ref().is_some_and(|sn| line.seq == sn.seq) {
+                    let sn = snap.take().unwrap();
+                    if sn.head != line.hash {
+                        return Err(format!("snapshot at {} doesn't match the log there (head {} vs {})", sn.seq, sn.head, line.hash));
+                    }
+                    let cap = state.settled_cap;
+                    *state = sn.state;
+                    state.settled_cap = cap;
+                }
+            } else if !state.apply(auth, &event) {
                 return Err(format!("log line {}: event no longer applies — the log was altered", i + 2));
             }
             head = line.hash;
             seq = line.seq;
             hashes.push(head.clone());
             last = Some(event);
+        }
+        if let Some(sn) = snap {
+            return Err(format!("snapshot is at {} but the log ends at {seq} — the log was cut short", sn.seq));
         }
         for c in checkpoints {
             match hashes.get((c.seq as usize).wrapping_sub(1)) {
@@ -193,5 +224,72 @@ impl Journal {
 
     pub fn head(&self) -> &str {
         &self.head
+    }
+}
+
+/// A saved state at a log position, so a restart needn't re-check every signature since genesis.
+/// It's trusted like the machine it's on (it skips signature checks for what it covers), so
+/// loading it checks what can be checked: the deployment, the content hash, the log's hash chain
+/// at its position, and the conservation and solvency invariants. `zeptoverse --full-replay`
+/// ignores snapshots.
+pub struct Snapshot {
+    pub seq: u64,
+    pub head: String,
+    pub state: State<Sig>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapMeta {
+    zeptoverse_snapshot: u32,
+    seq: u64,
+    head: String,
+    fingerprint: String,
+    state_hash: String,
+}
+
+impl Snapshot {
+    /// Writes `path` atomically: a temporary file, fsync'd, then renamed over the old one.
+    pub fn write(path: &str, seq: u64, head: &str, state: &State<Sig>) -> std::io::Result<()> {
+        let body = serde_json::to_string(state).map_err(std::io::Error::other)?;
+        let meta = SnapMeta { zeptoverse_snapshot: 1, seq, head: head.to_string(),
+                              fingerprint: format!("{:032x}", state.cfg.fingerprint),
+                              state_hash: blake3::hash(body.as_bytes()).to_hex().to_string() };
+        let tmp = format!("{path}.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(serde_json::to_string(&meta).map_err(std::io::Error::other)?.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Reads and checks a snapshot. `Ok(None)` if there is none.
+    pub fn read(path: &str, fingerprint: N) -> Result<Option<Snapshot>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        let (m, body) = text.split_once('\n').ok_or("snapshot: no state")?;
+        let meta: SnapMeta = serde_json::from_str(m).map_err(|e| format!("snapshot header: {e}"))?;
+        if meta.fingerprint != format!("{fingerprint:032x}") {
+            return Err("snapshot is of a different deployment".into());
+        }
+        if blake3::hash(body.as_bytes()).to_hex().as_str() != meta.state_hash {
+            return Err("snapshot content doesn't match its hash".into());
+        }
+        let state: State<Sig> = serde_json::from_str(body).map_err(|e| format!("snapshot state: {e}"))?;
+        // Zeptoverse's invariant, the parts a snapshot could break: money conserved, everyone solvent.
+        if crate::engine::total(&state.cfg.accounts, &state.bal) != Some(state.supply) {
+            return Err("snapshot fails conservation: balances don't add up to the supply".into());
+        }
+        if state.cfg.accounts.iter().any(|&p| state.queued_by(p) > state.bal.get(p)) {
+            return Err("snapshot fails solvency: someone has queued more than they hold".into());
+        }
+        Ok(Some(Snapshot { seq: meta.seq, head: meta.head, state }))
     }
 }

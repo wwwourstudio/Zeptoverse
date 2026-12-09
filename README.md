@@ -156,7 +156,9 @@ money or break the guarantees.
   - If a write fails, the process exits rather than serve a state the disk doesn't have.
 - **HTTP (`bin/server.rs`).**
   - `POST /v1/events`, `GET /v1/state`, `GET /v1/accounts/{id}` and `GET /health`.
-  - Events are applied one at a time. Bodies are capped at 64 KB and approvals at 32.
+  - Events are applied one at a time, in order; bodies are capped at 64 KB and approvals at 32.
+  - `GET /v1/state` is a summary plus one page: `?from=ACCOUNT&limit=N` (100 by default, 1,000
+    at most) and `?queueBefore=ID`, with `nextAccountsFrom` / `nextQueueBefore` cursors.
   - Numbers travel as decimal strings, so 128-bit values survive JavaScript.
 
 ### How we know the Rust is the Lean
@@ -266,11 +268,57 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
   breaking the chain.
 - **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
   higher nonce is refused, and is re-signed.
-- **Not yet built:**
-  - snapshots, so a very long log doesn't need a full replay on start (memory and start time
-    grow with history, because settled transfers are kept);
-  - replication to a standby;
-  - a dashboard.
+- **Not yet built:** replication to a standby; log rotation; a dashboard; accounts added after
+  genesis (today a new account means a new deployment).
+
+## Scale and performance
+
+Measured on a 2-core machine with a real disk (`service/scripts/load.sh`, `tests/perf.rs`):
+
+| | Before | Now |
+|---|---|---|
+| Accepted events/s, 16 clients | 4,804 | 12,598 |
+| Accepted events/s, 64 clients | 4,302 | 12,431 |
+| Accepted events/s, 1 client | 3,884 | 4,448 |
+| One transfer, 100k accounts (engine) | 5.2 ms | 1.3 µs |
+| One settle with 1M settled in history | 7.8 ms | 0.2 µs |
+| `GET /v1/state`, 100k accounts | 9.4 MB, 0.31 s, under the lock | 9.6 KB, 0.4 ms |
+| Transfers/s while 30 readers poll state | 0 | ~7,000–10,000 |
+| Restart, 65k-event log, 100k accounts | 3.3 s | 1.9 s (from a snapshot) |
+
+What changed:
+- **Indexed engine.** The queue, recent settles and the account list are indexed, with exact
+  running sums (256-bit, so they match Lean's unbounded numbers). Still Rust == Lean on 60,000
+  steps, and equal to a plain-scan reference engine (`tests/naive/`) on 240,000 random steps with
+  extreme windows and sums past u128 (`tests/differential.rs`).
+- **Group commit.** Events apply in order under the lock; whichever waiting request finds the disk
+  idle writes everything staged with one write and one fsync. A request is answered only once its
+  event is on disk. Reads (`/v1/state`) may show events a few milliseconds before they're durable;
+  `durableSeq` says how far the disk has caught up, and `/health` checkpoints are always durable.
+- **Signatures checked outside the lock.** A transfer with a bad signature is refused without
+  touching it.
+- **Snapshots.** `LOG.snap` every `--snapshot-every` events (100,000 by default). On start the
+  whole log's hash chain is still checked, the snapshot must sit on it with the same head, and
+  its state must conserve money and keep everyone solvent; only events after it are re-applied
+  with signature checks. A snapshot that fails a check is ignored (full replay). A log shorter
+  than its snapshot is refused: that's a rollback. `--full-replay` ignores snapshots.
+  A snapshot is trusted like the machine it's on.
+- **Bounded memory.** `--keep-settled N` (1,000,000 by default) keeps the newest settled
+  transfers in memory; the log keeps all of them.
+- **Crash-tested.** `scripts/load.sh` kills the server with SIGKILL under load and checks that
+  every acknowledged event is in the log after restart.
+
+**Limits that remain:** one writer (no replication yet); accounts are fixed at genesis; the
+global velocity hold means everyone's transfers wait longer when total flow is high, by design,
+which at very large scale costs honest users time.
+
+## Dependencies and upgrades
+
+See [UPGRADING.md](UPGRADING.md). In short: Rust is pinned (`rust-toolchain.toml`), crates are
+locked, CI runs `cargo deny` and `cargo audit`, Dependabot proposes updates, and crypto crates
+are pinned against outside references (RFC 8032, OpenSSL, ethers.js) in `tests/kat.rs` and
+`tests/eth.rs`. The December 2026 upgrade cleared four RustSec advisories and caught one API
+change that would otherwise have accepted malleated wallet signatures.
 
 ## Neural nets: advise, never decide
 
@@ -294,7 +342,7 @@ advisor polling from outside would lose that race):
 zeptoverse --advisor-key advisor.key --alert-cmd 'curl -s -d @- https://ntfy.sh/my-wallet-alerts'
 ```
 
-- The model is a 9 → 16 → 8 → 1 neural net, about a microsecond a call on the CPU (no GPU).
+- The model is a 10 → 64 → 32 → 1 neural net: about 3 µs a call, 27 µs with its features, on the CPU (no GPU).
 - Features (`risk::FEATURES`): an unfamiliar payee (trust is earned over 3 payments and 500 ticks,
   so one "warm-up" payment earns a thief's address almost nothing); a payee address that copies
   both ends of one you've paid (address poisoning); size against your usual; share of the balance;
@@ -311,11 +359,20 @@ zeptoverse --advisor-key advisor.key --alert-cmd 'curl -s -d @- https://ntfy.sh/
 **Training.** `python3 advisor/train.py` writes `advisor/model.json`, `service/src/risk_weights.rs`
 and `service/tests/risk-vectors.json` (Rust must reproduce Python's features and scores; it does,
 to 1e-9). The data is **synthetic**: rates and shapes from the generator in that file, not
-measured fraud. Retrain on real labelled traffic before trusting the numbers it prints. On its
-held-out synthetic data, at 1% of normal transfers held, it catches nearly all look-alike
-addresses, drains, bursts, dormant-account sweeps, warm-ups and drips. It does **not** catch a
-careful thief whose payment looks like a normal one (about 2%), or a patient one who pays a
-new address small amounts for longer than the trust period first; nothing that only looks at
+measured fraud. Retrain on real labelled traffic before trusting the numbers it prints.
+
+On held-out synthetic data, at 1% of ordinary transfers held (`advisor/model_v1.json` against the
+current model, same data):
+
+| | v1 | v2 (now) |
+|---|---|---|
+| Missed attacks, six known kinds | 9.5% | 4.9% (48% fewer) |
+| Missed patient warm-ups (small payments past the trust period, then a drain) | 99.75% | 1.3% |
+| False alarms on a brand-new user's first payment | 0.57% | 0.09% |
+
+v2 added a "payee jump" feature (the amount against the most ever sent to that payee), examples
+of brand-new users, the patient warm-up attack, and a bigger net. It still does **not** catch a
+careful thief whose payment looks like a normal one (about 1–2%); nothing that only looks at
 transfers can. For those the owner has to see it: every payment to an address the payer has
 never paid raises a `notice` alert (not held), and holds, freezes and two approvers still apply.
 

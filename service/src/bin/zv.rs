@@ -142,7 +142,7 @@ fn parse_approvals(xs: &[String]) -> Vec<(N, Sig)> {
 fn main() {
     match Cli::parse().cmd {
         Cmd::Keygen { name } => {
-            let k = SigningKey::generate(&mut rand::rngs::OsRng);
+            let k = SigningKey::from_bytes(&{ use rand::RngCore; let mut b = [0u8; 32]; rand::rngs::OsRng.fill_bytes(&mut b); b });
             let path = format!("{name}.key");
             // Created owner-only and only if new: no window where the secret is readable by
             // others, and never overwriting an existing key.

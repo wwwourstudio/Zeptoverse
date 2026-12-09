@@ -112,7 +112,8 @@ pub fn typed_data(msg: &[N]) -> Option<Value> {
 pub fn recover(msg: &[N], sig: &[u8; 65]) -> Option<[u8; 20]> {
     let d = digest(msg)?;
     let s = Signature::from_slice(&sig[..64]).ok()?;
-    if s.normalize_s().is_some() {
+    // (k256 0.14: normalize_s returns the low-s form; it differs exactly when s was high.)
+    if s.normalize_s() != s {
         return None;
     }
     let v = match sig[64] {
@@ -125,7 +126,7 @@ pub fn recover(msg: &[N], sig: &[u8; 65]) -> Option<[u8; 20]> {
 }
 
 pub fn address_of(vk: &VerifyingKey) -> [u8; 20] {
-    let p = vk.to_encoded_point(false);
+    let p = vk.to_sec1_point(false);
     let h = keccak(&[&p.as_bytes()[1..]]);
     h[12..].try_into().unwrap()
 }
@@ -133,7 +134,7 @@ pub fn address_of(vk: &VerifyingKey) -> [u8; 20] {
 /// Signs as a wallet would (for tests and tools; real users sign in their wallet).
 pub fn sign(key: &SigningKey, msg: &[N]) -> Option<[u8; 65]> {
     let d = digest(msg)?;
-    let (s, rid) = key.sign_prehash_recoverable(&d).ok()?;
+    let (s, rid) = key.sign_prehash_recoverable(&d);
     let mut out = [0u8; 65];
     out[..64].copy_from_slice(&s.to_bytes());
     out[64] = 27 + rid.to_byte();

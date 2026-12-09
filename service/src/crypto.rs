@@ -61,7 +61,7 @@ impl PublicKey {
             PublicKey::Passkey(p) => {
                 // the key, the site and every allowed origin are part of the deployment
                 let mut v = vec![3u8, 65];
-                v.extend(p.key.to_encoded_point(false).as_bytes());
+                v.extend(p.key.to_sec1_point(false).as_bytes());
                 for part in std::iter::once(&p.rp_id).chain(p.origins.iter()) {
                     v.extend((part.len() as u32).to_be_bytes());
                     v.extend(part.as_bytes());
@@ -251,7 +251,7 @@ impl Deployment {
             let tagged = match &pk {
                 // A passkey's identity is its key alone: the same passkey can't hide behind two ids
                 // by listing different origins.
-                PublicKey::Passkey(p) => [&[3u8][..], p.key.to_encoded_point(false).as_bytes()].concat(),
+                PublicKey::Passkey(p) => [&[3u8][..], p.key.to_sec1_point(false).as_bytes()].concat(),
                 other => other.tagged_bytes(),
             };
             if reg.insert(id, pk).is_some() {

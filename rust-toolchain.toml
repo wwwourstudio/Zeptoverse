@@ -1,0 +1,7 @@
+# One Rust for everyone: CI, the service and the WebAssembly core. A new Rust (with new lints and
+# codegen) arrives as a deliberate change to this file, tested like any other.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

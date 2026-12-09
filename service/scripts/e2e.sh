@@ -214,6 +214,36 @@ expect "the owner cancels it" 200 "$($ZV cancel --deployment adv.json --key dave
 stop
 "$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key bob.key >/dev/null 2>err.txt & P2=$!; sleep 1
 if kill -0 $P2 2>/dev/null; then kill $P2; bad "server ran with a wrong advisor key"; else ok "a wrong advisor key is refused at start"; fi
+echo "— snapshots: restart without re-checking every signature"
+"$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 4 >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for n in 1 2 3 4 5 6; do post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $((900 + n)))" >/dev/null
+  I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); post "$($ZV settle --id $I)" >/dev/null; done
+sleep 0.5; state; cp state.json before.json; stop
+[ -s snap.log.snap ] && ok "a snapshot was written ($(head -c 80 snap.log.snap | python3 -c 'import sys,json; print("at", json.loads(sys.stdin.readline() + "\"}" if False else open("snap.log.snap").readline())["seq"])'))" || bad "no snapshot"
+same() { state; python3 -c "
+import json; a=json.load(open('before.json')); b=json.load(open('state.json')); [d.pop(k,None) for d in (a,b) for k in ('logHead',)]; raise SystemExit(a!=b)"; }
+"$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 4 >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+grep -q "started from the snapshot" srv.err && same && ok "restart from the snapshot reaches the identical state" || bad "snapshot restart: $(cat srv.err)"
+stop
+python3 - <<'P'
+m, b = open('snap.log.snap').read().split('\n', 1)
+open('snap.log.snap', 'w').write(m + '\n' + b.replace('"supply":"', '"supply":"9', 1) if '"supply":"' in b else m + '\n' + b.replace('"supply":', '"supply":9', 1))
+P
+"$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 0 >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+grep -q "ignoring snapshot" srv.err && same && ok "a tampered snapshot is ignored and the full replay is identical ($(grep -o 'ignoring snapshot ([^)]*' srv.err | cut -c19-))" || bad "tampered snapshot: $(cat srv.err)"
+stop
+"$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 4 >/dev/null 2>/dev/null & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for n in 950 951; do post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $n)" >/dev/null
+  I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); post "$($ZV settle --id $I)" >/dev/null; done
+sleep 0.5; stop   # a fresh, valid snapshot at 16
+head -n -3 snap.log > s2 && mv s2 snap.log
+"$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" >/dev/null 2>err.txt & P2=$!; sleep 1
+if kill -0 $P2 2>/dev/null; then kill $P2; bad "log cut behind its snapshot still started"; else ok "a log cut short behind its snapshot is refused (rollback): $(cut -c1-90 err.txt)"; fi
+
 echo
 echo "E2E: $PASS passed, $FAIL failed  (workdir $W)"
 [ $FAIL -eq 0 ]

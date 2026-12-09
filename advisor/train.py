@@ -16,9 +16,10 @@ import json, math, os, sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NF = 9
+NF = 10
 FEATURES = ["unfamiliar_payee", "lookalike", "amount_vs_usual", "drain", "burst", "dormant",
-            "thin_history", "payee_unfunded", "fresh_outflow"]
+            "thin_history", "payee_unfunded", "fresh_outflow", "payee_jump"]
+HIDDEN = [64, 32]
 BURST_WINDOW = 20          # ticks
 DORMANT_SCALE = 2000.0     # ticks
 TRUST_PAYMENTS = 3         # a payee is familiar after this many payments…
@@ -51,9 +52,11 @@ def features(ctx):
     now = float(ctx["now"])
     payee = norm_addr(ctx["payee"])
     seen = {}                                            # address -> (payments, first paid at)
+    most = {}                                            # address -> largest amount paid
     for h in hist:
         a = norm_addr(h[0]); n, first = seen.get(a, (0, float(h[2])))
         seen[a] = (n + 1, min(first, float(h[2])))
+        most[a] = max(most.get(a, 0.0), float(h[1]))
     def familiar(a):
         n, first = seen.get(a, (0, now))
         return min(1.0, n / TRUST_PAYMENTS) * min(1.0, max(0.0, now - first) / TRUST_AGE)
@@ -76,7 +79,12 @@ def features(ctx):
     burst = min(1.0, float(ctx["recent"]) / 5.0)
     thin = 1.0 / (1.0 + len(hist))
     unfunded = 1.0 if int(ctx["payee_balance"]) == 0 else 0.0
-    return [1.0 - fam, look, ratio, drain, burst, dormant, thin, unfunded, fresh]
+    # How far past the most this payer ever sent this payee (0 for a payee never paid: the first
+    # feature covers that). A patient thief warms an address up with small payments, then drains.
+    jump = 0.0
+    if payee in most:
+        jump = max(0.0, min(3.0, math.log10((amt + 1.0) / (most[payee] + 1.0)))) / 3.0
+    return [1.0 - fam, look, ratio, drain, burst, dormant, thin, unfunded, fresh, jump]
 
 
 # ---------- synthetic contexts (ASSUMPTIONS) ----------
@@ -104,6 +112,8 @@ def base_user(rng):
 
 def benign(rng):
     contacts, hist, median, now, balance = base_user(rng)
+    if rng.random() < 0.05:                              # a brand-new user's first, ordinary payment
+        hist = []
     if rng.random() < 0.03 and hist:                    # a user coming back after a long break
         shift = int(rng.uniform(2000, 20000))
         hist = [[a, m, max(0, t - shift)] for a, m, t in hist]
@@ -144,6 +154,11 @@ def attack(rng, kind):
             hist = [[payee, max(1, int(median * rng.uniform(0.02, 1.0))), max(0, now - int(rng.integers(21, 400)))]] + hist
         amount = int(balance * rng.uniform(0.3, 1.0))
         unfunded = False
+    elif kind == "patient":                             # warms an address up past the trust period, then drains
+        for i in range(int(rng.integers(3, 6))):
+            hist = [[payee, max(1, int(median * rng.uniform(0.02, 0.5))), max(0, now - 100 - int(rng.integers(150, 300)) * i)]] + hist
+        amount = int(balance * rng.uniform(0.3, 1.0))
+        unfunded = False
     elif kind == "drip":                                # slices spaced out past the burst window
         for i in range(int(rng.integers(0, 4))):
             hist = [[payee, int(balance * 0.15), max(0, now - 25 * (i + 1))]] + hist
@@ -154,7 +169,7 @@ def attack(rng, kind):
     return dict(history=hist, now=now, balance=balance, amount=max(1, min(amount, balance)),
                 payee=payee, recent=recent, payee_balance=0 if unfunded else 1)
 
-KINDS = ["poisoning", "drain", "burst", "dormant", "warmup", "drip", "evasive"]
+KINDS = ["poisoning", "drain", "burst", "dormant", "warmup", "drip", "patient", "evasive"]
 
 def dataset(rng, n_benign, n_each):
     ctx, y, kind = [], [], []
@@ -209,7 +224,7 @@ def main(seed=20261208):
     _, Xtr, ytr, _ = dataset(rng, 40000, 4000)
     ctx_te, Xte, yte, kte = dataset(rng, 20000, 2000)
     w = np.where(ytr == 1, (ytr == 0).sum() / (ytr == 1).sum(), 1.0)
-    params = train(init(rng, [NF, 16, 8, 1]), Xtr, ytr, w, rng)
+    params = train(init(rng, [NF, *HIDDEN, 1]), Xtr, ytr, w, rng, steps=24000)
     p = forward(params, Xte)[-1][:, 0]
 
     # Threshold: advise on at most 1% of normal transfers (held-out).

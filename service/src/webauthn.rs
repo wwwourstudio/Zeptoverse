@@ -119,7 +119,7 @@ pub fn check(pk: &Passkey, msg: &[N], a: &Assertion) -> Result<(), &'static str>
     let sig = Signature::from_der(&a.signature).map_err(|_| "signature is not ASN.1 DER")?;
     // Some authenticators produce high-s signatures; both forms are the same approval, and replays
     // are stopped by nonces and epochs, not by signature uniqueness.
-    let sig = sig.normalize_s().unwrap_or(sig);
+    let sig = sig.normalize_s();
     let mut h = Sha256::new();
     h.update(ad);
     h.update(Sha256::digest(&a.client_data_json));

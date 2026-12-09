@@ -16,9 +16,9 @@ mod weights {
 }
 pub use weights::THRESHOLD;
 
-pub const NF: usize = 9;
+pub const NF: usize = 10;
 pub const FEATURES: [&str; NF] = ["unfamiliar_payee", "lookalike", "amount_vs_usual", "drain", "burst", "dormant",
-                                  "thin_history", "payee_unfunded", "fresh_outflow"];
+                                  "thin_history", "payee_unfunded", "fresh_outflow", "payee_jump"];
 /// Ticks counted as a burst.
 pub const BURST_WINDOW: N = 20;
 const DORMANT_SCALE: f64 = 2000.0;
@@ -68,10 +68,14 @@ pub fn features(c: &Context) -> [f64; NF] {
     let payee = norm(&c.payee);
     // address -> (payments, first paid at)
     let mut seen: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut most: BTreeMap<String, f64> = BTreeMap::new();
     for h in &c.history {
-        let e = seen.entry(norm(&h.0)).or_insert((0.0, h.2 as f64));
+        let a = norm(&h.0);
+        let e = seen.entry(a.clone()).or_insert((0.0, h.2 as f64));
         e.0 += 1.0;
         e.1 = e.1.min(h.2 as f64);
+        let m = most.entry(a).or_insert(0.0);
+        *m = m.max(h.1 as f64);
     }
     let familiar = |a: &str| match seen.get(a) {
         None => 0.0,
@@ -104,7 +108,10 @@ pub fn features(c: &Context) -> [f64; NF] {
         out_new += amt;
     }
     let fresh = (out_new / ((c.balance as f64) + out_all).max(1.0)).min(1.0);
-    [1.0 - fam, look, ratio, drain, burst, dormant, thin, unfunded, fresh]
+    // How far past the most this payer ever sent this payee (a patient thief warms an address up
+    // with small payments, then drains); 0 for a payee never paid, which the first feature covers.
+    let jump = most.get(&payee).map_or(0.0, |&m| ((amt + 1.0) / (m + 1.0)).log10().clamp(0.0, 3.0) / 3.0);
+    [1.0 - fam, look, ratio, drain, burst, dormant, thin, unfunded, fresh, jump]
 }
 
 fn layer<const I: usize, const O: usize>(x: &[f64; I], w: &[[f64; O]; I], b: &[f64; O], relu: bool) -> [f64; O] {
@@ -168,6 +175,9 @@ pub fn reasons(c: &Context, f: &[f64; NF]) -> Vec<&'static str> {
     }
     if f[7] == 1.0 {
         r.push("the payee account has never held any money");
+    }
+    if f[9] >= 0.5 {
+        r.push("it's far more than you've ever sent this payee");
     }
     if f[8] >= 0.4 && f[3] < 0.8 {
         r.push("a large share of the money has recently gone to new payees");
