@@ -8,6 +8,8 @@ pub mod engine;
 pub mod gpujob;
 #[cfg(feature = "native")]
 pub mod journal;
+#[cfg(feature = "native")]
+pub mod pqtls;
 pub mod risk;
 pub mod webauthn;
 pub mod wire;

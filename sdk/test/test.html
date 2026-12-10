@@ -192,6 +192,35 @@ try {
   ok('alert text is never parsed as HTML', !window.__pwned && evil.element.shadowRoot.querySelector('img') === null);
   evil.close();
 
+  // ---- Quantum Lock: the ledger over post-quantum TLS (X25519MLKEM768, --pq-only) ----
+  await throws('Quantum Lock refuses a plain-http ledger', () => Z.connect({ server: fx.ledger, deployment: 'deployment.json', quantumLock: true }), 'did not say which key exchange');
+  const pq = await Z.connect({ server: fx.pqLedger, deployment: 'deployment.json', pin: fx.fingerprint, quantumLock: true });
+  ok('Quantum Lock connects over post-quantum TLS', pq.quantum.locked === true && pq.quantum.kx === 'X25519MLKEM768', JSON.stringify(pq.quantum));
+  const badge = Z.quantumBadge(pq);
+  ok('the badge shows locked', badge.element.getAttribute('data-locked') === 'true' && badge.element.shadowRoot.textContent.includes('post-quantum'));
+  const qp = await pq.pay({ key: K.alice, payer: 111, payee: 222, amount: 7 });
+  ok('…and signs and sends a transfer under the lock', qp.applied === true && pq.quantum.locked === true);
+  // A downgrade mid-session: the next response arrives over classical X25519.
+  let downgrade = false;
+  const fakeFetch = async (u, i) => {
+    const r = await fetch(u, i);
+    if (!downgrade) return r;
+    const h = new Headers(r.headers); h.set('zv-kx', 'X25519');
+    return new Response(await r.arrayBuffer(), { status: r.status, headers: h });
+  };
+  const pq2 = await Z.connect({ server: fx.pqLedger, deployment: 'deployment.json', quantumLock: true, fetch: fakeFetch });
+  const badge2 = Z.quantumBadge(pq2);
+  downgrade = true;
+  await pq2.account(111);
+  ok('one classical response breaks the lock', pq2.quantum.locked === false && /X25519, not post-quantum/.test(pq2.quantum.reason), pq2.quantum.reason);
+  ok('…the badge turns red with the reason', badge2.element.getAttribute('data-locked') === 'false' && badge2.element.shadowRoot.textContent.includes('X25519'));
+  await throws('…and nothing more is signed or sent', () => pq2.pay({ key: K.alice, payer: 111, payee: 222, amount: 8 }), 'Quantum Lock is broken');
+  downgrade = false;
+  await throws('…even if later responses are post-quantum again (reconnect to re-lock)', () => pq2.account(111), 'Quantum Lock is broken');
+  const plain = await Z.connect({ server: fx.ledger, deployment: 'deployment.json' });
+  ok('without quantumLock nothing changes (lock just reports off)', plain.quantum.locked === false && plain.quantum.required === false);
+  badge.remove(); badge2.remove();
+
   ok('keys never leak into JSON or strings', !JSON.stringify({ k: K.alice }).includes(fx.seeds.alice) && !String(K.alice).includes(fx.seeds.alice));
   ok('the global is frozen', Object.isFrozen(Z));
 } catch (e) { ok('unexpected error', false, e.stack); }

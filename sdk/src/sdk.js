@@ -200,15 +200,26 @@ function checkServer(url, allowInsecure) {
   return u.origin;
 }
 
+/** The post-quantum hybrid key exchange (TLS 1.3): X25519 + ML-KEM-768 (FIPS 203). */
+const PQ_KX = 'X25519MLKEM768';
+
 export class Client {
   /**
    * Connects only if the server runs exactly this deployment: the fingerprint is computed here,
    * from the deployment's keys and settings, and must match the server's and the pin (if given).
    */
-  static async connect({ server, deployment, pin, allowInsecure = false, fetch: f = globalThis.fetch.bind(globalThis) } = {}) {
+  static async connect({ server, deployment, pin, allowInsecure = false, quantumLock = false, fetch: f = globalThis.fetch.bind(globalThis) } = {}) {
     const c = new Client();
     c.server = checkServer(server, allowInsecure);
-    c.fetch = f;
+    c.#lock = { required: !!quantumLock, locked: false, kx: null, reason: 'not checked yet', listeners: new Set() };
+    // Every response from the ledger says which key exchange carried it (zv-kx). The lock holds
+    // only while every one of them was post-quantum; one classical response breaks it for good.
+    c.fetch = async (url, init) => {
+      if (c.#lock.required && c.#lock.kx !== null && !c.#lock.locked) throw new ZvError(`Quantum Lock is broken: ${c.#lock.reason}`);
+      const res = await f(url, init);
+      if (String(url).startsWith(c.server)) c.#observe(res.headers.get('zv-kx'));
+      return res;
+    };
     if (typeof deployment === 'string') {
       const r = await f(deployment);
       if (!r.ok) throw new ZvError(`could not load deployment (${r.status})`);
@@ -221,11 +232,41 @@ export class Client {
       throw new ZvError(`deployment fingerprint ${c.fingerprint} does not match the pinned ${pin}`);
     }
     const h = await c.health();
+    if (c.#lock.required && !c.#lock.locked) {
+      throw new ZvError(`Quantum Lock: refusing to connect, ${c.#lock.reason}`);
+    }
     if (h.fingerprint !== c.fingerprint) {
       throw new ZvError(`server runs deployment ${h.fingerprint}, not ${c.fingerprint}; refusing to connect`);
     }
     c.nonces = new Map();
     return c;
+  }
+
+  #lock;
+
+  #observe(kx) {
+    const L = this.#lock, was = L.locked;
+    const pq = kx === PQ_KX;
+    const reason = kx == null ? 'the server did not say which key exchange it used (plain http, or a proxy in front ending TLS)'
+      : pq ? '' : `this connection used ${kx}, not post-quantum ${PQ_KX}`;
+    if (L.kx === null) { L.locked = pq; L.reason = reason; }
+    else if (L.locked && !pq) { L.locked = false; L.reason = reason; }
+    L.kx = kx ?? 'unknown';
+    if (was !== L.locked || L.listeners.size && L.kx !== null) for (const cb of L.listeners) { try { cb(this.quantum); } catch { /* a listener can't break the lock */ } }
+  }
+
+  /** The Quantum Lock: {locked, kx, reason, required}. `locked` is true only while every response
+   *  from the ledger since connect() came over X25519MLKEM768 (hybrid ML-KEM) TLS. */
+  get quantum() {
+    const { locked, kx, reason, required } = this.#lock;
+    return Object.freeze({ locked, kx, reason: locked ? '' : reason, required });
+  }
+
+  /** Calls `cb(quantum)` whenever the lock is checked. Returns an unsubscribe function. */
+  onQuantum(cb) { this.#lock.listeners.add(cb); cb(this.quantum); return () => this.#lock.listeners.delete(cb); }
+
+  #requireLock() {
+    if (this.#lock.required && !this.#lock.locked) throw new ZvError(`Quantum Lock is broken: ${this.#lock.reason}`);
   }
 
   async #get(path) {
@@ -237,6 +278,7 @@ export class Client {
 
   /** Posts a signed event. Returns {applied: true, seq, id?} or {applied: false, reason}. */
   async post(event) {
+    this.#requireLock();
     const r = await this.fetch(this.server + '/v1/events', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(event),
     });
@@ -275,6 +317,7 @@ export class Client {
    *  provably from `signer` for this exact request. A signer not in the deployment file is
    *  tried as an opened account: its key must derive exactly that id. */
   async #sign(key, signer, request) {
+    this.#requireLock();
     signer = nat(signer, 'signer');
     try {
       return await this.#signAs(key, signer, request);
@@ -382,6 +425,7 @@ export class Client {
    * `Zeptoverse.alarm(alert, {onCancel})` to put a DON'T TRUST warning in front of the person.
    */
   watch({ account, onAlert, onError, onLagged } = {}) {
+    this.#requireLock();
     if (typeof onAlert !== 'function') throw new ZvError('watch needs onAlert');
     const url = new URL(this.server + '/v1/alerts');
     if (account !== undefined) url.searchParams.set('account', String(nat(account, 'account')));
@@ -454,9 +498,36 @@ export function alarm(alert, { onCancel, onDismiss, parent = globalThis.document
   return { close, element: host };
 }
 
+/**
+ * A small Quantum Lock badge for the page: green and locked while every ledger response came over
+ * post-quantum TLS, red with the reason as soon as one didn't. Text only. Returns {element, remove}.
+ */
+export function quantumBadge(client, { parent = globalThis.document?.body } = {}) {
+  if (!parent) throw new ZvError('quantumBadge needs a page (document.body)');
+  const host = document.createElement('div');
+  host.setAttribute('data-zeptoverse-quantum', '');
+  host.setAttribute('role', 'status');
+  const root = host.attachShadow({ mode: 'open' });
+  const css = document.createElement('style');
+  css.textContent = `:host{all:initial;position:fixed;right:12px;bottom:12px;z-index:2147483646;font:13px/1.3 system-ui,sans-serif}
+    .b{display:flex;gap:.45rem;align-items:center;padding:.45rem .7rem;border-radius:999px;color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+    .on{background:#0f7b3c}.off{background:#b3261e}.i{font-size:15px}`;
+  const b = document.createElement('div'); const icon = document.createElement('span'); icon.className = 'i';
+  const t = document.createElement('span'); b.append(icon, t); root.append(css, b); parent.append(host);
+  const paint = (q) => {
+    b.className = 'b ' + (q.locked ? 'on' : 'off');
+    icon.textContent = q.locked ? '🔒' : '⚠';
+    t.textContent = q.locked ? 'Quantum Lock: post-quantum (ML-KEM)' : 'Quantum Lock off: ' + q.reason;
+    host.setAttribute('data-locked', String(q.locked));
+    host.title = q.locked ? `Key exchange ${q.kx}: classical X25519 + ML-KEM-768. Recorded traffic stays private against a future quantum computer.` : q.reason;
+  };
+  const off = client.onQuantum(paint);
+  return { element: host, remove: () => { off(); host.remove(); } };
+}
+
 export const connect = (o) => Client.connect(o);
 export const ready = () => loadCore().then(() => true);
 export const gpu = { open: (o = {}) => ZvGpu.open({ kernelSource: ZV_WGSL, ...o }), freivalds, matmulCPU, encodeMatrix, decodeMatrix, runCheckedJob };
 export const version = ZV_VERSION;
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, accountId, Key, Wallet, Passkey, Client, ZvError, gpu, version });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, Key, Wallet, Passkey, Client, ZvError, gpu, version });

@@ -162,7 +162,36 @@ import json; d=json.load(open('deployment.json'))
 d['accounts'] += [{"id": 333, "key": "$PK_dave", "balance": "900000"}, {"id": 444, "key": "$PK_erin", "balance": 0}]
 json.dump(d, open('adv.json','w'))
 P
-"$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --alert-cmd "cat >> alerts.jsonl" >/dev/null 2>srv.err & SPID=$!
+# An HTTPS receiver standing in for a webhook and for ntfy (records path, push headers and body).
+HPORT=$((PORT+7))
+# A private CA (what --alert-ca is for) and a server certificate it signed.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.crt -days 2 -subj /CN=zv-test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout hook.key -out hook.csr -subj /CN=localhost 2>/dev/null
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > leaf.ext
+openssl x509 -req -in hook.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out hook.crt 2>/dev/null
+cat > hook.py <<'H'
+import http.server, json, ssl, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('content-length', 0))).decode()
+        with open('hook.jsonl', 'a') as f:
+            f.write(json.dumps({"path": self.path, "title": self.headers.get('Title'), "priority": self.headers.get('Priority'),
+                                "type": self.headers.get('content-type'), "body": body}) + "\n")
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('hook.crt', 'hook.key')
+s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()
+H
+python3 hook.py $HPORT & HOOK=$!
+# The same receiver with key exchange restricted to classical groups (an older webhook endpoint).
+printf 'openssl_conf = i\n[i]\nssl_conf = s\n[s]\nsystem_default = d\n[d]\nGroups = X25519:P-256\n' > classical.cnf
+mkdir old && cp hook.py hook.crt hook.key old/ && (cd old && OPENSSL_CONF=../classical.cnf python3 hook.py $((HPORT+1))) & OLD=$!
+sleep 0.5
+"$SRV" --deployment adv.json --log x.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --alert-url http://example.com/hook >/dev/null 2>err.txt
+grep -q "must be https://" err.txt && ok "an alert URL over plain http is refused at start" || bad "plain http alert URL accepted: $(cat err.txt)"
+"$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --alert-cmd "cat >> alerts.jsonl" \
+  --alert-url "https://localhost:$HPORT/hook" --alert-ntfy "https://localhost:$HPORT/secret-topic-123" --alert-ca ca.crt >/dev/null 2>srv.err & SPID=$!
 for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
 curl -sN --max-time 4 "$URL/v1/alerts?account=333" > sse.txt & SSE=$!
 sleep 0.3
@@ -193,7 +222,32 @@ expect "Dave pays a little to someone new" 200 "$($ZV pay --deployment adv.json 
 N3=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); sleep 0.5
 [ "$(grep -c "\"id\":\"$N3\"" alerts.jsonl)" = "1" ] && ok "…the owner hears about money to a never-paid address, held or not ($(grep "\"id\":\"$N3\"" alerts.jsonl | python3 -c 'import json,sys; print(json.load(sys.stdin)["type"])'))" || bad "no alert for a new payee"
 expect "Dave cancels that too" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $N3)"
+python3 - <<'P' && ok "HTTPS alerts: the webhook got all 3 as JSON; ntfy got each as a push, urgent when held" || bad "HTTPS alerts: $(cat hook.jsonl 2>/dev/null | head -c 600)"
+import json
+rows = [json.loads(l) for l in open('hook.jsonl')]
+hook = [r for r in rows if r['path'] == '/hook']; ntfy = [r for r in rows if r['path'] == '/secret-topic-123']
+cmd = [json.loads(l) for l in open('alerts.jsonl')]
+assert [json.loads(r['body']) for r in hook] == cmd and len(cmd) == 3, (hook, cmd)
+assert all(r['type'] == 'application/json' for r in hook)
+assert [r['priority'] for r in ntfy] == ['urgent' if c['type'] == 'hold' else 'default' for c in cmd], ntfy
+assert all(("DON'T TRUST" in r['title']) == (c['type'] == 'hold') and r['body'] == c['message'] for r, c in zip(ntfy, cmd))
+assert all('score' not in r['body'] for r in rows)
+P
+grep -q "secret-topic" srv.err && bad "the ntfy topic (a secret) leaked into the server log" || ok "…and the secret topic never appears in the server log"
 state; cp state.json before.json; stop
+# --pq-only: the same alerts must not go to a receiver that can't do post-quantum TLS.
+: > hook.jsonl; cp adv.log pq.log   # Dave's history, so the advisor holds the drain below
+"$SRV" --deployment adv.json --log pq.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --pq-only \
+  --alert-url "https://localhost:$HPORT/hook" --alert-url "https://localhost:$((HPORT+1))/hook" --alert-ca ca.crt >/dev/null 2>pq.err & PQPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+post "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 444 --amount 880000 --nonce 13)" >/dev/null
+[ "$(heldv)" = "True" ] || bad "--pq-only run: the drain was not held: $(cat body.json)"
+sleep 2
+grep -q '"id\\":\\"' hook.jsonl && ok "--pq-only: the alert reaches a receiver that speaks ML-KEM (OpenSSL $(python3 -c 'import ssl; print(ssl.OPENSSL_VERSION.split()[1])'))" \
+  || bad "--pq-only: nothing reached the post-quantum receiver: $(tail -3 pq.err)"
+[ ! -s old/hook.jsonl ] && grep -q "alert to https://localhost:$((HPORT+1))/… failed" pq.err && ok "…and never a classical-only one (logged as failed, not downgraded)" \
+  || bad "--pq-only reached a classical receiver: $(cat old/hook.jsonl 2>/dev/null) / $(tail -3 pq.err)"
+kill $PQPID 2>/dev/null; wait $PQPID 2>/dev/null; kill $HOOK $OLD 2>/dev/null
 "$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key >/dev/null 2>srv.err & SPID=$!
 for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
 state; python3 -c "

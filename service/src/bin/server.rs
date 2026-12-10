@@ -53,6 +53,30 @@ struct Args {
     /// pushes it to the owner's phone). Alerts also stream at GET /v1/alerts.
     #[arg(long)]
     alert_cmd: Option<String>,
+    /// HTTPS URL that gets each alert as JSON (POST). Repeat for several. Plain http only to localhost.
+    #[arg(long = "alert-url")]
+    alert_urls: Vec<String>,
+    /// An ntfy topic URL (e.g. https://ntfy.sh/your-secret-topic): each alert becomes a phone push,
+    /// "urgent" for a held transfer, "default" for a heads-up.
+    #[arg(long)]
+    alert_ntfy: Option<String>,
+    /// Pushover as APP_TOKEN:USER_KEY: each alert becomes a phone push (high priority if held).
+    #[arg(long)]
+    alert_pushover: Option<String>,
+    /// Extra root certificate (PEM) to trust for the alert URLs, e.g. a private CA.
+    #[arg(long)]
+    alert_ca: Option<String>,
+    /// Serve HTTPS with this certificate chain (PEM). Needs --tls-key. Key exchange is post-quantum
+    /// hybrid X25519MLKEM768 first.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<String>,
+    /// Private key (PEM) for --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<String>,
+    /// Post-quantum only: the listener (with --tls-cert) and every outgoing HTTPS call accept
+    /// X25519MLKEM768 over TLS 1.3 and nothing else. A peer that can't is refused, never downgraded.
+    #[arg(long)]
+    pq_only: bool,
     /// Settled transfers kept in memory (the log keeps them all). 0 keeps every one.
     #[arg(long, default_value_t = 1_000_000)]
     keep_settled: usize,
@@ -74,9 +98,10 @@ struct Advisor {
     /// payers keep their history).
     history: zeptoverse::risk::History,
     alerts: tokio::sync::broadcast::Sender<String>,
-    /// Bounded queue to the one thread that runs `--alert-cmd`: a flood of alerts can't start a
-    /// flood of processes; past the bound, alerts for the command are dropped and counted.
-    alert_cmd: Option<std::sync::mpsc::SyncSender<String>>,
+    /// One bounded queue and one thread per destination (the command, each URL, ntfy, Pushover):
+    /// a slow or dead destination delays only itself, and a flood of alerts can't start a flood
+    /// of processes or connections. Past the bound, that destination's alerts are dropped and counted.
+    sinks: Vec<(&'static str, std::sync::mpsc::SyncSender<String>)>,
     dropped: std::sync::atomic::AtomicU64,
 }
 
@@ -140,40 +165,101 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
 fn raise(adv: &Advisor, alert: &Value) {
     let line = alert.to_string();
     let _ = adv.alerts.send(line.clone());
-    if let Some(tx) = &adv.alert_cmd {
-        if tx.try_send(line).is_err() {
+    for (name, tx) in &adv.sinks {
+        if tx.try_send(line.clone()).is_err() {
             let n = adv.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            eprintln!("zeptoverse: alert command is behind; {n} alert(s) not passed to it (still on GET /v1/alerts)");
+            eprintln!("zeptoverse: alerts to the {name} are behind; {n} alert(s) dropped there (still on GET /v1/alerts)");
         }
     }
 }
 
-/// The one thread that runs the alert command, one alert at a time, each with a time limit.
-fn alert_worker(cmd: String, rx: std::sync::mpsc::Receiver<String>) {
-    use std::io::Write;
-    for line in rx {
-        match std::process::Command::new("sh").arg("-c").arg(&cmd).stdin(std::process::Stdio::piped()).spawn() {
-            Ok(mut c) => {
-                if let Some(mut i) = c.stdin.take() {
-                    let _ = i.write_all(line.as_bytes()).and_then(|_| i.write_all(b"\n"));
-                }
-                let start = std::time::Instant::now();
-                loop {
-                    match c.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if start.elapsed() > std::time::Duration::from_secs(30) => {
-                            eprintln!("zeptoverse: alert command took over 30 s; stopped it");
-                            let _ = c.kill();
-                            let _ = c.wait();
-                            break;
-                        }
-                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                        Err(_) => break,
-                    }
+/// One place alerts go besides GET /v1/alerts.
+enum Sink {
+    Cmd(String),
+    Json(ureq::Agent, String),
+    Ntfy(ureq::Agent, String),
+    Pushover(ureq::Agent, String, String),
+}
+
+impl Sink {
+    fn name(&self) -> &'static str {
+        match self { Sink::Cmd(_) => "alert command", Sink::Json(..) => "alert URL", Sink::Ntfy(..) => "ntfy topic", Sink::Pushover(..) => "Pushover" }
+    }
+}
+
+/// Starts the thread for one destination. Priority comes from the advisor's verdict: a held
+/// transfer is urgent, a heads-up is normal. No score ever leaves the server.
+fn spawn_sink(sink: Sink) -> (&'static str, std::sync::mpsc::SyncSender<String>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+    let name = sink.name();
+    std::thread::spawn(move || {
+        for line in rx {
+            let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let held = v["type"] == "hold";
+            let msg = v["message"].as_str().unwrap_or("Zeptoverse alert");
+            let title = if held { "DON'T TRUST: transfer held" } else { "Zeptoverse: new payee" };
+            match &sink {
+                Sink::Cmd(cmd) => run_alert_cmd(cmd, &line),
+                Sink::Json(agent, url) => deliver(url, || agent.post(url).header("content-type", "application/json").send(line.as_bytes())),
+                Sink::Ntfy(agent, url) => deliver(url, || agent.post(url)
+                    .header("Title", title)
+                    .header("Priority", if held { "urgent" } else { "default" })
+                    .header("Tags", if held { "rotating_light" } else { "information_source" })
+                    .send(msg.as_bytes())),
+                Sink::Pushover(agent, token, user) => {
+                    let url = "https://api.pushover.net/1/messages.json";
+                    deliver(url, || agent.post(url).send_form([
+                        ("token", token.as_str()), ("user", user.as_str()), ("title", title),
+                        ("message", msg), ("priority", if held { "1" } else { "0" }),
+                    ]))
                 }
             }
-            Err(e) => eprintln!("zeptoverse: alert command failed: {e}"),
         }
+    });
+    (name, tx)
+}
+
+/// POSTs with up to 3 tries (1 s, then 2 s apart) on a network error or a 5xx. URLs are logged
+/// without their path, which may carry a secret (an ntfy topic, a webhook token).
+fn deliver(url: &str, send: impl Fn() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) {
+    let host = url.split('/').take(3).collect::<Vec<_>>().join("/");
+    for attempt in 0..3u32 {
+        match send() {
+            Ok(r) if r.status().is_success() => return,
+            Ok(r) if r.status().is_client_error() => {
+                eprintln!("zeptoverse: alert to {host}/… refused: HTTP {}", r.status());
+                return;
+            }
+            Ok(r) => eprintln!("zeptoverse: alert to {host}/…: HTTP {} (try {})", r.status(), attempt + 1),
+            Err(e) => eprintln!("zeptoverse: alert to {host}/… failed: {e} (try {})", attempt + 1),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
+    }
+}
+
+fn run_alert_cmd(cmd: &str, line: &str) {
+    use std::io::Write;
+    match std::process::Command::new("sh").arg("-c").arg(cmd).stdin(std::process::Stdio::piped()).spawn() {
+        Ok(mut c) => {
+            if let Some(mut i) = c.stdin.take() {
+                let _ = i.write_all(line.as_bytes()).and_then(|_| i.write_all(b"\n"));
+            }
+            let start = std::time::Instant::now();
+            loop {
+                match c.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if start.elapsed() > std::time::Duration::from_secs(30) => {
+                        eprintln!("zeptoverse: alert command took over 30 s; stopped it");
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        }
+        Err(e) => eprintln!("zeptoverse: alert command failed: {e}"),
     }
 }
 
@@ -572,6 +658,8 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_origin(list)
         .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::CONTENT_TYPE])
+        // The page's Quantum Lock reads which key exchange carried each response.
+        .expose_headers([header::HeaderName::from_static(zeptoverse::pqtls::KX_HEADER)])
 }
 
 #[tokio::main]
@@ -617,13 +705,27 @@ async fn main() {
                 if !(0.0..=1.0).contains(&threshold) {
                     return Err("--advise-at must be between 0 and 1".into());
                 }
-                let alert_cmd = a.alert_cmd.clone().map(|cmd| {
-                    let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-                    std::thread::spawn(move || alert_worker(cmd, rx));
-                    tx
-                });
+                for u in a.alert_urls.iter().chain(&a.alert_ntfy) {
+                    zeptoverse::pqtls::check_url(u)?;
+                }
+                let pushover = match &a.alert_pushover {
+                    None => None,
+                    Some(p) => {
+                        let (t, u) = p.split_once(':').ok_or("--alert-pushover must be APP_TOKEN:USER_KEY")?;
+                        Some((t.to_string(), u.to_string()))
+                    }
+                };
+                let wants_http = !a.alert_urls.is_empty() || a.alert_ntfy.is_some() || pushover.is_some();
+                let http = if wants_http { Some(zeptoverse::pqtls::client(a.pq_only, a.alert_ca.as_deref())?) } else { None };
+                let mut sinks: Vec<Sink> = a.alert_cmd.iter().map(|c| Sink::Cmd(c.clone())).collect();
+                if let Some(agent) = &http {
+                    sinks.extend(a.alert_urls.iter().map(|u| Sink::Json(agent.clone(), u.clone())));
+                    sinks.extend(a.alert_ntfy.iter().map(|u| Sink::Ntfy(agent.clone(), u.clone())));
+                    sinks.extend(pushover.map(|(t, u)| Sink::Pushover(agent.clone(), t, u)));
+                }
+                let sinks: Vec<_> = sinks.into_iter().map(spawn_sink).collect();
                 let history = zeptoverse::risk::History::from_state(&state);
-                Some(Advisor { key, threshold, addr, history, alerts: tokio::sync::broadcast::channel(256).0, alert_cmd,
+                Some(Advisor { key, threshold, addr, history, alerts: tokio::sync::broadcast::channel(256).0, sinks,
                                dropped: Default::default() })
             }
         };
@@ -671,14 +773,29 @@ async fn main() {
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(cors(&a.cors_origins))
         .with_state(shared);
+    let tls = match (&a.tls_cert, &a.tls_key) {
+        (Some(c), Some(k)) => Some(zeptoverse::pqtls::server_config(c, k, a.pq_only).unwrap_or_else(|e| {
+            eprintln!("zeptoverse: TLS: {e}");
+            std::process::exit(1);
+        })),
+        _ if a.pq_only && a.alert_urls.is_empty() && a.alert_ntfy.is_none() && a.alert_pushover.is_none() => {
+            eprintln!("zeptoverse: --pq-only needs --tls-cert/--tls-key (or HTTPS alerts) to apply to");
+            std::process::exit(1);
+        }
+        _ => None,
+    };
     let listener = tokio::net::TcpListener::bind(&a.listen).await.unwrap_or_else(|e| {
         eprintln!("zeptoverse: cannot listen on {}: {e}", a.listen);
         std::process::exit(1);
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .unwrap();
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    match tls {
+        Some(cfg) => {
+            eprintln!("zeptoverse: HTTPS, key exchange X25519MLKEM768{}", if a.pq_only { " only (TLS 1.3)" } else { " preferred" });
+            zeptoverse::pqtls::serve(listener, cfg, app, shutdown).await;
+        }
+        None => axum::serve(listener, app).with_graceful_shutdown(shutdown).await.unwrap(),
+    }
 }
