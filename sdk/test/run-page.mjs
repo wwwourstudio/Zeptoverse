@@ -8,7 +8,8 @@ const chrome = spawn(process.env.CHROME ?? 'google-chrome', [
   '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-webgpu-adapter=swiftshader',
   `--user-data-dir=/tmp/zv-page-${process.pid}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
 const fail = (m) => { console.error(m); chrome.kill(); process.exit(1); };
-setTimeout(() => fail('timed out'), 120000).unref();
+let evalPartial = async () => '';
+setTimeout(async () => { console.log(await evalPartial().catch(() => '')); fail('timed out'); }, 120000).unref();
 const wsUrl = await new Promise((resolve) => {
   let buf = '';
   chrome.stderr.on('data', (d) => { buf += d; const m = buf.match(/DevTools listening on (ws:\S+)/); if (m) resolve(m[1]); });
@@ -38,6 +39,7 @@ if (process.env.ZV_PASSKEYS) {
   }
 }
 await call('Page.navigate', { url });
+evalPartial = async () => { const r = await call('Runtime.evaluate', { expression: "(window.__zvLines ?? []).join('\\n')", returnByValue: true }); return r?.result?.value ?? ''; };
 for (;;) {
   const r = await call('Runtime.evaluate', { expression: 'JSON.stringify(window.__zv ?? null)', returnByValue: true });
   const v = r?.result?.value && JSON.parse(r.result.value);

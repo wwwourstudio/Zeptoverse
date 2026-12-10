@@ -16,14 +16,16 @@ def jevent : Event Sig → String
   | .release k ap => s!"\{\"t\":\"release\",\"key\":{k},\"approvals\":{japp ap}}"
   | .tick t s => s!"\{\"t\":\"tick\",\"time\":{t},\"sig\":{jsig s}}"
   | .advise i d s => s!"\{\"t\":\"advise\",\"id\":{i},\"extra\":{d},\"sig\":{jsig s}}"
+  | .«open» k s a ap => s!"\{\"t\":\"open\",\"id\":{k},\"sig\":{jsig s},\"approver\":{a},\"approval\":{jsig ap}}"
 
 def jentry (e : Entry Sig) : String :=
   jl [jn e.id, jn e.payer, jn e.payee, jn e.amount, jn e.nonce, jsig e.sig, jn e.submittedAt, jn e.hold]
 
 def jstate (s : State Sig) : String :=
-  let acc := s.cfg.accounts
+  let acc := s.accounts
   "{" ++ ",".intercalate [
     s!"\"now\":{s.now}", s!"\"nextId\":{s.nextId}", s!"\"supply\":{s.supply}",
+    s!"\"accounts\":{jl (acc.map jn)}",
     s!"\"bal\":{jl (acc.map (jn ∘ s.bal))}", s!"\"lastNonce\":{jl (acc.map (jn ∘ s.lastNonce))}",
     s!"\"captures\":{jl (acc.map (jn ∘ s.captures))}",
     s!"\"queue\":{jl (s.queue.map jentry)}",
@@ -38,7 +40,7 @@ def main (args : List String) : IO Unit := do
   let count := (args.getD 0 "200").toNat!
   let len := (args.getD 1 "200").toNat!
   let out ← IO.FS.Handle.mk (args.getD 2 "vectors.jsonl") .write
-  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"advisorKey\":{demoCfg.advisorKey},\"maxAdvice\":{demoCfg.maxAdvice},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
+  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"advisorKey\":{demoCfg.advisorKey},\"maxAdvice\":{demoCfg.maxAdvice},\"maxAccounts\":{demoCfg.maxAccounts},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
   for i in [0:count] do
     let mut r : UInt64 := UInt64.ofNat (i * 7919 + 31337)
     let mut s := g0

@@ -8,6 +8,7 @@ await import('./zeptoverse.js');
 const fx = await (await fetch('fixtures.json')).json();
 const Z = globalThis.Zeptoverse;
 const lines = []; let pass = true;
+window.__zvLines = lines;
 const ok = (name, cond, extra = '') => { lines.push(`${cond ? '✅' : '❌'} ${name}${extra ? ' — ' + extra : ''}`); pass &&= !!cond; };
 const throws = async (name, f, want) => { try { await f(); ok(name, false, 'did not throw'); } catch (e) { ok(name, !want || e.message.includes(want), e.message); } };
 try {
@@ -112,6 +113,44 @@ try {
   await throws('a different passkey is caught before anything is sent', () => zv.pay({ key: fresh, payer: 444, payee: 222, amount: 1 }), "not from id 444's passkey");
   await throws('a passkey for another site is refused before asking', () => zv.pay({ key: Z.Passkey.from({ credentialId: fx.passkey.credentialId, rpId: 'evil.example.com' }), payer: 444, payee: 222, amount: 1 }), 'belongs to localhost');
   await throws('an Ed25519 key cannot sign for a passkey account', () => zv.pay({ key: K.alice, payer: 444, payee: 222, amount: 1 }), 'signs with a passkey');
+
+  // ---- opening accounts after genesis: owner signs, an approver co-signs ----
+  const nid = await Z.accountId(K.newbie);
+  ok('accountId() in the browser equals the server CLI (zv account-id)', nid === fx.newbieId, nid);
+  await throws("a key can't sign for an account that isn't its own", () => zv.pay({ key: K.newbie, payer: 777, payee: 222, amount: 1 }), "not the one");
+  const req = await zv.requestOpen({ key: K.newbie });
+  ok('the new owner signs an open request (with its public key)', req.t === 'open' && req.id === nid && /^[0-9a-f]{128}$/.test(req.sig) && !!req.key?.key);
+  ok('without an approver the server refuses it', (await zv.open(req).catch(() => ({ applied: false }))).applied === false);
+  await throws("a non-approver can't co-sign", () => zv.approveOpen({ request: req, key: K.bob, approver: 222 }), 'may not sign this open');
+  const openEv = await zv.approveOpen({ request: req, key: K.ap1, approver: 1 });
+  ok('verify(): both signatures check out offline', zv.verify(openEv).valid === true);
+  const op = await zv.open(openEv);
+  ok('approver co-signs and the account opens', op.applied === true, JSON.stringify(op).slice(0, 90));
+  ok('opening it twice is refused', (await zv.open(openEv)).applied === false);
+  ok('an id that does not match the key is refused', (await zv.open({ ...openEv, id: '12345' }).catch(() => ({ applied: false }))).applied === false);
+  const fund = await zv.pay({ key: K.alice, payer: 111, payee: nid, amount: 1000 });
+  ok('…it receives money', (await zv.settle(fund.id)).applied === true);
+  const np = await zv.pay({ key: K.newbie, payer: nid, payee: 222, amount: 400 });
+  ok('…and pays with its own key', np.applied === true && (await zv.settle(np.id)).applied === true && (await zv.account(nid)).balance === '600');
+
+  const newWallet = await Z.Wallet.connect(provider(fx.eth.newWallet));
+  const wid = await Z.accountId(newWallet);
+  const wop = await zv.open(await zv.approveOpen({ request: await zv.requestOpen({ key: newWallet }), key: K.ap2, approver: 2 }));
+  ok('a wallet opens an account (EIP-712 signature)', wop.applied === true && wop.account === wid, JSON.stringify(wop).slice(0, 90));
+  const owf = await zv.pay({ key: K.alice, payer: 111, payee: wid, amount: 500 }); await zv.settle(owf.id);
+  const owp = await zv.pay({ key: newWallet, payer: wid, payee: 222, amount: 200 });
+  ok('…and pays from it', owp.applied === true && (await zv.settle(owp.id)).applied === true);
+
+  const pid = await Z.accountId(fresh);
+  const pop = await zv.open(await zv.approveOpen({ request: await zv.requestOpen({ key: fresh }), key: K.ap3, approver: 3 }));
+  ok('a passkey opens an account (WebAuthn signature)', pop.applied === true && pop.account === pid, JSON.stringify(pop).slice(0, 90));
+  const opf = await zv.pay({ key: K.alice, payer: 111, payee: pid, amount: 300 }); await zv.settle(opf.id);
+  const opq = await zv.pay({ key: fresh, payer: pid, payee: 222, amount: 100 });
+  ok('…and pays from it', opq.applied === true && (await zv.settle(opq.id)).applied === true);
+
+  const extra = Z.Key.generate();
+  const cap = await zv.open(await zv.approveOpen({ request: await zv.requestOpen({ key: extra }), key: K.ap1, approver: 1 }));
+  ok("past the deployment's account limit, opening is refused", cap.applied === false && /limit/.test(cap.reason), cap.reason);
 
   // ---- the risk advisor (a model's signing key): it may only delay ----
   const q = await zv.pay({ key: K.bob, payer: 222, payee: 777, amount: 5 });

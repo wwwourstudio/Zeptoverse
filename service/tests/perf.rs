@@ -5,7 +5,7 @@ use zeptoverse::risk;
 
 fn cfg() -> Config {
     Config { salt: 1, accounts: vec![1, 2, 3], approvers: vec![10, 11], clock_key: 99, max_queued: 3,
-             window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, fingerprint: 0 }
+             window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 0 }
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn engine_scale() {
     for &n in &[1_000u128, 10_000, 100_000] {
         let accounts: Vec<N> = (0..n).collect();
         let cfg = Config { salt: 1, accounts: accounts.clone(), approvers: vec![n + 1, n + 2], clock_key: n + 9, max_queued: 3,
-                           window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, fingerprint: 7 };
+                           window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 7 };
         let bal = NatMap(accounts.iter().map(|&k| (k, 1_000_000_000_000)).collect());
         let mut st: State<DemoSig> = State::genesis(cfg.clone(), bal).unwrap();
         let a = DemoAuth;

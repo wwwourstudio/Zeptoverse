@@ -37,7 +37,7 @@ macro_rules! export {
             "recent": s.recent.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
             "cancelled": format!("{:?}", s.cancelled), "frozen": format!("{:?}", s.frozen),
             "temp": format!("{:?}", s.temp_frozen), "used": format!("{:?}", s.temp_used),
-            "advice": format!("{:?}", s.advice),
+            "advice": format!("{:?}", s.advice), "accounts": format!("{:?}", s.accounts),
         })
     }};
 }
@@ -46,6 +46,7 @@ macro_rules! export {
 fn indexed_engine_equals_reference() {
     let mut steps = 0u64;
     let mut accepted = 0u64;
+    let (mut opened, mut opened_paid) = (0u64, 0u64);
     for seed in 1..=60u64 {
         let mut r = Rng(seed * 0x9E3779B97F4A7C15);
         let window = r.pick(&[0u128, 1, 7, 500, N::MAX]);
@@ -54,26 +55,40 @@ fn indexed_engine_equals_reference() {
         macro_rules! cfg {
             ($m:ident) => {
                 $m::Config { salt: seed as N, accounts: vec![1, 2, 3, 4], approvers: vec![10, 11, 12], clock_key: 9, max_queued: 3,
-                             window_len: window, freeze_len: r.pick(&[0u128, 5, 300]), advisor_key: 8, max_advice: 50, fingerprint: 77 }
+                             window_len: window, freeze_len: r.pick(&[0u128, 5, 300]), advisor_key: 8, max_advice: 50, max_accounts: 0, fingerprint: 77 }
             };
         }
+        let cap = r.pick(&[0u128, 4, 6, 9]);
         let fl = r.pick(&[0u128, 5, 300]);
         let mut cf = cfg!(fast);
         cf.freeze_len = fl;
+        cf.max_accounts = cap;
         let mut cn = cfg!(naive);
         cn.freeze_len = fl;
+        cn.max_accounts = cap;
         let mut a: fast::State<Sig> = fast::State::genesis(cf.clone(), fast::NatMap(bal.iter().copied().collect())).unwrap();
         let mut b: naive::State<Sig> = naive::State::genesis(cn.clone(), naive::NatMap(bal.iter().copied().collect())).unwrap();
         for _ in 0..4000 {
             let k = r.next();
             let acct = || 0;
             let _ = acct;
-            let p = r.pick(&[1u128, 2, 3, 4, 5]);
-            let q = r.pick(&[1u128, 2, 3, 4]);
+            let p = r.pick(&[1u128, 2, 3, 4, 5, 20, 21, 22]);
+            let q = r.pick(&[1u128, 2, 3, 4, 20, 21]);
             let amt = r.pick(&[1u128, 999, 1_000_000, 64_000_000, big / 2, big, N::MAX]);
             let id = if a.next_id == 0 { 0 } else { (r.next() as N) % (a.next_id + 1) };
             let good = !r.next().is_multiple_of(5);
-            let (ef, en): (fast::Event<Sig>, naive::Event<Sig>) = match k % 9 {
+            let (ef, en): (fast::Event<Sig>, naive::Event<Sig>) = match k % 11 {
+                9 | 10 => {
+                    // fresh ids, reused ones, an approver's, the clock's, the advisor's
+                    let id = r.pick(&[20u128, 21, 22, 23, 24, 25, 26, 1, 4, 10, 9, 8]);
+                    let msg = fast::open_msg(&cf, id);
+                    let own = (if good { id } else { r.pick(&[10u128, 1, 9]) }, msg.clone());
+                    let ap = r.pick(&[10u128, 11, 12, 1, 20]);
+                    let forged = r.next().is_multiple_of(6);
+                    let approval = (if forged { 9 } else { ap }, if r.next().is_multiple_of(9) { fast::open_msg(&cf, id + 1) } else { msg });
+                    (fast::Event::Open { id, key: vec![], sig: own.clone(), approver: ap, approval: approval.clone() },
+                     naive::Event::Open { id, key: vec![], sig: own, approver: ap, approval })
+                }
                 0..=2 => {
                     let n = a.last_nonce.get(p) + r.pick(&[0u128, 1, 1, 2]);
                     let sig = (if good { p } else { 9 }, fast::pay_msg(&cf, p, q, amt, n));
@@ -113,9 +128,17 @@ fn indexed_engine_equals_reference() {
             assert_eq!((a.queued_all(), a.recent_all()), (b.queued_all(), b.recent_all()));
             steps += 1;
             accepted += x as u64;
+            if x {
+                match &ef {
+                    fast::Event::Open { .. } => opened += 1,
+                    fast::Event::Settle { .. } if a.settled.front().is_some_and(|e| e.0.payer >= 20 || e.0.payee >= 20) => opened_paid += 1,
+                    _ => {}
+                }
+            }
         }
     }
-    println!("{steps} steps, {accepted} accepted: indexed engine == reference");
+    assert!(opened > 20 && opened_paid > 20, "opens exercised: {opened} opened, {opened_paid} settles touching opened accounts");
+    println!("{steps} steps, {accepted} accepted ({opened} opens, {opened_paid} settles with opened accounts): indexed engine == reference");
 }
 
 /// Money cycling inside one window pushes the recent total past u128: the running sum must stay
@@ -124,9 +147,9 @@ fn indexed_engine_equals_reference() {
 fn recent_total_past_u128() {
     let big = N::MAX / 4;
     let c = fast::Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                           window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, fingerprint: 5 };
+                           window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 5 };
     let n = naive::Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                            window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, fingerprint: 5 };
+                            window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 5 };
     let bal = [(1u128, big), (2, big)];
     let mut a: fast::State<Sig> = fast::State::genesis(c.clone(), fast::NatMap(bal.into_iter().collect())).unwrap();
     let mut b: naive::State<Sig> = naive::State::genesis(n, naive::NatMap(bal.into_iter().collect())).unwrap();

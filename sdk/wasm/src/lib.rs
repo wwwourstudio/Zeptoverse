@@ -118,6 +118,43 @@ pub extern "C" fn zv_public_key(ptr: *const u8, len: usize) -> i32 {
     })())
 }
 
+/// `{key: {key}|{ethAddress}|{passkey:{publicKey,rpId,origins}}}` → `{id}`: the account id that
+/// key gets when it opens an account (the same derivation as the server's).
+#[no_mangle]
+pub extern "C" fn zv_account_id(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let k = PublicKey::from_json(v.get("key").ok_or("missing key")?)?;
+        Ok(json!({ "id": zeptoverse::crypto::account_id(&k).to_string() }))
+    })())
+}
+
+/// `{key}` → `{id}`: lets this page sign for an opened account (one not in the deployment file).
+/// The id is derived from the key here, never taken from the caller, so a key can only ever
+/// sign for the account it opened. A key that already signs for another id is refused, as the
+/// server refuses it.
+#[no_mangle]
+pub extern "C" fn zv_register_key(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let k = PublicKey::from_json(v.get("key").ok_or("missing key")?)?;
+        let id = zeptoverse::crypto::account_id(&k);
+        with_dep(|l| {
+            match l.auth.get(id) {
+                Some(existing) if existing.identity() == k.identity() => {}
+                Some(_) => return Err(format!("id {id} already has a different key")),
+                None => {
+                    if let Some(r) = l.auth.open_refusal(id, &k) {
+                        return Err(r.to_string());
+                    }
+                    l.auth.register(id, k);
+                }
+            }
+            Ok(json!({ "id": id.to_string() }))
+        })
+    })())
+}
+
 /// What a signer is about to sign: the exact message, and how to turn a signature into an event
 /// (or an approval). Built once, used by both Ed25519 keys and wallets, so both sign the same thing.
 enum Shape {
@@ -126,6 +163,9 @@ enum Shape {
     Tick { time: N },
     Advise { id: N, extra: N },
     Approval { approver: N },
+    /// Opening an account: the new owner's signature (with its key), or an approver's.
+    OpenOwner { id: N, key: Value },
+    OpenApproval { approver: N },
 }
 
 /// Checks that `signer` may sign this kind of request, and builds its message.
@@ -133,8 +173,8 @@ enum Shape {
 /// {t:"approve-freeze"|"approve-release", account, epoch}.
 fn plan(l: &Loaded, signer: N, req: &Value) -> Result<(Vec<N>, Shape), String> {
     let c = &l.cfg;
-    if !l.auth.keys.contains_key(&signer) {
-        return Err(format!("id {signer} is not in the deployment"));
+    if l.auth.get(signer).is_none() {
+        return Err(format!("id {signer} is not in the deployment (an opened account: register its key first)"));
     }
     let t = req.get("t").and_then(|x| x.as_str()).ok_or("request needs t")?;
     let parsed = |mut r: Value| {
@@ -175,6 +215,20 @@ fn plan(l: &Loaded, signer: N, req: &Value) -> Result<(Vec<N>, Shape), String> {
             let msg = if t == "approve-freeze" { engine::freeze_msg(c, account, epoch) } else { engine::rel_msg(c, account, epoch) };
             Ok((msg, Shape::Approval { approver: signer }))
         }
+        "open" => {
+            let id = num(req, "id")?;
+            let msg = engine::open_msg(c, id);
+            if signer == id {
+                // The new owner: its key is known here only by `zv_register_key`, which derived
+                // this id from it, so the id and the key can't disagree.
+                let key = l.auth.get(id).ok_or("register the new account's key first")?;
+                Ok((msg, Shape::OpenOwner { id, key: key.to_json() }))
+            } else if c.approvers.contains(&signer) {
+                Ok((msg, Shape::OpenApproval { approver: signer }))
+            } else {
+                Err(format!("id {signer} may not sign this open: only the new account itself or an approver"))
+            }
+        }
         other => Err(format!("unknown request type {other}")),
     }
 }
@@ -186,6 +240,8 @@ fn assemble(shape: Shape, sig: Sig) -> Value {
         Shape::Tick { time } => event_to_json(&Event::Tick { time, sig }),
         Shape::Advise { id, extra } => event_to_json(&Event::Advise { id, extra, sig }),
         Shape::Approval { approver } => json!({ "approver": approver.to_string(), "sig": sig.to_hex() }),
+        Shape::OpenOwner { id, key } => json!({ "t": "open", "id": id.to_string(), "key": key, "sig": sig.to_hex() }),
+        Shape::OpenApproval { approver } => json!({ "approver": approver.to_string(), "approval": sig.to_hex() }),
     }
 }
 
@@ -198,8 +254,8 @@ pub extern "C" fn zv_sign(ptr: *const u8, len: usize) -> i32 {
         let key = seed_key(&v)?;
         let signer = num(&v, "signer")?;
         with_dep(|l| {
-            match l.auth.keys.get(&signer) {
-                Some(PublicKey::Ed25519(pk)) if *pk == key.verifying_key() => {}
+            match l.auth.get(signer) {
+                Some(PublicKey::Ed25519(pk)) if pk == key.verifying_key() => {}
                 Some(PublicKey::Eth(_)) => return Err(format!("id {signer} signs with an Ethereum wallet, not a seed")),
                 Some(PublicKey::Passkey(_)) => return Err(format!("id {signer} signs with a passkey, not a seed")),
                 Some(_) => return Err(format!("this key is not the one the deployment lists for id {signer}")),
@@ -219,11 +275,11 @@ pub extern "C" fn zv_typed_data(ptr: *const u8, len: usize) -> i32 {
         let v = input(ptr, len)?;
         let signer = num(&v, "signer")?;
         with_dep(|l| {
-            let Some(PublicKey::Eth(addr)) = l.auth.keys.get(&signer) else {
+            let Some(PublicKey::Eth(addr)) = l.auth.get(signer) else {
                 return Err(format!("id {signer} does not sign with an Ethereum wallet"));
             };
             let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
-            Ok(json!({ "typedData": eip712::typed_data(&msg).ok_or("no typed form")?, "address": format!("0x{}", eip712::checksum(addr)) }))
+            Ok(json!({ "typedData": eip712::typed_data(&msg).ok_or("no typed form")?, "address": format!("0x{}", eip712::checksum(&addr)) }))
         })
     })())
 }
@@ -236,7 +292,7 @@ pub extern "C" fn zv_passkey_challenge(ptr: *const u8, len: usize) -> i32 {
         let v = input(ptr, len)?;
         let signer = num(&v, "signer")?;
         with_dep(|l| {
-            let Some(PublicKey::Passkey(p)) = l.auth.keys.get(&signer) else {
+            let Some(PublicKey::Passkey(p)) = l.auth.get(signer) else {
                 return Err(format!("id {signer} does not sign with a passkey"));
             };
             let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
@@ -269,9 +325,9 @@ pub extern "C" fn zv_attach(ptr: *const u8, len: usize) -> i32 {
             let (msg, shape) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
             if !l.auth.verify(signer, &msg, &sig) {
                 return Err(match &sig {
-                    Sig::Passkey(a) => match (l.auth.keys.get(&signer), webauthn::challenge(&msg)) {
+                    Sig::Passkey(a) => match (l.auth.get(signer), webauthn::challenge(&msg)) {
                         (Some(PublicKey::Passkey(p)), _) => format!("the passkey signature is not from id {signer}'s passkey for this exact request ({})",
-                            webauthn::check(p, &msg, a).err().unwrap_or("?")),
+                            webauthn::check(&p, &msg, a).err().unwrap_or("?")),
                         _ => format!("id {signer} does not sign with a passkey"),
                     },
                     _ => format!("the wallet signature is not from id {signer}'s address for this exact request"),
@@ -306,6 +362,12 @@ pub extern "C" fn zv_verify(ptr: *const u8, len: usize) -> i32 {
                 Event::Cancel { id, sig } => {
                     let payer = num(&v, "payer")?;
                     json!({ "valid": ok(payer, &engine::cancel_msg(c, *id), sig) })
+                }
+                Event::Open { id, sig, approver, approval, .. } => {
+                    // The new key comes with the event (its id was checked against it when parsed).
+                    let w = zeptoverse::crypto::WithOpen::new(a, &ev);
+                    let m = engine::open_msg(c, *id);
+                    json!({ "valid": w.verify(*id, &m, sig) && c.approvers.contains(approver) && w.verify(*approver, &m, approval) })
                 }
                 Event::Freeze { key, approvals } | Event::Release { key, approvals } => {
                     let epoch = num(&v, "epoch")?;

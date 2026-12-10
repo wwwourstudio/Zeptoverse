@@ -19,16 +19,20 @@ open Zeptoverse
 
 -- the invariant holds after every sequence
 example : ∀ {S : Type} (A : AuthScheme S) (s : State S), Inv A s → ∀ (es : List (Event S)), Inv A (run A s es) := @inv_run
--- 1. money is conserved
+-- 1. money is conserved, over every account there is now (genesis and opened)
 example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
-    total cfg.accounts (run A (genesis (S := S) cfg bal0) es).bal = total cfg.accounts bal0 := @money_conserved
--- 2. money leaves only by the owner's signed, aged, uncancelled, unfrozen, covered, oldest transfer
+    total (run A (genesis (S := S) cfg bal0) es).accounts (run A (genesis (S := S) cfg bal0) es).bal =
+      total cfg.accounts bal0 := @money_conserved
+-- 2. money leaves an account only by the owner's signed, aged, uncancelled, unfrozen, covered, oldest transfer
 example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
-    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, t.2.2.bal k < t.1.bal k →
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k ∈ t.1.accounts, t.2.2.bal k < t.1.bal k →
       ∃ x ∈ t.1.queue, x.payer = k ∧ x.amount ≤ t.1.bal k ∧ t.2.2.bal k = t.1.bal k - x.amount ∧
         A.verify k (payMsg t.1.cfg k x.payee x.amount x.nonce) x.sig = true ∧
         x.submittedAt + x.hold ≤ t.1.now ∧ x.id ∉ t.1.cancelled ∧ isFrozen t.1 k = false ∧
         isOldest t.1 x = true ∧ t.1.adviceHold x.id ≤ t.1.now := @debit_only_by_owner_always
+-- 2′. off the account list, only opening the key changes its entry (to 0)
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S), Inv A s → ∀ (e : Event S) (k : Nat), k ∉ s.accounts →
+    (step A s e).bal k < s.bal k → k ∈ (step A s e).accounts ∧ (step A s e).bal k = 0 := @off_list_only_open_resets
 -- 3. every settled transfer was signed, aged and never cancelled
 example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
     ∀ p ∈ (run A (genesis (S := S) cfg bal0) es).settled,
@@ -95,6 +99,40 @@ example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) 
     (run A (genesis (S := S) cfg bal0) es).nextId ≤ i →
     (run A (genesis (S := S) cfg bal0) es).adviceHold i = 0 ∧ i ∉ (run A (genesis (S := S) cfg bal0) es).advised :=
   @advice_not_spent_in_advance
+-- 15. opening moves no money
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (k : Nat) (sig : S) (a : Nat) (ap : S),
+    let s' := step A s (.«open» k sig a ap)
+    (∀ x ∈ s.accounts, s'.bal x = s.bal x) ∧ s'.supply = s.supply ∧ s'.queue = s.queue ∧
+      s'.settled = s.settled ∧ s'.cancelled = s.cancelled ∧ s'.lastNonce = s.lastNonce ∧
+      s'.frozen = s.frozen ∧ s'.tempFrozen = s.tempFrozen ∧ s'.now = s.now ∧
+      (s'.accounts = s.accounts ∨ (s'.accounts = s.accounts ++ [k] ∧ s'.bal k = 0)) := @opening_moves_no_money
+-- 16. only the owner plus one approver open an account, within the cap
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (e : Event S) (k : Nat), k ∉ s.accounts →
+    k ∈ (step A s e).accounts →
+    ∃ sig a ap, e = .«open» k sig a ap ∧ k ∉ s.accounts ∧
+      (k ∉ s.cfg.approvers ∧ k ≠ s.cfg.clockKey ∧ (s.cfg.maxAdvice = 0 ∨ k ≠ s.cfg.advisorKey)) ∧
+      s.accounts.length < s.cfg.maxAccounts ∧ A.verify k (openMsg s.cfg k) sig = true ∧
+      (a ∈ s.cfg.approvers ∧ A.verify a (openMsg s.cfg k) ap = true) ∧
+      (step A s e).accounts = s.accounts ++ [k] := @open_needs_owner_and_approver
+example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, k ∉ t.1.accounts → k ∈ t.2.2.accounts →
+      ∃ sig a ap, t.2.1 = .«open» k sig a ap ∧
+        (k ∉ cfg.approvers ∧ k ≠ cfg.clockKey ∧ (cfg.maxAdvice = 0 ∨ k ≠ cfg.advisorKey)) ∧
+        t.1.accounts.length < cfg.maxAccounts ∧ A.verify k (openMsg cfg k) sig = true ∧
+        (a ∈ cfg.approvers ∧ A.verify a (openMsg cfg k) ap = true) ∧
+        t.2.2.accounts = t.1.accounts ++ [k] := @open_needs_owner_and_approver_always
+-- 17. accounts are never removed
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (e : Event S), s.accounts ⊆ (step A s e).accounts :=
+  @accounts_never_removed
+example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat) (es : List (Event S)),
+    (∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.1.accounts ⊆ t.2.2.accounts) ∧
+      cfg.accounts ⊆ (run A (genesis (S := S) cfg bal0) es).accounts := @accounts_never_removed_always
+-- opening is exactly conditions 1–5
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (k : Nat) (sig : S) (a : Nat) (ap : S),
+    openOK A s k sig a ap = true ↔
+      k ∉ s.accounts ∧ (k ∉ s.cfg.approvers ∧ k ≠ s.cfg.clockKey ∧ (s.cfg.maxAdvice = 0 ∨ k ≠ s.cfg.advisorKey)) ∧
+      s.accounts.length < s.cfg.maxAccounts ∧ A.verify k (openMsg s.cfg k) sig = true ∧
+      (a ∈ s.cfg.approvers ∧ A.verify a (openMsg s.cfg k) ap = true) := @openOK_iff
 -- 10. the hold counts recent outflow
 example : ∀ {S : Type} (s : State S) (p amt : Nat),
     holdFor (recentOut s p + queuedBy s p + amt) ≤ holdOf s p amt := @hold_counts_recent
@@ -258,10 +296,57 @@ def auditTests : List (String × Bool) :=
       let s := go [pay alice bob 1000 1, pay mallory bob 1000 1, adviseBy advisor 0 50, .settle 1, .settle 0]
       s.bal bob == 1000 && s.queue.length == 1),
    ("7.H an advice signature names one transfer: it can't be moved to another",
-      (go [pay alice bob 1000 1, pay alice bob 1000 2, .advise 1 50 (sign advisor (adviseMsg demoCfg 0 50))]).adviceHold 1 == 0)]
+      (go [pay alice bob 1000 1, pay alice bob 1000 2, .advise 1 50 (sign advisor (adviseMsg demoCfg 0 50))]).adviceHold 1 == 0),
+   -- Round 8: opening accounts after genesis
+   ("8.A opening needs a configured approver's co-signature: self-approval, a stranger, a forged approval — all refused",
+      let m := openMsg demoCfg 333
+      (go [.«open» 333 (sign 333 m) 333 (sign 333 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign 333 m) 900 (sign 900 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign 333 m) 1 (sign 333 m)]).accounts == demoCfg.accounts &&
+      (go [openBy 333 1]).accounts == demoCfg.accounts ++ [333]),
+   ("8.B opening needs the new key's own signature: an approver or a thief signing for it is refused",
+      let m := openMsg demoCfg 333
+      (go [.«open» 333 (sign 1 m) 1 (sign 1 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign mallory m) 1 (sign 1 m)]).accounts == demoCfg.accounts),
+   ("8.C swapped signatures, or signatures for another id, open nothing",
+      let m := openMsg demoCfg 333
+      (go [.«open» 333 (sign 1 m) 1 (sign 333 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 444 (sign 444 m) 1 (sign 1 m)]).accounts == demoCfg.accounts),
+   ("8.D an existing account can't be opened again (which would wipe its balance)",
+      let s := go [openBy alice 1, openBy mallory 2, openBy bob 3]
+      s.accounts == demoCfg.accounts && s.bal alice == 1000000000 && s.bal mallory == 1000000000),
+   ("8.E approver, clock and advisor ids can't become accounts; without an advisor its id is ordinary",
+      (go [openBy 1 2, openBy 2 1, openBy 3 1, openBy clock 1, openBy advisor 1]).accounts == demoCfg.accounts &&
+      (run demoAuth (genesis noAdvisorCfg bal0) [openIn noAdvisorCfg advisor 1]).accounts.contains advisor),
+   ("8.F the cap holds: with room for two, the third open is refused",
+      (go [openBy 333 1, openBy 444 2, openBy 555 3]).accounts == demoCfg.accounts ++ [333, 444]),
+   ("8.G cap 0 means opening is off, and such a deployment keeps its old fingerprint",
+      (run demoAuth (genesis closedCfg bal0) [openIn closedCfg 333 1]).accounts == closedCfg.accounts &&
+      configHash closedCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50] &&
+      configHash closedCfg != configHash demoCfg),
+   ("8.H an open signed for another deployment is refused, whole or in part",
+      (go [openIn otherCfg 333 1]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign 333 (openMsg demoCfg 333)) 1 (sign 1 (openMsg otherCfg 333))]).accounts == demoCfg.accounts),
+   ("8.I a replayed open does nothing: it neither adds the id twice nor resets a funded account",
+      let s := go [openBy 333 1, pay alice 333 1000 1, at' 200, .settle 0, openBy 333 1, openBy 333 2]
+      s.accounts == demoCfg.accounts ++ [333] && s.bal 333 == 1000),
+   ("8.J an opened account receives, pays and can be frozen; before opening it can do none of it",
+      let s0 := go [pay alice 333 1000 1, freezeBy [1, 2] 333 0]
+      let s := go [openBy 333 1, pay alice 333 1000 1, at' 200, .settle 0, pay 333 bob 400 1, at' 400, .settle 1]
+      let s2 := run demoAuth s [pay 333 bob 100 2, freezeBy [1, 2] 333 0, at' 600, .settle 2]
+      s0.queue.isEmpty && s0.frozen.isEmpty && s.bal 333 == 600 && s.bal bob == 400 &&
+      s2.frozen.contains 333 && s2.bal 333 == 600 && s2.queue.length == 1),
+   ("8.K opening creates no money, even when the new id carried a stray genesis balance",
+      let s := run demoAuth (genesis demoCfg balStray) [openBy 333 1]
+      s.bal 333 == 0 && total s.accounts s.bal == total demoCfg.accounts balStray && s.supply == total demoCfg.accounts balStray),
+   ("8.L opening moves nothing else: queue, time, balances and freezes stay as they were",
+      let s := go [pay alice bob 1000 1, freezeBy [1] mallory 0, at' 10]
+      let s2 := run demoAuth s [openBy 333 1]
+      s2.queue.length == s.queue.length && s2.now == s.now && s2.bal alice == s.bal alice &&
+      isFrozen s2 mallory && s2.nextId == s.nextId)]
 end ZeptoverseAudit
 
-def declarationFloor : Nat := 370
+def declarationFloor : Nat := 410
 
 #eval show CommandElabM Unit from do
   let env ← getEnv

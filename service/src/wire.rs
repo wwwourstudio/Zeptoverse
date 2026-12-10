@@ -1,7 +1,7 @@
 //! The JSON wire format for events. Numbers are decimal strings (JSON numbers up to 2^64 are
 //! accepted too), so 128-bit values survive JavaScript and every JSON library intact.
 
-use crate::crypto::Sig;
+use crate::crypto::{account_id, PublicKey, Sig};
 use crate::engine::{Event, N};
 use serde_json::{json, Map, Value};
 
@@ -39,6 +39,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("release", &["t", "key", "approvals"]),
     ("tick", &["t", "time", "sig"]),
     ("advise", &["t", "id", "extra", "sig"]),
+    ("open", &["t", "id", "key", "sig", "approver", "approval"]),
 ];
 
 pub fn event_from_json(v: &Value) -> Result<Event<Sig>, String> {
@@ -62,6 +63,21 @@ pub fn event_from_json(v: &Value) -> Result<Event<Sig>, String> {
         "freeze" => Event::Freeze { key: num(v, "key")?, approvals: approvals(v)? },
         "release" => Event::Release { key: num(v, "key")?, approvals: approvals(v)? },
         "advise" => Event::Advise { id: num(v, "id")?, extra: num(v, "extra")?, sig: sig(g("sig")?)? },
+        "open" => {
+            let id = num(v, "id")?;
+            let key = PublicKey::from_json(g("key")?)?;
+            // Refused before the engine: an opened account's id is its key's account id.
+            if id != account_id(&key) {
+                return Err(format!("id is not the account id of this key (that is {})", account_id(&key)));
+            }
+            Event::Open {
+                id,
+                key: key.tagged_bytes(),
+                sig: sig(g("sig")?)?,
+                approver: num(v, "approver")?,
+                approval: sig(g("approval")?)?,
+            }
+        }
         _ => Event::Tick { time: num(v, "time")?, sig: sig(g("sig")?)? },
     })
 }
@@ -87,6 +103,9 @@ pub fn event_to_json(e: &Event<Sig>) -> Value {
         Event::Release { key, approvals } => json!({ "t": "release", "key": s(*key), "approvals": apps(approvals) }),
         Event::Tick { time, sig } => json!({ "t": "tick", "time": s(*time), "sig": h(sig) }),
         Event::Advise { id, extra, sig } => json!({ "t": "advise", "id": s(*id), "extra": s(*extra), "sig": h(sig) }),
+        Event::Open { id, key, sig, approver, approval } => json!({
+            "t": "open", "id": s(*id), "key": PublicKey::from_tagged(key).map_or(Value::Null, |k| k.to_json()),
+            "sig": h(sig), "approver": s(*approver), "approval": h(approval) }),
     }
 }
 

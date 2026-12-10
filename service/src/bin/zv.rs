@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use zeptoverse::{
-    crypto::{load_signing_key, sign, Deployment, PublicKey, Sig},
+    crypto::{account_id, load_signing_key, sign, Deployment, PublicKey, Sig},
     engine::{self, Event, N},
     gpujob::{self, Matrix},
     wire::{approval_json, event_from_json, event_to_json},
@@ -23,13 +23,33 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Make a key pair: writes NAME.key (secret, owner-only) and prints the public key
-    Keygen { name: String },
+    Keygen {
+        name: String,
+        /// An Ethereum wallet key (secp256k1) instead: prints its address
+        #[arg(long)] wallet: bool,
+    },
+    /// Print the account id a key opens (derived from the public key)
+    AccountId {
+        #[arg(long)] key: String,
+        /// KEY is an Ethereum wallet key (secp256k1), signing EIP-712
+        #[arg(long)] wallet: bool,
+    },
+    /// Open an account after genesis: signs as the new key, co-signs as an approver
+    Open {
+        #[arg(long, default_value = "deployment.json")] deployment: String,
+        /// The new account's secret key
+        #[arg(long)] key: String,
+        #[arg(long)] wallet: bool,
+        #[arg(long)] approver_key: String,
+        #[arg(long)] approver: N,
+    },
     /// Print a deployment's fingerprint (checks the file too)
     Fingerprint { #[arg(long, default_value = "deployment.json")] deployment: String },
     /// Sign a transfer (as the payer)
     Pay {
         #[arg(long, default_value = "deployment.json")] deployment: String,
         #[arg(long)] key: String,
+        #[arg(long)] wallet: bool,
         #[arg(long)] payer: N,
         #[arg(long)] payee: N,
         #[arg(long)] amount: N,
@@ -39,6 +59,7 @@ enum Cmd {
     Cancel {
         #[arg(long, default_value = "deployment.json")] deployment: String,
         #[arg(long)] key: String,
+        #[arg(long)] wallet: bool,
         #[arg(long)] id: N,
     },
     /// Settle transfer ID (no signature: anyone may trigger it)
@@ -112,14 +133,52 @@ fn deployment(path: &str) -> (Deployment, engine::Config) {
     (d, c)
 }
 
-/// Refuse to sign with a key that isn't the one the deployment lists for that id.
-fn key_for(d: &Deployment, path: &str, id: N) -> SigningKey {
-    let k = load_signing_key(path).unwrap_or_else(|e| die(e));
+/// A secret key: Ed25519, or an Ethereum wallet's (signing EIP-712, as the wallet would).
+enum Signer {
+    Ed(SigningKey),
+    Eth(k256::ecdsa::SigningKey),
+}
+
+impl Signer {
+    fn load(path: &str, wallet: bool) -> Signer {
+        if !wallet {
+            return Signer::Ed(load_signing_key(path).unwrap_or_else(|e| die(e)));
+        }
+        let s = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
+        let b = hex::decode(s.trim()).unwrap_or_else(|e| die(format!("{path}: bad hex: {e}")));
+        Signer::Eth(k256::ecdsa::SigningKey::from_slice(&b).unwrap_or_else(|_| die(format!("{path}: not a secp256k1 secret key"))))
+    }
+    fn public(&self) -> PublicKey {
+        match self {
+            Signer::Ed(k) => PublicKey::Ed25519(k.verifying_key()),
+            Signer::Eth(k) => PublicKey::Eth(zeptoverse::eip712::address_of(k.verifying_key())),
+        }
+    }
+    fn sign(&self, msg: &[N]) -> Sig {
+        match self {
+            Signer::Ed(k) => sign(k, msg),
+            Signer::Eth(k) => Sig::Eth(zeptoverse::eip712::sign(k, msg).unwrap_or_else(|| die("a wallet can't sign this message"))),
+        }
+    }
+}
+
+/// Refuse to sign with a key that isn't the one the deployment lists for that id, or (for an
+/// account opened after genesis) whose account id isn't `id`.
+fn signer_for(d: &Deployment, path: &str, wallet: bool, id: N) -> Signer {
+    let k = Signer::load(path, wallet);
     let reg = d.registry().unwrap_or_else(|e| die(e));
     match reg.get(&id) {
-        Some(pk) if *pk == PublicKey::Ed25519(k.verifying_key()) => k,
+        Some(pk) if *pk == k.public() => k,
         Some(_) => die(format!("{path} is not the key the deployment lists for id {id}")),
-        None => die(format!("id {id} is not in the deployment")),
+        None if account_id(&k.public()) == id => k,
+        None => die(format!("id {id} is not in the deployment, nor the account id of {path}")),
+    }
+}
+
+fn key_for(d: &Deployment, path: &str, id: N) -> SigningKey {
+    match signer_for(d, path, false, id) {
+        Signer::Ed(k) => k,
+        Signer::Eth(_) => unreachable!(),
     }
 }
 
@@ -141,8 +200,10 @@ fn parse_approvals(xs: &[String]) -> Vec<(N, Sig)> {
 
 fn main() {
     match Cli::parse().cmd {
-        Cmd::Keygen { name } => {
+        Cmd::Keygen { name, wallet } => {
             let k = SigningKey::from_bytes(&{ use rand::RngCore; let mut b = [0u8; 32]; rand::rngs::OsRng.fill_bytes(&mut b); b });
+            // A random 32-byte scalar is a valid secp256k1 key except with negligible probability.
+            let eth = wallet.then(|| k256::ecdsa::SigningKey::from_slice(&k.to_bytes()).unwrap_or_else(|_| die("unlucky key; run again")));
             let path = format!("{name}.key");
             // Created owner-only and only if new: no window where the secret is readable by
             // others, and never overwriting an existing key.
@@ -156,26 +217,43 @@ fn main() {
             let mut f = o.open(&path).unwrap_or_else(|e| die(format!("{path}: {e} (not overwriting a key)")));
             use std::io::Write;
             f.write_all(hex::encode(k.to_bytes()).as_bytes()).and_then(|_| f.sync_all()).unwrap_or_else(|e| die(e));
-            println!("{}", hex::encode(k.verifying_key().to_bytes()));
+            match eth {
+                Some(e) => println!("0x{}", zeptoverse::eip712::checksum(&zeptoverse::eip712::address_of(e.verifying_key()))),
+                None => println!("{}", hex::encode(k.verifying_key().to_bytes())),
+            }
+        }
+        Cmd::AccountId { key, wallet } => println!("{}", account_id(&Signer::load(&key, wallet).public())),
+        Cmd::Open { deployment: p, key, wallet, approver_key, approver } => {
+            let (d, c) = deployment(&p);
+            let owner = Signer::load(&key, wallet);
+            let pk = owner.public();
+            let id = account_id(&pk);
+            let ap = key_for(&d, &approver_key, approver);
+            if !c.approvers.contains(&approver) {
+                die(format!("id {approver} is not an approver"));
+            }
+            let msg = engine::open_msg(&c, id);
+            print_event(&Event::Open { id, key: pk.tagged_bytes(), sig: owner.sign(&msg), approver, approval: sign(&ap, &msg) });
         }
         Cmd::Fingerprint { deployment: p } => {
             let (_, c) = deployment(&p);
             println!("{:032x}", c.fingerprint);
         }
-        Cmd::Pay { deployment: p, key, payer, payee, amount, nonce } => {
+        Cmd::Pay { deployment: p, key, wallet, payer, payee, amount, nonce } => {
             let (d, c) = deployment(&p);
-            let k = key_for(&d, &key, payer);
-            let sig = sign(&k, &engine::pay_msg(&c, payer, payee, amount, nonce));
+            let k = signer_for(&d, &key, wallet, payer);
+            let sig = k.sign(&engine::pay_msg(&c, payer, payee, amount, nonce));
             print_event(&Event::Submit { payer, payee, amount, nonce, sig });
         }
-        Cmd::Cancel { deployment: p, key, id } => {
+        Cmd::Cancel { deployment: p, key, wallet, id } => {
             let (d, c) = deployment(&p);
-            let sk = load_signing_key(&key).unwrap_or_else(|e| die(e));
+            let sk = Signer::load(&key, wallet);
             let reg = d.registry().unwrap_or_else(|e| die(e));
-            if !reg.values().any(|pk| *pk == PublicKey::Ed25519(sk.verifying_key())) {
+            // A deployment's key, or (for an opened account) any key: the server knows the rest.
+            if !wallet && !reg.values().any(|pk| *pk == sk.public()) && d.max_accounts == 0 {
                 die(format!("{key} is not a key in this deployment"));
             }
-            print_event(&Event::Cancel { id, sig: sign(&sk, &engine::cancel_msg(&c, id)) });
+            print_event(&Event::Cancel { id, sig: sk.sign(&engine::cancel_msg(&c, id)) });
         }
         Cmd::Settle { id } => print_event(&Event::<Sig>::Settle { id }),
         Cmd::ApproveFreeze { deployment: p, key, approver, account, epoch } => {

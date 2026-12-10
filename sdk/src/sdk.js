@@ -148,11 +148,14 @@ export class Passkey {
     return p;
   }
 
-  /** A passkey already registered (from its deployment entry). */
-  static from({ credentialId, rpId }) {
+  /** A passkey already registered (from its deployment entry, or saved after opening an account:
+   *  pass `publicKey` and `origins` too, so the page can sign for that account). */
+  static from({ credentialId, rpId, publicKey, origins }) {
     const p = new Passkey();
     p.credentialId = credentialId;
     p.rpId = rpId;
+    if (publicKey) p.publicKey = publicKey;
+    if (origins) p.origins = origins;
     return p;
   }
 
@@ -163,6 +166,27 @@ export class Passkey {
 
   toJSON() { return { passkey: this.credentialId }; }
   toString() { return `[Zeptoverse Passkey ${this.credentialId}]`; }
+}
+
+/* ---------- opening accounts ---------- */
+
+/** The public part of a signer, as the server's open event carries it. */
+async function keySpec(key, origins) {
+  if (key instanceof Key) return { key: await key.publicKey() };
+  if (key instanceof Wallet) return { ethAddress: key.address };
+  if (key instanceof Passkey) {
+    if (!key.publicKey) throw new ZvError('this passkey has no public key here: use the Passkey from create(), or Passkey.from({..., publicKey, origins})');
+    const o = origins ?? key.origins ?? (globalThis.location ? [globalThis.location.origin] : null);
+    if (!o?.length) throw new ZvError('a passkey account needs its origins (the sites it signs from)');
+    return { passkey: { publicKey: key.publicKey, rpId: key.rpId, origins: o } };
+  }
+  if (key && typeof key === 'object' && (key.key || key.ethAddress || key.passkey)) return key;
+  throw new ZvError('key must be a Zeptoverse.Key, Wallet, Passkey or a key spec');
+}
+
+/** The account id a key gets when it opens an account (derived from the key; same as the server). */
+export async function accountId(key, { origins } = {}) {
+  return coreCall(await loadCore(), 'zv_account_id', { key: await keySpec(key, origins) }).id;
 }
 
 /* ---------- client ---------- */
@@ -225,10 +249,43 @@ export class Client {
   state() { return this.#get('/v1/state'); }
   account(id) { return this.#get(`/v1/accounts/${nat(id, 'account')}`); }
 
-  /** Signs with a seed Key or a Wallet. Either way, nothing is returned unless the signature is
-   *  provably from `signer` for this exact request. */
+  /** Lets this page sign for an account opened after genesis (it isn't in the deployment file).
+   *  The id is derived from the key, so a key only ever signs for its own account. Returns the id. */
+  async useAccount(key, { origins } = {}) {
+    return coreCall(this.core, 'zv_register_key', { key: await keySpec(key, origins) }).id;
+  }
+
+  /** Step 1 of opening an account: the new owner signs. Returns a request to pass to an approver. */
+  async requestOpen({ key, origins } = {}) {
+    const id = await this.useAccount(key, { origins });
+    return this.#sign(key, id, { t: 'open', id });
+  }
+
+  /** Step 2: a configured approver co-signs. Returns the complete open event. */
+  async approveOpen({ request, key, approver } = {}) {
+    if (request?.t !== 'open' || !request.sig || !request.key) throw new ZvError('not an open request from requestOpen()');
+    const a = await this.#sign(key, approver, { t: 'open', id: nat(request.id, 'id') });
+    return { ...request, approver: a.approver, approval: a.approval };
+  }
+
+  /** Step 3: send it. Returns {applied, account, …} or {applied: false, reason}. */
+  open(event) { return this.post(event); }
+
+  /** Signs with a seed Key, a Wallet or a Passkey. Nothing is returned unless the signature is
+   *  provably from `signer` for this exact request. A signer not in the deployment file is
+   *  tried as an opened account: its key must derive exactly that id. */
   async #sign(key, signer, request) {
     signer = nat(signer, 'signer');
+    try {
+      return await this.#signAs(key, signer, request);
+    } catch (e) {
+      if (!(e instanceof ZvError) || !/register its key first/.test(e.message)) throw e;
+      if ((await this.useAccount(key)) !== signer) throw new ZvError(`this key's account is not ${signer}`);
+      return this.#signAs(key, signer, request);
+    }
+  }
+
+  async #signAs(key, signer, request) {
     if (key instanceof Key) return coreCall(this.core, 'zv_sign', { seed: key[SEED], signer, request });
     if (key instanceof Passkey) {
       const { challenge, rpId } = coreCall(this.core, 'zv_passkey_challenge', { signer, request });
@@ -402,4 +459,4 @@ export const ready = () => loadCore().then(() => true);
 export const gpu = { open: (o = {}) => ZvGpu.open({ kernelSource: ZV_WGSL, ...o }), freivalds, matmulCPU, encodeMatrix, decodeMatrix, runCheckedJob };
 export const version = ZV_VERSION;
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, Key, Wallet, Passkey, Client, ZvError, gpu, version });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, accountId, Key, Wallet, Passkey, Client, ZvError, gpu, version });

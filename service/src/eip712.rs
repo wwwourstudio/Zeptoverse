@@ -8,6 +8,7 @@
 //!   [4, fp, account, epoch]              → Release(…)
 //!   [5, fp, time]                        → Tick(bytes16 deployment, uint256 time)
 //!   [6, fp, id, extra]                   → Advise(bytes16 deployment, uint256 id, uint256 extra)
+//!   [7, fp, id]                          → Open(bytes16 deployment, uint256 id)
 //! The deployment fingerprint is a signed field, so a signature is bound to one deployment, as with
 //! Ed25519. The domain is {name: "Zeptoverse", version: "1"} with no chain id, so users can sign
 //! whichever network their wallet is on.
@@ -44,6 +45,7 @@ fn typed(msg: &[N]) -> Option<Typed> {
         (4, 4) => ("Release", &["account", "epoch"]),
         (5, 3) => ("Tick", &["time"]),
         (6, 4) => ("Advise", &["id", "extra"]),
+        (7, 3) => ("Open", &["id"]),
         _ => return None,
     };
     let mut fields = vec![("deployment", "bytes16", fp(msg[1]))];

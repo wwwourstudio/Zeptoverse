@@ -40,6 +40,13 @@ fn event(v: &Value) -> Event<DemoSig> {
         "release" => Event::Release { key: n(&v["key"]), approvals: approvals(&v["approvals"]) },
         "tick" => Event::Tick { time: n(&v["time"]), sig: sig(&v["sig"]) },
         "advise" => Event::Advise { id: n(&v["id"]), extra: n(&v["extra"]), sig: sig(&v["sig"]) },
+        "open" => Event::Open {
+            id: n(&v["id"]),
+            key: vec![],
+            sig: sig(&v["sig"]),
+            approver: n(&v["approver"]),
+            approval: sig(&v["approval"]),
+        },
         t => panic!("unknown event {t}"),
     }
 }
@@ -52,12 +59,14 @@ fn jentry(e: &Entry<DemoSig>) -> Value {
            e.nonce.to_string(), jsig(&e.sig), e.submitted_at.to_string(), e.hold.to_string()])
 }
 
-/// The Rust state in the same shape as Lean's `jstate`, numbers as strings.
-fn jstate(s: &State<DemoSig>) -> Value {
-    let acc = &s.cfg.accounts;
+/// The Rust state in the same shape as Lean's `jstate`, numbers as strings. Maps are exported over
+/// the state's accounts (genesis, then opened); `with_accounts` adds the list itself, for traces
+/// from the Lean model that has opening (older traces have neither).
+fn jstate(s: &State<DemoSig>, with_accounts: bool) -> Value {
+    let acc = &s.accounts;
     let m = |f: &NatMap| acc.iter().map(|k| f.get(*k).to_string()).collect::<Vec<_>>();
     let st = |v: &Vec<N>| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    json!({
+    let mut v = json!({
         "now": s.now.to_string(), "nextId": s.next_id.to_string(), "supply": s.supply.to_string(),
         "bal": m(&s.bal), "lastNonce": m(&s.last_nonce), "captures": m(&s.captures),
         "queue": s.queue.iter().map(jentry).collect::<Vec<_>>(),
@@ -67,7 +76,11 @@ fn jstate(s: &State<DemoSig>) -> Value {
         "tempFrozen": s.temp_frozen.iter().map(|x| json!([x.0.to_string(), x.1.to_string()])).collect::<Vec<_>>(),
         "tempUsed": st(&s.temp_used),
         "advice": s.queue.iter().map(|e| json!([e.id.to_string(), s.advice_hold(e.id).to_string(), if s.advice.contains_key(&e.id) { "1" } else { "0" }])).collect::<Vec<_>>(),
-    })
+    });
+    if with_accounts {
+        v["accounts"] = json!(st(&s.accounts));
+    }
+    v
 }
 
 /// Lean's numbers → strings, so both sides compare exactly regardless of size.
@@ -97,6 +110,8 @@ fn rust_matches_lean_on_every_step() {
         freeze_len: n(&h["freezeLen"]),
         advisor_key: n(&h["advisorKey"]),
         max_advice: n(&h["maxAdvice"]),
+        // Traces from before opening have no maxAccounts: 0, opening off, same hash as before.
+        max_accounts: h.get("maxAccounts").map_or(0, n),
         fingerprint: 0,
     };
     cfg.validate().unwrap();
@@ -108,9 +123,10 @@ fn rust_matches_lean_on_every_step() {
         bal.set(*k, b);
     }
     let g0: State<DemoSig> = State::genesis(cfg, bal).unwrap();
-    assert_eq!(jstate(&g0), normalize(&h["genesis"]), "genesis differs");
+    let with_accounts = h["genesis"].get("accounts").is_some();
+    assert_eq!(jstate(&g0, with_accounts), normalize(&h["genesis"]), "genesis differs");
 
-    let (mut s, mut steps, mut storms, mut accepted) = (g0.clone(), 0u64, 0u64, 0u64);
+    let (mut s, mut steps, mut storms, mut accepted, mut opened, mut invisible) = (g0.clone(), 0u64, 0u64, 0u64, 0u64, 0u64);
     for (i, l) in lines.enumerate() {
         let v: Value = serde_json::from_str(l).unwrap();
         if v.get("storm").is_some() {
@@ -122,15 +138,24 @@ fn rust_matches_lean_on_every_step() {
         let ev = event(&v["event"]);
         let ok = s.apply(&DemoAuth, &ev);
         let want = normalize(&v["state"]);
-        let got = jstate(&s);
+        let got = jstate(&s, with_accounts);
         if got != want {
             panic!("line {}: Rust and Lean disagree after {:?}\n rust: {}\n lean: {}", i + 2, ev, got, want);
         }
-        // `apply` reports acceptance exactly when Lean's step changed the state.
-        assert_eq!(ok, jstate(&before) != want, "line {}: acceptance flag wrong", i + 2);
+        // `apply` reports acceptance exactly when Lean's step changed the state. One change isn't
+        // visible in the export: a release of a key that isn't an account only bumps that key's
+        // epoch (`captures`), which is exported for accounts only. It's still checked later: if
+        // the key is opened, its epoch is exported from then on.
+        let hidden = matches!(&ev, Event::Release { key, .. } if !before.is_account(*key));
+        if hidden {
+            invisible += 1;
+        } else {
+            assert_eq!(ok, jstate(&before, with_accounts) != want, "line {}: acceptance flag wrong", i + 2);
+        }
         accepted += ok as u64;
+        opened += (ok && matches!(ev, Event::Open { .. })) as u64;
         steps += 1;
     }
     assert!(steps > 0);
-    eprintln!("conformance: {storms} storms, {steps} steps, {accepted} accepted — Rust == Lean at every step");
+    eprintln!("conformance: {storms} storms, {steps} steps, {accepted} accepted ({opened} opens; {invisible} releases of non-accounts, state-checked only) — Rust == Lean at every step");
 }

@@ -135,9 +135,12 @@ impl Journal {
                     *state = sn.state;
                     state.settled_cap = cap;
                 }
-            } else if !state.apply(auth, &event) {
+            } else if auth.precheck(&event).is_some() || !state.apply(&crate::crypto::WithOpen::new(auth, &event), &event) {
                 return Err(format!("log line {}: event no longer applies — the log was altered", i + 2));
             }
+            // An accepted open (re-checked above, or covered by the snapshot) registers its key,
+            // so the keys of opened accounts come back in log order.
+            auth.record(&event);
             head = line.hash;
             seq = line.seq;
             hashes.push(head.clone());
@@ -145,6 +148,9 @@ impl Journal {
         }
         if let Some(sn) = snap {
             return Err(format!("snapshot is at {} but the log ends at {seq} — the log was cut short", sn.seq));
+        }
+        if let Some(k) = state.accounts.iter().find(|&&k| auth.get(k).is_none()) {
+            return Err(format!("account {k} has no key in the log — the log or snapshot was altered"));
         }
         for c in checkpoints {
             match hashes.get((c.seq as usize).wrapping_sub(1)) {
@@ -284,10 +290,14 @@ impl Snapshot {
         }
         let state: State<Sig> = serde_json::from_str(body).map_err(|e| format!("snapshot state: {e}"))?;
         // Zeptoverse's invariant, the parts a snapshot could break: money conserved, everyone solvent.
-        if crate::engine::total(&state.cfg.accounts, &state.bal) != Some(state.supply) {
+        if crate::engine::total(&state.accounts, &state.bal) != Some(state.supply) {
             return Err("snapshot fails conservation: balances don't add up to the supply".into());
         }
-        if state.cfg.accounts.iter().any(|&p| state.queued_by(p) > state.bal.get(p)) {
+        let set: std::collections::BTreeSet<N> = state.accounts.iter().copied().collect();
+        if set != state.account_set || set.len() != state.accounts.len() || !state.cfg.accounts.iter().all(|k| set.contains(k)) {
+            return Err("snapshot's account list is inconsistent".into());
+        }
+        if state.accounts.iter().any(|&p| state.queued_by(p) > state.bal.get(p)) {
             return Err("snapshot fails solvency: someone has queued more than they hold".into());
         }
         Ok(Some(Snapshot { seq: meta.seq, head: meta.head, state }))

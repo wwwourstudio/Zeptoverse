@@ -4,7 +4,8 @@
 use crate::engine::{Auth, Config, NatMap, State, N};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
 
 /// A signature: Ed25519 (64 bytes), an Ethereum wallet's EIP-712 signature (65 bytes: r, s, v),
 /// or a passkey's WebAuthn assertion (tagged 0x03). Hex in JSON; the form says which.
@@ -54,7 +55,8 @@ pub enum PublicKey {
 }
 
 impl PublicKey {
-    fn tagged_bytes(&self) -> Vec<u8> {
+    /// Type and length tagged encoding (the v2 fingerprint's, and what an account id derives from).
+    pub fn tagged_bytes(&self) -> Vec<u8> {
         match self {
             PublicKey::Ed25519(k) => [&[1u8, 32][..], k.as_bytes()].concat(),
             PublicKey::Eth(a) => [&[2u8, 20][..], a].concat(),
@@ -72,6 +74,96 @@ impl PublicKey {
     }
 }
 
+impl PublicKey {
+    /// Inverse of `tagged_bytes` (only canonical encodings; passkey origins are checked as in a
+    /// deployment).
+    pub fn from_tagged(b: &[u8]) -> Result<PublicKey, String> {
+        let bad = || "malformed tagged public key".to_string();
+        let pk = match (b.first(), b.get(1)) {
+            (Some(1), Some(32)) if b.len() == 34 => PublicKey::Ed25519(parse_key(&hex::encode(&b[2..]))?),
+            (Some(2), Some(20)) if b.len() == 22 => PublicKey::Eth(b[2..].try_into().unwrap()),
+            (Some(3), Some(65)) if b.len() >= 67 => {
+                let point = hex::encode(&b[2..67]);
+                let mut parts = vec![];
+                let mut i = 67;
+                while i < b.len() {
+                    let n = u32::from_be_bytes(b.get(i..i + 4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+                    let s = b.get(i + 4..i + 4 + n).ok_or_else(bad)?;
+                    parts.push(String::from_utf8(s.to_vec()).map_err(|_| bad())?);
+                    i += 4 + n;
+                }
+                if parts.is_empty() {
+                    return Err(bad());
+                }
+                let rp_id = parts.remove(0);
+                let spec = PasskeySpec { public_key: point, rp_id, origins: parts, credential_id: None };
+                public_key(0, &None, &None, &Some(spec))?
+            }
+            _ => return Err(bad()),
+        };
+        if pk.tagged_bytes() != b {
+            return Err(bad());
+        }
+        Ok(pk)
+    }
+
+    /// What makes two keys the same signer: a passkey is its key alone (whatever origins it lists).
+    pub fn identity(&self) -> Vec<u8> {
+        match self {
+            PublicKey::Passkey(p) => [&[3u8][..], p.key.to_sec1_point(false).as_bytes()].concat(),
+            other => other.tagged_bytes(),
+        }
+    }
+
+    /// The key as JSON, in the deployment file's form: `{"key":hex}`, `{"ethAddress":"0x…"}` or
+    /// `{"passkey":{publicKey,rpId,origins}}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            PublicKey::Ed25519(k) => json!({ "key": hex::encode(k.as_bytes()) }),
+            PublicKey::Eth(a) => json!({ "ethAddress": format!("0x{}", crate::eip712::checksum(a)) }),
+            PublicKey::Passkey(p) => json!({ "passkey": {
+                "publicKey": hex::encode(p.key.to_sec1_point(false).as_bytes()), "rpId": p.rp_id, "origins": p.origins } }),
+        }
+    }
+
+    /// Parses the JSON form `to_json` writes.
+    pub fn from_json(v: &serde_json::Value) -> Result<PublicKey, String> {
+        let k: KeySpec = serde_json::from_value(v.clone()).map_err(|e| format!("key: {e}"))?;
+        public_key(0, &k.key, &k.eth_address, &k.passkey).map_err(|e| e.replace("id 0", "key"))
+    }
+}
+
+/// A key in JSON, without an id.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeySpec {
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default, rename = "ethAddress")]
+    eth_address: Option<String>,
+    #[serde(default)]
+    passkey: Option<PasskeySpec>,
+}
+
+/// The id of an account opened after genesis: derived from its key, top bit set, so it never
+/// collides with the small hand-picked ids genesis uses.
+pub fn account_id(pk: &PublicKey) -> N {
+    let out = blake3::derive_key("zeptoverse account id v1", &pk.tagged_bytes());
+    u128::from_be_bytes(out[..16].try_into().unwrap()) | 1 << 127
+}
+
+/// Does `sig` by `pk` sign `msg`? An Ed25519 key accepts only Ed25519 signatures, a wallet
+/// address only EIP-712 wallet signatures, a passkey only WebAuthn assertions.
+pub fn verify_key(pk: &PublicKey, msg: &[N], sig: &Sig) -> bool {
+    match (pk, sig) {
+        (PublicKey::Ed25519(k), Sig::Ed25519(s)) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(s)).is_ok(),
+        (PublicKey::Eth(addr), Sig::Eth(s)) => crate::eip712::recover(msg, s).is_some_and(|a| a == *addr),
+        (PublicKey::Passkey(p), Sig::Passkey(a)) => crate::webauthn::verify(p, msg, a),
+        _ => false,
+    }
+}
+
 /// Domain-separated encoding of a Zeptoverse message: every number as 16 big-endian bytes.
 pub fn msg_bytes(msg: &[N]) -> Vec<u8> {
     let mut out = b"zeptoverse/msg/v1\0".to_vec();
@@ -82,23 +174,120 @@ pub fn msg_bytes(msg: &[N]) -> Vec<u8> {
     out
 }
 
-/// Signature checks over the deployment's fixed key registry (id → public key). An Ed25519 key
-/// accepts only Ed25519 signatures and a wallet address only EIP-712 wallet signatures.
+/// Signature checks over the key registry (id → public key): the deployment's fixed keys, plus
+/// the keys of accounts opened since genesis. An opened account's id is derived from its key, so
+/// the registry only caches a fixed function ("the key whose account id is `id`").
 pub struct KeyAuth {
+    /// The deployment's keys (fixed at genesis).
     pub keys: BTreeMap<N, PublicKey>,
+    opened: RwLock<Opened>,
+}
+
+#[derive(Default)]
+struct Opened {
+    keys: BTreeMap<N, PublicKey>,
+    /// Every registered signer (`PublicKey::identity`), genesis and opened.
+    identities: BTreeSet<Vec<u8>>,
 }
 
 /// The old name, kept so existing code reads naturally.
 pub type Ed25519Auth = KeyAuth;
 
+impl KeyAuth {
+    pub fn new(keys: BTreeMap<N, PublicKey>) -> KeyAuth {
+        let identities = keys.values().map(PublicKey::identity).collect();
+        KeyAuth { keys, opened: RwLock::new(Opened { keys: BTreeMap::new(), identities }) }
+    }
+
+    fn opened(&self) -> std::sync::RwLockReadGuard<'_, Opened> {
+        self.opened.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The key registered for `id` (genesis or opened).
+    pub fn get(&self, id: N) -> Option<PublicKey> {
+        self.keys.get(&id).cloned().or_else(|| self.opened().keys.get(&id).cloned())
+    }
+
+    /// Keys of accounts opened since genesis, by id.
+    pub fn opened_keys(&self) -> BTreeMap<N, PublicKey> {
+        self.opened().keys.clone()
+    }
+
+    /// The service's check on an open before the engine sees it: the key must not already sign
+    /// for a different id (one person, one signer: an approver's or the clock's key opening an
+    /// account would give that id a second role).
+    pub fn open_refusal(&self, id: N, key: &PublicKey) -> Option<&'static str> {
+        let o = self.opened();
+        let same = self.keys.get(&id).or_else(|| o.keys.get(&id)).is_some_and(|k| k.identity() == key.identity());
+        (!same && o.identities.contains(&key.identity()))
+            .then_some("this key already signs for another id; every account needs its own key")
+    }
+
+    /// Records the key of an account the engine just opened.
+    pub fn register(&self, id: N, key: PublicKey) {
+        let mut o = self.opened.write().unwrap_or_else(|e| e.into_inner());
+        o.identities.insert(key.identity());
+        o.keys.insert(id, key);
+    }
+}
+
 impl Auth for KeyAuth {
     type Sig = Sig;
     fn verify(&self, pk: N, msg: &[N], sig: &Sig) -> bool {
-        match (self.keys.get(&pk), sig) {
-            (Some(PublicKey::Ed25519(k)), Sig::Ed25519(s)) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(s)).is_ok(),
-            (Some(PublicKey::Eth(addr)), Sig::Eth(s)) => crate::eip712::recover(msg, s).is_some_and(|a| a == *addr),
-            (Some(PublicKey::Passkey(p)), Sig::Passkey(a)) => crate::webauthn::verify(p, msg, a),
-            _ => false,
+        match self.keys.get(&pk) {
+            Some(k) => verify_key(k, msg, sig),
+            None => self.opened().keys.get(&pk).is_some_and(|k| verify_key(k, msg, sig)),
+        }
+    }
+}
+
+impl KeyAuth {
+    /// `open_refusal` for an event (None for anything but an open).
+    pub fn precheck(&self, ev: &crate::engine::Event<Sig>) -> Option<&'static str> {
+        match ev {
+            crate::engine::Event::Open { id, key, .. } => match PublicKey::from_tagged(key) {
+                Ok(k) => self.open_refusal(*id, &k),
+                Err(_) => Some("malformed key"),
+            },
+            _ => None,
+        }
+    }
+
+    /// After the engine accepted `ev`: if it opened an account, register the account's key.
+    pub fn record(&self, ev: &crate::engine::Event<Sig>) {
+        if let crate::engine::Event::Open { id, key, .. } = ev {
+            if let Ok(k) = PublicKey::from_tagged(key) {
+                self.register(*id, k);
+            }
+        }
+    }
+}
+
+/// The registry plus the key an `open` event carries, for checking that event: the new account's
+/// key isn't registered until the engine accepts the open.
+pub struct WithOpen<'a, A> {
+    pub inner: &'a A,
+    pub open: Option<(N, PublicKey)>,
+}
+
+impl<'a, A: Auth<Sig = Sig>> WithOpen<'a, A> {
+    /// For `ev`: carries the open's key if it is one (the key was checked against the id when the
+    /// event was parsed).
+    pub fn new(inner: &'a A, ev: &crate::engine::Event<Sig>) -> Self {
+        let open = match ev {
+            crate::engine::Event::Open { id, key, .. } => PublicKey::from_tagged(key).ok().map(|k| (*id, k)),
+            _ => None,
+        };
+        WithOpen { inner, open }
+    }
+}
+
+impl<A: Auth<Sig = Sig>> Auth for WithOpen<'_, A> {
+    type Sig = Sig;
+    fn verify(&self, pk: N, msg: &[N], sig: &Sig) -> bool {
+        match &self.open {
+            Some((id, k)) if *id == pk => verify_key(k, msg, sig),
+            _ => self.inner.verify(pk, msg, sig),
         }
     }
 }
@@ -220,6 +409,13 @@ pub struct Deployment {
     pub window_len: N,
     #[serde(deserialize_with = "de_u128")]
     pub freeze_len: N,
+    /// Most accounts the ledger may hold, genesis ones included (0, the default: no opening).
+    #[serde(default, deserialize_with = "de_u128", skip_serializing_if = "is_zero")]
+    pub max_accounts: N,
+}
+
+fn is_zero(n: &N) -> bool {
+    *n == 0
 }
 
 pub fn parse_key(hexkey: &str) -> Result<VerifyingKey, String> {
@@ -248,12 +444,9 @@ impl Deployment {
         }
         for (role, id, k, eth, passkey) in all {
             let pk = public_key(id, k, eth, passkey)?;
-            let tagged = match &pk {
-                // A passkey's identity is its key alone: the same passkey can't hide behind two ids
-                // by listing different origins.
-                PublicKey::Passkey(p) => [&[3u8][..], p.key.to_sec1_point(false).as_bytes()].concat(),
-                other => other.tagged_bytes(),
-            };
+            // A passkey's identity is its key alone: the same passkey can't hide behind two ids
+            // by listing different origins.
+            let tagged = pk.identity();
             if reg.insert(id, pk).is_some() {
                 return Err(format!("id {id} is used more than once (each account, approver and the clock need their own id)"));
             }
@@ -275,6 +468,7 @@ impl Deployment {
             freeze_len: self.freeze_len,
             advisor_key: self.advisor.as_ref().map_or(0, |a| a.id),
             max_advice: self.max_advice,
+            max_accounts: self.max_accounts,
             fingerprint: 0,
         }
     }
@@ -309,7 +503,7 @@ impl Deployment {
     }
 
     pub fn auth(&self) -> Result<KeyAuth, String> {
-        Ok(KeyAuth { keys: self.registry()? })
+        Ok(KeyAuth::new(self.registry()?))
     }
 
     pub fn genesis(&self) -> Result<State<Sig>, String> {

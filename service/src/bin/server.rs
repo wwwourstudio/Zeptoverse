@@ -95,7 +95,7 @@ struct Node {
 /// What the advisor decided about one new transfer.
 enum Verdict {
     /// Held: the advice event (already applied to the state, not yet journaled) and the alert.
-    Hold(Event<Sig>, Value),
+    Hold(Box<Event<Sig>>, Value),
     /// Not held, but the owner should hear about it.
     Notice(Value),
     Fine,
@@ -133,7 +133,7 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
         "message": format!("DON'T TRUST THIS TRANSFER until you've checked it. Transfer {id} of {} is held until time {}. If you didn't make it, cancel it now.",
                            e.amount, state.advice_hold(id)),
     });
-    Verdict::Hold(ev, alert)
+    Verdict::Hold(Box::new(ev), alert)
 }
 
 /// Sends an alert to the live streams and the alert command. Only after it is on disk.
@@ -273,9 +273,10 @@ fn preverify(auth: &Ed25519Auth, cfg: &zeptoverse::engine::Config, ev: &Event<Si
     }
 }
 
-/// The deployment's signature checks, with one already-verified (key, message, signature).
+/// The deployment's signature checks (with an open's own key), plus one already-verified
+/// (key, message, signature).
 struct Pre<'a> {
-    inner: &'a Ed25519Auth,
+    inner: zeptoverse::crypto::WithOpen<'a, Ed25519Auth>,
     ok: Option<(N, Vec<N>, &'a Sig)>,
 }
 
@@ -335,13 +336,23 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
         let (seq, out, alert, snap) = {
             let mut n = lock(&app);
             let Node { state, auth, journal, advisor } = &mut *n;
-            let checks = Pre { inner: auth, ok: pre.zip(presig.as_ref()).map(|((p, m), s)| (p, m, s)) };
+            // An open whose key already signs for another id is refused before the engine.
+            if let Some(reason) = auth.precheck(&ev) {
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason }))).into_response();
+            }
+            let checks = Pre { inner: zeptoverse::crypto::WithOpen::new(auth, &ev), ok: pre.zip(presig.as_ref()).map(|((p, m), s)| (p, m, s)) };
             let new_id = state.next_id;
             if !state.apply(&checks, &ev) {
                 // A rejected event changed nothing, so explaining it afterwards sees the same state.
                 let reason = state.explain(&checks, &ev);
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason })))
                     .into_response();
+            }
+            // An opened account's key signs from now on (registered before the lock is released,
+            // so no later event can see the account without its key).
+            auth.record(&ev);
+            if let (Event::Open { id, .. }, Some(adv), Some((_, k))) = (&ev, advisor.as_mut(), checks.inner.open.as_ref()) {
+                adv.addr.insert(*id, addr_of(k));
             }
             // A new transfer is assessed before the lock is released (nobody can settle it
             // first), and its advice goes to the log in the same write as the transfer.
@@ -351,7 +362,7 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
                 match &ev {
                     Event::Submit { .. } => match assess(state, auth, adv, new_id) {
                         Verdict::Hold(a, al) => {
-                            batch.push(a);
+                            batch.push(*a);
                             alert = Some(al);
                         }
                         Verdict::Notice(al) => alert = Some(al),
@@ -377,6 +388,9 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             let mut out = json!({ "applied": true, "seq": seq, "logHead": head });
             if matches!(ev, Event::Submit { .. }) {
                 out["id"] = json!(new_id.to_string());
+            }
+            if let Event::Open { id, .. } = &ev {
+                out["account"] = json!(id.to_string());
             }
             if let Some(al) = &alert {
                 if al["type"] == "hold" {
@@ -419,6 +433,16 @@ fn lock(app: &Shared) -> std::sync::MutexGuard<'_, Node> {
 
 fn s(n: N) -> String {
     n.to_string()
+}
+
+/// The address the advisor shows for an opened account (as a deployment would list it).
+fn addr_of(k: &zeptoverse::crypto::PublicKey) -> String {
+    use zeptoverse::crypto::PublicKey;
+    match k {
+        PublicKey::Ed25519(v) => hex::encode(v.as_bytes()),
+        PublicKey::Eth(a) => format!("0x{}", zeptoverse::eip712::checksum(a)),
+        PublicKey::Passkey(p) => hex::encode(p.key.to_sec1_point(false).as_bytes()),
+    }
 }
 
 fn entry_json(st: &State<Sig>, e: &zeptoverse::engine::Entry<Sig>) -> Value {
@@ -478,7 +502,7 @@ async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> 
     let Ok(k) = id.parse::<N>() else { return err(StatusCode::BAD_REQUEST, "bad account id") };
     let n = lock(&node);
     let st = &n.state;
-    if !st.cfg.accounts.contains(&k) {
+    if !st.is_account(k) {
         return err(StatusCode::NOT_FOUND, "unknown account");
     }
     Json(json!({
@@ -584,10 +608,11 @@ async fn main() {
                 if d.registry()?.get(&id) != Some(&zeptoverse::crypto::PublicKey::Ed25519(key.verifying_key())) {
                     return Err(format!("{path} is not the advisor key the deployment lists"));
                 }
-                let addr = d.accounts.iter().map(|x| {
+                let mut addr: std::collections::BTreeMap<N, String> = d.accounts.iter().map(|x| {
                     let p = x.passkey.as_ref().map(|p| p.public_key.clone());
                     (x.id, x.eth_address.clone().or(x.key.clone()).or(p).unwrap_or_default())
                 }).collect();
+                addr.extend(auth.opened_keys().iter().map(|(id, k)| (*id, addr_of(k))));
                 let threshold = a.advise_at.unwrap_or(zeptoverse::risk::THRESHOLD);
                 if !(0.0..=1.0).contains(&threshold) {
                     return Err("--advise-at must be between 0 and 1".into());
@@ -611,7 +636,7 @@ async fn main() {
             let id = node.state.next_id.saturating_sub(1);
             if node.state.queue.contains(id) && !node.state.advice.contains_key(&id) {
                 if let Verdict::Hold(ev, al) = assess(&mut node.state, &node.auth, adv, id) {
-                    node.journal.append(&ev).map_err(|e| format!("could not persist advice: {e}"))?;
+                    node.journal.append(ev.as_ref()).map_err(|e| format!("could not persist advice: {e}"))?;
                     eprintln!("zeptoverse: advisor: held transfer {id}, the log's newest event, on start");
                     raise(adv, &al);
                 }

@@ -50,6 +50,9 @@ pub struct Config {
     /// The risk advisor's key: it can only hold a queued transfer, by at most `max_advice` (0 = none).
     pub advisor_key: N,
     pub max_advice: N,
+    /// Most accounts the ledger may hold (genesis ones included); 0 = opening accounts is off.
+    #[serde(default)]
+    pub max_accounts: N,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -70,6 +73,9 @@ impl Config {
         v.extend([self.clock_key, self.max_queued, self.window_len, self.freeze_len]);
         if self.max_advice != 0 {
             v.extend([self.advisor_key, self.max_advice]);
+        }
+        if self.max_accounts != 0 {
+            v.push(self.max_accounts);
         }
         v
     }
@@ -314,7 +320,9 @@ pub struct State<S> {
     /// transfer that left the queue can never be advised or settled again, so nothing observable
     /// differs).
     pub advice: BTreeMap<N, N>,
-    /// `cfg.accounts` as a set, for O(log n) membership.
+    /// Lean's `s.accounts`: the genesis accounts in order, then every opened one appended.
+    pub accounts: Vec<N>,
+    /// `accounts` as a set, for O(log n) membership (always the same members).
     pub account_set: BTreeSet<N>,
     /// Service-only, not part of Lean's state: keep at most this many settled transfers in
     /// memory (the log holds them all; nothing at run time reads old ones). `None` keeps all,
@@ -334,6 +342,10 @@ pub enum Event<S> {
     Release { key: N, approvals: Vec<(N, S)> },
     Tick { time: N, sig: S },
     Advise { id: N, extra: N, sig: S },
+    /// Open account `id`: `sig` by the new key over `open_msg`, co-signed by `approver`.
+    /// `key` is opaque to the step function (Lean has no such field): the service's type-tagged
+    /// public key, so the log carries the key that opened the account. Empty in Lean traces.
+    Open { id: N, key: Vec<u8>, sig: S, approver: N, approval: S },
 }
 
 /* ---------- Signed messages ---------- */
@@ -355,6 +367,9 @@ pub fn tick_msg(c: &Config, t: N) -> Vec<N> {
 }
 pub fn advise_msg(c: &Config, id: N, d: N) -> Vec<N> {
     vec![6, c.fingerprint, id, d]
+}
+pub fn open_msg(c: &Config, k: N) -> Vec<N> {
+    vec![7, c.fingerprint, k]
 }
 
 /* ---------- Exact arithmetic helpers ---------- */
@@ -378,6 +393,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     pub fn genesis(cfg: Config, bal: NatMap) -> Option<Self> {
         let supply = total(&cfg.accounts, &bal)?;
         let account_set = cfg.accounts.iter().copied().collect();
+        let accounts = cfg.accounts.clone();
         Some(State {
             cfg,
             now: 0,
@@ -394,6 +410,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             temp_used: vec![],
             captures: NatMap::default(),
             advice: BTreeMap::new(),
+            accounts,
             account_set,
             settled_cap: None,
             settled_total: 0,
@@ -436,6 +453,28 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     }
     pub fn is_oldest(&self, e: &Entry<S>) -> bool {
         self.queue.oldest_of(e.payer).is_none_or(|o| e.id <= o)
+    }
+
+    /// The open conditions 1–5, with the first failing one named.
+    pub fn open_check<A: Auth<Sig = S>>(&self, a: &A, k: N, sig: &S, ap: N, approval: &S) -> Result<(), &'static str> {
+        let c = &self.cfg;
+        if self.is_account(k) {
+            return Err("account already exists");
+        }
+        if c.approvers.contains(&k) || k == c.clock_key || (c.max_advice != 0 && k == c.advisor_key) {
+            return Err("id belongs to an approver, the clock or the advisor");
+        }
+        if !((self.accounts.len() as N) < c.max_accounts) {
+            return Err(if c.max_accounts == 0 { "this deployment does not open accounts" } else { "the deployment's account limit is reached" });
+        }
+        let msg = open_msg(c, k);
+        if !a.verify(k, &msg, sig) {
+            return Err("open must be signed by the new account's own key");
+        }
+        if !(c.approvers.contains(&ap) && a.verify(ap, &msg, approval)) {
+            return Err("open must be co-signed by a configured approver");
+        }
+        Ok(())
     }
 
     pub fn submit_ok<A: Auth<Sig = S>>(&self, a: &A, payer: N, payee: N, amount: N, nonce: N, sig: &S) -> bool {
@@ -597,6 +636,16 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.advice.insert(i, self.now.saturating_add(d));
                 true
             }
+            Event::Open { id, sig, approver, approval, .. } => {
+                let k = *id;
+                if self.open_check(a, k, sig, *approver, approval).is_err() {
+                    return false;
+                }
+                self.accounts.push(k);
+                self.account_set.insert(k);
+                self.bal.set(k, 0);
+                true
+            }
             Event::Tick { time, sig } => {
                 let t = *time;
                 if !(self.now < t && a.verify(self.cfg.clock_key, &tick_msg(&self.cfg, t), sig)) {
@@ -647,6 +696,9 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 } else {
                     "advice must be signed by the advisor key over this transfer"
                 }
+            }
+            Event::Open { id, sig, approver, approval, .. } => {
+                self.open_check(a, *id, sig, *approver, approval).err().unwrap_or("accepted")
             }
             Event::Tick { time, .. } => {
                 if *time <= self.now {

@@ -53,6 +53,7 @@ pub struct Config {
     /// The risk advisor's key: it can only hold a queued transfer, by at most `max_advice` (0 = none).
     pub advisor_key: N,
     pub max_advice: N,
+    pub max_accounts: N,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -73,6 +74,9 @@ impl Config {
         v.extend([self.clock_key, self.max_queued, self.window_len, self.freeze_len]);
         if self.max_advice != 0 {
             v.extend([self.advisor_key, self.max_advice]);
+        }
+        if self.max_accounts != 0 {
+            v.push(self.max_accounts);
         }
         v
     }
@@ -161,6 +165,8 @@ pub struct State<S> {
     /// transfer that left the queue can never be advised or settled again, so nothing observable
     /// differs).
     pub advice: BTreeMap<N, N>,
+    /// Lean's `s.accounts`: genesis accounts, then opened ones appended.
+    pub accounts: Vec<N>,
 }
 
 /// Events. The JSON wire format lives in `wire.rs`.
@@ -173,6 +179,7 @@ pub enum Event<S> {
     Release { key: N, approvals: Vec<(N, S)> },
     Tick { time: N, sig: S },
     Advise { id: N, extra: N, sig: S },
+    Open { id: N, key: Vec<u8>, sig: S, approver: N, approval: S },
 }
 
 /* ---------- Signed messages ---------- */
@@ -194,6 +201,9 @@ pub fn tick_msg(c: &Config, t: N) -> Vec<N> {
 }
 pub fn advise_msg(c: &Config, id: N, d: N) -> Vec<N> {
     vec![6, c.fingerprint, id, d]
+}
+pub fn open_msg(c: &Config, k: N) -> Vec<N> {
+    vec![7, c.fingerprint, k]
 }
 
 /* ---------- Exact arithmetic helpers ---------- */
@@ -221,7 +231,6 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     pub fn genesis(cfg: Config, bal: NatMap) -> Option<Self> {
         let supply = total(&cfg.accounts, &bal)?;
         Some(State {
-            cfg,
             now: 0,
             bal,
             supply,
@@ -236,6 +245,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
             temp_used: vec![],
             captures: NatMap::default(),
             advice: BTreeMap::new(),
+            accounts: cfg.accounts.clone(),
+            cfg,
         })
     }
 
@@ -294,7 +305,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
         if payer == payee {
             return Err("payer and payee are the same");
         }
-        if !c.accounts.contains(&payer) || !c.accounts.contains(&payee) {
+        if !self.accounts.contains(&payer) || !self.accounts.contains(&payee) {
             return Err("unknown account");
         }
         if amount == 0 {
@@ -392,7 +403,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                     .into_iter()
                     .filter(|x| self.cfg.approvers.contains(x))
                     .collect();
-                if !self.cfg.accounts.contains(&k) {
+                if !self.accounts.contains(&k) {
                     false
                 } else if two_approve(&self.cfg.approvers, &v) {
                     self.frozen.insert(0, k);
@@ -431,6 +442,21 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.advice.insert(i, self.now.saturating_add(d));
                 true
             }
+            Event::Open { id, sig, approver, approval, .. } => {
+                let (k, c) = (*id, &self.cfg);
+                let msg = open_msg(c, k);
+                let ok = !self.accounts.contains(&k)
+                    && !c.approvers.contains(&k) && k != c.clock_key && (c.max_advice == 0 || k != c.advisor_key)
+                    && (self.accounts.len() as N) < c.max_accounts
+                    && a.verify(k, &msg, sig)
+                    && c.approvers.contains(approver) && a.verify(*approver, &msg, approval);
+                if !ok {
+                    return false;
+                }
+                self.accounts = [self.accounts.clone(), vec![k]].concat();
+                self.bal.set(k, 0);
+                true
+            }
             Event::Tick { time, sig } => {
                 let t = *time;
                 if !(self.now < t && a.verify(self.cfg.clock_key, &tick_msg(&self.cfg, t), sig)) {
@@ -464,7 +490,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 Some(e) => self.settle_check(e).err().unwrap_or("accepted"),
             },
             Event::Freeze { key, .. } => {
-                if !self.cfg.accounts.contains(key) {
+                if !self.accounts.contains(key) {
                     "unknown account"
                 } else {
                     "needs two configured approvers (or one, once, for a temporary freeze) signing the current epoch"
@@ -482,6 +508,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                     "advice must be signed by the advisor key over this transfer"
                 }
             }
+            Event::Open { .. } => "open refused",
             Event::Tick { time, .. } => {
                 if *time <= self.now {
                     "time only moves forward"

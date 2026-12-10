@@ -19,7 +19,8 @@ about 9 seconds.
 **Configuration:**
 - a salt, the accounts and the approvers;
 - the clock key;
-- the queue limit, the velocity window and the length of a temporary freeze.
+- the queue limit, the velocity window and the length of a temporary freeze;
+- the account limit `maxAccounts`: the most accounts there can ever be. 0 (the default) means opening is off.
 
 Genesis is rejected if the accounts aren't distinct or there are fewer than two different
 approvers. Every signed message carries the configuration's fingerprint, so a signature made
@@ -35,6 +36,7 @@ for one deployment is invalid in any other.
 | `freeze` | Two configured approvers freeze a key lasting. One approver alone gets one temporary freeze per key, which ends after `freezeLen`. |
 | `release` | Two configured approvers lift a freeze. This voids every approval signed before it. |
 | `tick` | Moves time forward. It needs the clock key's signature, and the time can only increase. |
+| `open` | Adds an account after genesis, starting at 0. The new key signs, and one configured approver co-signs. Refused if the id is taken, is an approver, clock or advisor id, or the account limit is reached. |
 | `advise` | The risk advisor (for example, a neural net's signing service) holds one queued transfer for up to `maxAdvice` ticks. Once per transfer, and it can only delay: no money moves, nothing is frozen, and no other transfer is touched. |
 
 The hold is computed by Zeptoverse; the sender has no input into it. It counts three things:
@@ -47,7 +49,9 @@ sum into pieces, across keys, or over time doesn't shorten the wait.
 
 ## The guarantees
 
-Every guarantee is proved from genesis for every sequence of events.
+Every guarantee is proved from genesis for every sequence of events. "Accounts" means the
+current list: the genesis accounts plus every account opened since (guarantee 1 is the total over
+that list, which stays the genesis total).
 
 | # | Guarantee | Theorem |
 |---|---|---|
@@ -65,15 +69,19 @@ Every guarantee is proved from genesis for every sequence of events.
 | 12 | **Only the advisor holds a transfer: only that one, within its cap.** Any change to a transfer's hold is signed advice naming that queued transfer, not advised before, 0 < d ≤ `maxAdvice`, setting the hold to exactly now + d. | `hold_only_by_advisor_always` |
 | 13 | **One piece of advice per transfer.** The advisor can't keep extending a hold, so a stolen or runaway advisor delays each transfer by at most `maxAdvice`, once. | `one_advice_per_transfer` |
 | 14 | **Advice can't be spent in advance.** A transfer not yet submitted carries no hold and hasn't been advised, so a decoy can't use up the advisor: every new transfer can still be held on its own. | `advice_not_spent_in_advance` |
+| 15 | **Opening moves no money.** An `open` changes no existing balance, the total, the queue, settled history, freezes or time; the new account holds exactly 0. | `opening_moves_no_money` |
+| 16 | **Only the owner plus an approver open an account, within the limit.** Any event that adds an account is an `open` signed by that account's own key and co-signed by a configured approver, for an id that was new, isn't an approver, clock or advisor, and fits under `maxAccounts`. | `open_needs_owner_and_approver_always` |
+| 17 | **Accounts are never removed.** | `accounts_never_removed_always` |
+| 2′ | **Off the account list, only an `open` touches a balance**, and it sets it to 0, so money parked under an unused id can't surface when that id is opened. | `off_list_only_open_resets` |
 | — | A valid configuration can always release, and every message is bound to its configuration. | `config_can_release`, `pay_binds_config` |
 
-All of these rest on one invariant (`Inv`, 16 facts about a state, including solvency). It is
+All of these rest on one invariant (`Inv`, 20 facts about a state, including solvency). It is
 proved to hold at genesis and to survive every event (`inv_step`), so it holds after every
 sequence (`inv_run`).
 
 ## Attack tests
 
-Seven red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 46
+Eight red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 58
 tests, plus 300 random storms of 200 signed and forged events (advice included). After every step
 of every storm:
 - money is conserved;
@@ -81,7 +89,7 @@ of every storm:
 - no frozen key loses money, and no transfer settles while held by advice;
 - no hold reaches past now + `maxAdvice`, and no advice exists for a transfer not yet submitted.
 
-`ZeptoverseAudit.lean` re-runs all 46 tests with its own copy, plus 200 storms on seeds the
+`ZeptoverseAudit.lean` re-runs all 58 tests with its own copy, plus 200 storms on seeds the
 build didn't use.
 
 Each fix was mutation-tested: removing any one of them makes at least one proof stop compiling,
@@ -104,6 +112,11 @@ runs out, and the real theft goes through because the advisor's one piece of adv
 Advice is now per transfer (guarantees 12–14), and test 7.D replays the attack. Removing the cap,
 the once-per-transfer limit, the must-be-queued check or the hold at settle each breaks a proof,
 an attack test and the master gate.
+
+Round 8 (12 tests, 8.A–8.L) attacks opening accounts: no approver, no owner signature, the two signatures
+swapped, an existing id, an approver, clock or advisor id, past `maxAccounts`, opening while it's off (cap 0), another
+deployment's signatures, a replayed open, and money parked under an unused id surfacing when it's
+opened. Each is refused, and an opened account then receives and pays like any other.
 
 Two older attacks targeted the web edge rather than money: path traversal and oversized proof
 entries. Two small proved validators outside Zeptoverse close them: `safePath` and
@@ -221,7 +234,7 @@ B=target/release
 for k in alice bob ap1 ap2 clock; do $B/zv keygen $k; done    # prints each public key
 # write deployment.json (see scripts/e2e.sh for a full example):
 #   salt (random), accounts [{id, key, balance}], approvers [{id, key}] (≥2),
-#   clock {id, key}, maxQueued, windowLen, freezeLen
+#   clock {id, key}, maxQueued, windowLen, freezeLen, optional maxAccounts
 
 $B/zeptoverse --deployment deployment.json --log zeptoverse.log --listen 127.0.0.1:8080 &
 
@@ -236,6 +249,16 @@ A1=$($B/zv approve-freeze --key ap1.key --approver 1 --account 111 --epoch 0)
 A2=$($B/zv approve-freeze --key ap2.key --approver 2 --account 111 --epoch 0)
 $B/zv freeze --account 111 --approval "$A1" --approval "$A2" | post
 ```
+
+Open an account after genesis (needs `maxAccounts` in deployment.json above the genesis count; 0 or absent means opening is off):
+```bash
+$B/zv keygen dana                                  # dana.key; the id comes from the public key
+$B/zv account-id --key dana.key                     # prints the id the key opens
+$B/zv open --key dana.key --approver-key ap1.key --approver 1 | post   # → {"account": "…", "applied": true}
+```
+The id is `blake3 derive_key("zeptoverse account id v1", key bytes)`, first 16 bytes, top bit set,
+so it can't collide with the small ids a deployment hand-picks. A wallet uses `--wallet`; a
+passkey opens from the browser (below).
 
 Amounts are in minor units. Transfers under 1,000,000 units carry no hold of their own;
 velocity adds it as the totals grow.
@@ -483,6 +506,21 @@ the page, which removes the SDK's biggest risk.
   ethers.js in Chrome, not inside the MetaMask extension itself, so try it in MetaMask before
   launch.
 
+**Opening accounts from the browser.** A new person makes a key (Ed25519, wallet or passkey),
+signs an open request, and any approver co-signs it, in their own browser if they like:
+```js
+const key = Zeptoverse.Key.generate();              // or await Wallet.connect(), or await Passkey.create(…)
+const id  = await Zeptoverse.accountId(key);        // the id this key opens
+const req = await zv.requestOpen({ key });          // the new owner signs (includes the public key)
+const ev  = await zv.approveOpen({ request: req, key: ap1, approver: 1 });   // an approver co-signs
+await zv.open(ev);                                  // → { applied: true, account: id }
+await zv.pay({ key, payer: id, payee: 222, amount: 100 });   // pays with its own key once funded
+```
+A page that already holds an opened account's key calls `zv.useAccount(key)` (signing does this
+for you on first use). Tested in Chrome: Ed25519, wallet and passkey accounts each open, receive and
+pay; opening twice, a mismatched id, a missing or non-approver co-signature and passing
+`maxAccounts` are all refused.
+
 **Passkeys (Face ID, fingerprint, PIN, on iPhone, Android and desktop).** Any account, approver,
 the clock or the advisor can be a passkey. The key lives in the device's secure hardware (Secure
 Enclave, Android Keystore, Windows Hello, a security key) and can't be copied out. Every signature
@@ -581,9 +619,9 @@ node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
 A clean build prints:
 
 ```
-✅ ATTACK TESTS: all 46 tests pass — every attack from seven red-team rounds fails; 300 random storms × 200 events, no violation.
-✅ ZEPTOVERSE MASTER GATE: all 392 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
-✅ ZEPTOVERSE AUDIT (external): 416 declarations verified; every guarantee pinned; 46 attack tests re-run; 200 fresh storms.
+✅ ATTACK TESTS: all 58 tests pass — every attack from eight red-team rounds fails; 300 random storms × 200 events, no violation.
+✅ ZEPTOVERSE MASTER GATE: all 431 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
+✅ ZEPTOVERSE AUDIT (external): 456 declarations verified; every guarantee pinned; 58 attack tests re-run; 200 fresh storms.
 ```
 
 After editing Zeptoverse, run `sha256sum Zeptoverse.lean > Zeptoverse.sha256`.

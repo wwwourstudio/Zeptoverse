@@ -244,6 +244,75 @@ head -n -3 snap.log > s2 && mv s2 snap.log
 "$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" >/dev/null 2>err.txt & P2=$!; sleep 1
 if kill -0 $P2 2>/dev/null; then kill $P2; bad "log cut behind its snapshot still started"; else ok "a log cut short behind its snapshot is refused (rollback): $(cut -c1-90 err.txt)"; fi
 
+echo "— opening accounts after genesis"
+for k in olga oscar; do eval "PK_$k=$($ZV keygen $k)"; done
+WADDR=$($ZV keygen --wallet wal); $ZV keygen newbie >/dev/null; $ZV keygen third >/dev/null
+cat > open.json <<J
+{ "salt": "$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')",
+  "accounts": [ {"id": 111, "key": "$PK_olga", "balance": "1000000000"}, {"id": 222, "key": "$PK_oscar", "balance": 0} ],
+  "approvers": [ {"id": 1, "key": "$PK_ap1"}, {"id": 2, "key": "$PK_ap2"}, {"id": 3, "key": "$PK_ap3"} ],
+  "clock": {"id": 9000, "key": "$PK_clock"}, "advisor": {"id": 8000, "key": "$PK_advisor"}, "maxAdvice": 50,
+  "maxQueued": 3, "windowLen": 500, "freezeLen": 300, "maxAccounts": 4 }
+J
+ostart() { "$SRV" --deployment open.json --log open.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --snapshot-every 3 "$@" >/dev/null 2>srv.err & SPID=$!
+           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; sleep 0.1; done; cat srv.err; return 1; }
+ostart || bad "server with maxAccounts did not start"
+NID=$($ZV account-id --key newbie.key); WID=$($ZV account-id --key wal.key --wallet)
+python3 -c "import sys; sys.exit(0 if int('$NID') >> 127 == 1 and int('$WID') >> 127 == 1 else 1)" && ok "account ids derive from keys, top bit set ($NID)" || bad "account id $NID"
+OT=1000; otick() { OT=$((OT + 100)); post "$($ZV tick --deployment open.json --key clock.key --time $OT)" >/dev/null; }
+osettle() { otick; expect "$1" 200 "$($ZV settle --id "$(python3 -c "import json; print(json.load(open('$2'))['id'])")")"; }
+OPEN=$($ZV open --deployment open.json --key newbie.key --approver-key ap1.key --approver 1)
+OTHER=$($ZV open --deployment open.json --key third.key --approver-key ap2.key --approver 2)
+fieldof() { echo "$1" | python3 -c "import json,sys; print(json.load(sys.stdin)['$2'])"; }
+expect "an open without the approver's signature is malformed" 400 "$(echo "$OPEN" | python3 -c 'import json,sys; d=json.load(sys.stdin); d.pop("approval"); print(json.dumps(d))')"
+expect "an open co-signed by the new key itself instead of an approver is refused" 422 "$(echo "$OPEN" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["approval"]=d["sig"]; print(json.dumps(d))')"
+expect "an open with someone else's owner signature is refused" 422 "$(echo "$OPEN" | sed "s/\"sig\":\"$(fieldof "$OPEN" sig)\"/\"sig\":\"$(fieldof "$OTHER" sig)\"/")"
+expect "an open whose id isn't the key's account id is refused before the engine" 400 "$(echo "$OPEN" | sed "s/\"id\":\"$NID\"/\"id\":\"12345\"/")"
+expect "an open with the key swapped (id of one key, key of another) is refused" 400 "$(echo "$OPEN" | python3 -c "import json,sys; d=json.load(sys.stdin); d['key']=json.loads('$(echo "$OTHER" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["key"]))')'); print(json.dumps(d))")"
+expect "a genesis account's key can't open a second account" 422 "$($ZV open --deployment open.json --key olga.key --approver-key ap1.key --approver 1)"
+grep -q "already signs" body.json && ok "…refused because that key already signs for another id" || bad "wrong reason: $(cat body.json)"
+expect "an open signed for another deployment is refused" 422 "$($ZV open --deployment deployment.json --key newbie.key --approver-key ap1.key --approver 1)"
+expect "Newbie opens an account (own key + approver 1)" 200 "$OPEN"
+[ "$(python3 -c "import json; print(json.load(open('body.json'))['account'])")" = "$NID" ] && ok "…the reply names the new account" || bad "reply $(cat body.json)"
+expect "opening the same account again is refused" 422 "$OPEN"
+C=$(curl -sS -o acct.json -w '%{http_code}' "$URL/v1/accounts/$NID"); [ "$C" = 200 ] && [ "$(python3 -c "import json; print(json.load(open('acct.json'))['balance'])")" = 0 ] && ok "GET /v1/accounts/{id} shows the opened account, holding 0" || bad "account lookup $C $(cat acct.json)"
+state; [ "$(field "d['accountCount']")" = 3 ] && [ "$(field "d['accounts'][-1]['id']")" = "$NID" ] && ok "/v1/state lists it (3 accounts)" || bad "state $(head -c 300 state.json)"
+curl -sS "$URL/v1/state?from=$NID&limit=1" > state.json; [ "$(field "[a['id'] for a in d['accounts']]")" = "['$NID']" ] && ok "…and pages to it" || bad "paging $(head -c 300 state.json)"
+expect "Olga funds it with 5000" 200 "$($ZV pay --deployment open.json --key olga.key --payer 111 --payee $NID --amount 5000 --nonce 1)"; cp body.json t.json
+osettle "…settles" t.json
+[ "$(bal $NID)" = 5000 ] && ok "the opened account holds 5000" || bad "balance $(bal $NID)"
+expect "the opened account pays Oscar 1200 with its own key" 200 "$($ZV pay --deployment open.json --key newbie.key --payer $NID --payee 222 --amount 1200 --nonce 1)"; cp body.json t.json
+osettle "…and it settles" t.json
+[ "$(bal $NID)" = 3800 ] && [ "$(bal 222)" = 1200 ] && ok "balances 3800 / 1200" || bad "balances $(bal $NID) / $(bal 222)"
+expect "Olga can't sign for it" 422 "$($ZV pay --deployment open.json --key newbie.key --payer $NID --payee 222 --amount 1 --nonce 2 | sed "s/\"sig\":\"[0-9a-f]*\"/\"sig\":\"$(fieldof "$($ZV pay --deployment open.json --key olga.key --payer 111 --payee 222 --amount 1 --nonce 2)" sig)\"/")"
+expect "it queues a transfer" 200 "$($ZV pay --deployment open.json --key newbie.key --payer $NID --payee 222 --amount 7 --nonce 2)"
+expect "…and cancels it with its own key" 200 "$($ZV cancel --deployment open.json --key newbie.key --id "$(python3 -c "import json; print(json.load(open('body.json'))['id'])")")"
+expect "a wallet ($WADDR) opens an account (EIP-712 Open signature + approver 2)" 200 "$($ZV open --deployment open.json --key wal.key --wallet --approver-key ap2.key --approver 2)"
+expect "past the cap (4 accounts) an open is refused" 422 "$OTHER"
+grep -q "limit" body.json && ok "…because of the cap" || bad "wrong reason: $(cat body.json)"
+expect "Olga funds the wallet account" 200 "$($ZV pay --deployment open.json --key olga.key --payer 111 --payee $WID --amount 900 --nonce 3)"; cp body.json t.json
+osettle "…settles" t.json
+expect "the wallet account pays Oscar (EIP-712)" 200 "$($ZV pay --deployment open.json --key wal.key --wallet --payer $WID --payee 222 --amount 100 --nonce 1)"; cp body.json t.json
+osettle "…and it settles" t.json
+expect "two approvers freeze the opened account" 200 "$($ZV freeze --account $NID --approval "$($ZV approve-freeze --deployment open.json --key ap1.key --approver 1 --account $NID --epoch 0)" --approval "$($ZV approve-freeze --deployment open.json --key ap3.key --approver 3 --account $NID --epoch 0)")"
+expect "…then it can't pay" 422 "$($ZV pay --deployment open.json --key newbie.key --payer $NID --payee 222 --amount 1 --nonce 3)"
+state; cp state.json before.json; stop
+ostart --full-replay
+same && ok "restart (full replay) brings back the opened accounts identically" || bad "state differs after replay: $(head -c 300 state.json)"
+expect "…and their keys: the wallet account pays again" 200 "$($ZV pay --deployment open.json --key wal.key --wallet --payer $WID --payee 222 --amount 50 --nonce 2)"; cp body.json t.json
+osettle "…settles" t.json
+state; cp state.json before.json; stop
+[ -s open.log.snap ] && ok "a snapshot exists (at $(head -1 open.log.snap | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])') of $(($(wc -l < open.log) - 1)))" || bad "no snapshot of the open log"
+ostart
+grep -q "started from the snapshot" srv.err && same && ok "restart from the snapshot keeps the opened accounts" || bad "snapshot restart: $(cat srv.err)"
+expect "…and their keys still sign" 200 "$($ZV pay --deployment open.json --key wal.key --wallet --payer $WID --payee 222 --amount 50 --nonce 3)"
+stop
+"$SRV" --deployment deployment.json --log cap0.log --listen "127.0.0.1:$PORT" >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+expect "a deployment without maxAccounts (cap 0) opens nothing" 422 "$($ZV open --key newbie.key --approver-key ap1.key --approver 1)"
+grep -q "does not open" body.json && ok "…saying so" || bad "wrong reason: $(cat body.json)"
+stop
+
 echo
 echo "E2E: $PASS passed, $FAIL failed  (workdir $W)"
 [ $FAIL -eq 0 ]

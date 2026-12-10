@@ -75,13 +75,16 @@ structure Config where
   freezeLen : Nat                  -- how long a one-approver freeze lasts
   advisorKey : Nat                 -- the risk advisor (a model's signing key): it can only delay
   maxAdvice : Nat                  -- the longest delay one piece of advice can impose (0 = no advisor)
+  maxAccounts : Nat                -- the most accounts there may ever be (0 = no opening after genesis)
 
 /-- Fingerprint of the whole configuration; every signed message carries it. A deployment with no
-advisor (`maxAdvice = 0`) hashes exactly as before advice existed. -/
+advisor (`maxAdvice = 0`) hashes exactly as before advice existed, and one that can't open accounts
+(`maxAccounts = 0`) exactly as before opening existed. -/
 def configHash (c : Config) : Nat :=
   hashList ([c.salt, c.accounts.length] ++ c.accounts ++ [c.approvers.length] ++ c.approvers ++
             [c.clockKey, c.maxQueued, c.windowLen, c.freezeLen] ++
-            (if c.maxAdvice = 0 then [] else [c.advisorKey, c.maxAdvice]))
+            (if c.maxAdvice = 0 then [] else [c.advisorKey, c.maxAdvice]) ++
+            (if c.maxAccounts = 0 then [] else [c.maxAccounts]))
 
 /-- **A valid configuration can always release:** if every approver signs, two different ones did. -/
 theorem config_can_release (c : Config) : twoApprove c.approvers c.approvers = true := by
@@ -105,6 +108,7 @@ structure Entry (S : Type) where
 
 structure State (S : Type) where
   cfg : Config
+  accounts : List Nat                -- genesis accounts, then opened ones in order (only grows)
   now : Nat
   bal : Nat → Nat
   supply : Nat
@@ -129,6 +133,7 @@ inductive Event (S : Type)
   | release (key : Nat) (approvals : List (Nat × S))
   | tick (newNow : Nat) (sig : S)
   | advise (id extra : Nat) (sig : S)
+  | «open» (k : Nat) (sig : S) (approver : Nat) (approval : S)
 
 /-! ## Signed messages: every one carries the configuration fingerprint -/
 
@@ -138,6 +143,7 @@ def freezeMsg (c : Config) (k n : Nat) : List Nat := [3, configHash c, k, n]
 def relMsg (c : Config) (k n : Nat) : List Nat := [4, configHash c, k, n]
 def tickMsg (c : Config) (t : Nat) : List Nat := [5, configHash c, t]
 def adviseMsg (c : Config) (id d : Nat) : List Nat := [6, configHash c, id, d]
+def openMsg (c : Config) (k : Nat) : List Nat := [7, configHash c, k]
 
 /-- **Every signed message is bound to one configuration.** -/
 theorem pay_binds_config (c c' : Config) (p q a n : Nat) (h : payMsg c p q a n = payMsg c' p q a n) :
@@ -179,7 +185,7 @@ def verifiedBy {S : Type} (A : AuthScheme S) (msg : List Nat) (approvals : List 
 
 def submitOK {S : Type} (A : AuthScheme S) (s : State S) (payer payee amount nonce : Nat) (sig : S) : Bool :=
   A.verify payer (payMsg s.cfg payer payee amount nonce) sig && decide (s.lastNonce payer < nonce) &&
-  payer != payee && s.cfg.accounts.contains payer && s.cfg.accounts.contains payee &&
+  payer != payee && s.accounts.contains payer && s.accounts.contains payee &&
   decide (0 < amount) && !isFrozen s payer &&
   decide ((s.queue.filter (·.payer == payer)).length < s.cfg.maxQueued) &&
   decide (queuedBy s payer + amount ≤ s.bal payer)
@@ -190,6 +196,25 @@ def isOldest {S : Type} (s : State S) (e : Entry S) : Bool := s.queue.all fun x 
 def settleOK {S : Type} (s : State S) (e : Entry S) : Bool :=
   decide (e.submittedAt + e.hold ≤ s.now) && !isFrozen s e.payer && decide (e.amount ≤ s.bal e.payer) && isOldest s e &&
   decide (s.adviceHold e.id ≤ s.now)
+
+/-- Opening account `k`: a fresh id that is no approver, clock or (live) advisor key, under the cap,
+signed by the new key and co-signed by one configured approver, both over this deployment. -/
+def openOK {S : Type} (A : AuthScheme S) (s : State S) (k : Nat) (sig : S) (a : Nat) (ap : S) : Bool :=
+  !s.accounts.contains k &&
+  (!s.cfg.approvers.contains k && k != s.cfg.clockKey && (s.cfg.maxAdvice == 0 || k != s.cfg.advisorKey)) &&
+  decide (s.accounts.length < s.cfg.maxAccounts) &&
+  A.verify k (openMsg s.cfg k) sig &&
+  (s.cfg.approvers.contains a && A.verify a (openMsg s.cfg k) ap)
+
+/-- `openOK` is exactly acceptance conditions 1–5. -/
+theorem openOK_iff {S : Type} (A : AuthScheme S) (s : State S) (k : Nat) (sig : S) (a : Nat) (ap : S) :
+    openOK A s k sig a ap = true ↔
+      k ∉ s.accounts ∧
+      (k ∉ s.cfg.approvers ∧ k ≠ s.cfg.clockKey ∧ (s.cfg.maxAdvice = 0 ∨ k ≠ s.cfg.advisorKey)) ∧
+      s.accounts.length < s.cfg.maxAccounts ∧
+      A.verify k (openMsg s.cfg k) sig = true ∧
+      (a ∈ s.cfg.approvers ∧ A.verify a (openMsg s.cfg k) ap = true) := by
+  simp [openOK, and_assoc]
 
 def newEntry {S : Type} (s : State S) (payer payee amount nonce : Nat) (sig : S) : Entry S :=
   ⟨s.nextId, payer, payee, amount, nonce, sig, s.now, holdOf s payer amount⟩
@@ -223,7 +248,7 @@ def step {S : Type} (A : AuthScheme S) (s : State S) : Event S → State S
     | none => s
   | .freeze k approvals =>
     let v := (verifiedBy A (freezeMsg s.cfg k (s.captures k)) approvals).filter s.cfg.approvers.contains
-    if !s.cfg.accounts.contains k then s
+    if !s.accounts.contains k then s
     else if twoApprove s.cfg.approvers v then
       { s with frozen := k :: s.frozen, captures := upd s.captures k (s.captures k + 1) }
     else if !v.isEmpty && !s.tempUsed.contains k then
@@ -245,13 +270,15 @@ def step {S : Type} (A : AuthScheme S) (s : State S) : Event S → State S
         A.verify s.cfg.advisorKey (adviseMsg s.cfg i d) sig then
       { s with adviceHold := upd s.adviceHold i (s.now + d), advised := i :: s.advised }
     else s
+  | .«open» k sig a ap =>
+    if openOK A s k sig a ap then { s with accounts := s.accounts ++ [k], bal := upd s.bal k 0 } else s
 
 def run {S : Type} (A : AuthScheme S) : State S → List (Event S) → State S
   | s, [] => s
   | s, e :: es => run A (step A s e) es
 
 def genesis {S : Type} (cfg : Config) (bal : Nat → Nat) : State S :=
-  ⟨cfg, 0, bal, total cfg.accounts bal, 0, fun _ => 0, [], [], [], [], [], [], [], fun _ => 0, fun _ => 0, []⟩
+  ⟨cfg, cfg.accounts, 0, bal, total cfg.accounts bal, 0, fun _ => 0, [], [], [], [], [], [], [], fun _ => 0, fun _ => 0, []⟩
 
 /-! ## Ledger arithmetic -/
 
@@ -288,6 +315,9 @@ theorem total_upd (l : List Nat) (hn : l.Nodup) (f : Nat → Nat) (a v : Nat) (h
       rw [hux]
       omega
 
+theorem total_append_one (l : List Nat) (f : Nat → Nat) (k : Nat) : total (l ++ [k]) f = total l f + f k := by
+  simp [total]
+
 theorem transfer_conserves (l : List Nat) (hn : l.Nodup) (f : Nat → Nat) (p q amt : Nat)
     (hp : p ∈ l) (hq : q ∈ l) (hpq : p ≠ q) (hamt : amt ≤ f p) :
     total l (upd (upd f p (f p - amt)) q (f q + amt)) = total l f := by
@@ -323,6 +353,14 @@ theorem qsum_remove {S : Type} (l : List (Entry S)) (r : Entry S → Bool) (x : 
       · simp only [List.filter_cons, hy, ↓reduceIte, qsum]; omega
       · simp only [List.filter_cons, hy, qsum]; simp; omega
 
+theorem qsum_eq_zero {S : Type} (l : List (Entry S)) (p : Nat) (h : ∀ e ∈ l, e.payer ≠ p) : qsum l p = 0 := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    have hx : (x.payer == p) = false := by simpa using h x (List.mem_cons_self ..)
+    simp only [qsum, hx]
+    simpa using ih (fun e he => h e (List.mem_cons_of_mem _ he))
+
 theorem amount_le_qsum {S : Type} (l : List (Entry S)) (x : Entry S) (hx : x ∈ l) : x.amount ≤ qsum l x.payer := by
   have := qsum_remove l (fun _ => false) x hx rfl
   omega
@@ -344,8 +382,8 @@ theorem mem_entries {S : Type} (s : State S) (x : Entry S) :
 
 /-- Everything that must be true in every reachable state. -/
 structure Inv {S : Type} (A : AuthScheme S) (s : State S) : Prop where
-  conserve : total s.cfg.accounts s.bal = s.supply
-  qwf : ∀ e ∈ s.queue, e.payer ≠ e.payee ∧ e.payer ∈ s.cfg.accounts ∧ e.payee ∈ s.cfg.accounts
+  conserve : total s.accounts s.bal = s.supply
+  qwf : ∀ e ∈ s.queue, e.payer ≠ e.payee ∧ e.payer ∈ s.accounts ∧ e.payee ∈ s.accounts
   qauth : ∀ e ∈ s.queue, A.verify e.payer (payMsg s.cfg e.payer e.payee e.amount e.nonce) e.sig = true
   qhold : ∀ e ∈ s.queue, holdFor e.amount ≤ e.hold
   qNotCancelled : ∀ e ∈ s.queue, e.id ∉ s.cancelled
@@ -361,10 +399,17 @@ structure Inv {S : Type} (A : AuthScheme S) (s : State S) : Prop where
   idsUnique : ∀ x ∈ entries s, ∀ y ∈ entries s, x.id = y.id → x = y
   /-- Every payer can cover everything they have queued. -/
   solvent : ∀ p, qsum s.queue p ≤ s.bal p
+  /-- No account is listed twice… -/
+  nodup : s.accounts.Nodup
+  /-- …the genesis accounts are all still there… -/
+  cfgSub : s.cfg.accounts ⊆ s.accounts
+  /-- …and only accounts are ever frozen. -/
+  frozenIn : ∀ x ∈ s.frozen, x ∈ s.accounts
+  tempIn : ∀ x ∈ s.tempFrozen, x.1 ∈ s.accounts
 
 theorem inv_genesis {S : Type} (A : AuthScheme S) (cfg : Config) (bal : Nat → Nat) :
     Inv A (genesis (S := S) cfg bal) := by
-  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, cfg.accounts_nodup, List.Subset.refl _, ?_, ?_⟩ <;>
     simp [genesis, entries, qsum]
 
 theorem find_mem {S : Type} {q : List (Entry S)} {id : Nat} {e : Entry S}
@@ -412,7 +457,8 @@ theorem inv_submit (payer payee amount nonce : Nat) (sig : S) :
       intro x; simp [entries, afterSubmit]
     simp only [afterSubmit] at hent
     unfold afterSubmit
-    refine ⟨h.conserve, ?_, ?_, ?_, ?_, h.sauth, h.saged, h.shold, h.sNotCancelled, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨h.conserve, ?_, ?_, ?_, ?_, h.sauth, h.saged, h.shold, h.sNotCancelled, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+      h.nodup, h.cfgSub, h.frozenIn, h.tempIn⟩
     · intro e he
       rcases List.mem_cons.1 he with rfl | he
       · exact ⟨by simpa [newEntry] using hne, by simpa [newEntry] using hp, by simpa [newEntry] using hq⟩
@@ -479,7 +525,8 @@ theorem inv_cancel (id : Nat) (sig : S) : Inv A (step A s (.cancel id sig)) := b
         · exact Or.inl hx
         · exact Or.inr hx
       obtain ⟨i1, i2, i3, i4⟩ := entries_sub h hsub rfl rfl
-      refine ⟨h.conserve, ?_, ?_, ?_, ?_, h.sauth, h.saged, h.shold, ?_, ?_, ?_, i1, i2, i3, i4, ?_⟩
+      refine ⟨h.conserve, ?_, ?_, ?_, ?_, h.sauth, h.saged, h.shold, ?_, ?_, ?_, i1, i2, i3, i4, ?_,
+        h.nodup, h.cfgSub, h.frozenIn, h.tempIn⟩
       · intro x hx; exact h.qwf x (List.mem_filter.1 hx).1
       · intro x hx; exact h.qauth x (List.mem_filter.1 hx).1
       · intro x hx; exact h.qhold x (List.mem_filter.1 hx).1
@@ -524,9 +571,10 @@ theorem inv_settle (id : Nat) : Inv A (step A s (.settle id)) := by
         · exact Or.inl he
         · exact Or.inr hx
       obtain ⟨i1, i2, i3, i4⟩ := entries_sub h hsub rfl rfl
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.cancelledLt, ?_, i1, i2, i3, i4, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.cancelledLt, ?_, i1, i2, i3, i4, ?_,
+        h.nodup, h.cfgSub, h.frozenIn, h.tempIn⟩
       · rw [← h.conserve]
-        exact transfer_conserves _ s.cfg.accounts_nodup s.bal _ _ _ hp hq hne hamt
+        exact transfer_conserves _ h.nodup s.bal _ _ _ hp hq hne hamt
       · intro x hx; exact h.qwf x (List.mem_filter.1 hx).1
       · intro x hx; exact h.qauth x (List.mem_filter.1 hx).1
       · intro x hx; exact h.qhold x (List.mem_filter.1 hx).1
@@ -569,33 +617,79 @@ theorem inv_settle (id : Nat) : Inv A (step A s (.settle id)) := by
 /-- Events that touch only time, freezes or capture counts keep the invariant. -/
 theorem inv_keep (s' : State S) (hcfg : s'.cfg = s.cfg) (hbal : s'.bal = s.bal) (hsup : s'.supply = s.supply)
     (hn : s'.nextId = s.nextId) (hu : s'.lastNonce = s.lastNonce) (hq : s'.queue = s.queue)
-    (hs : s'.settled = s.settled) (hc : s'.cancelled = s.cancelled) : Inv A s' := by
+    (hs : s'.settled = s.settled) (hc : s'.cancelled = s.cancelled) (hacc : s'.accounts = s.accounts)
+    (hfz : ∀ x ∈ s'.frozen, x ∈ s.accounts) (htf : ∀ x ∈ s'.tempFrozen, x.1 ∈ s.accounts) : Inv A s' := by
   have he : entries s' = entries s := by simp [entries, hq, hs]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
-    simp only [hcfg, hbal, hsup, hn, hu, hq, hs, hc, he] <;>
-    (first | exact h.conserve | exact h.qwf | exact h.qauth | exact h.qhold | exact h.qNotCancelled | exact h.sauth | exact h.saged | exact h.shold | exact h.sNotCancelled | exact h.cancelledLt | exact h.qsDisjoint | exact h.idLt | exact h.nonceLe | exact h.noReplay | exact h.idsUnique | exact h.solvent)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp only [hcfg, hbal, hsup, hn, hu, hq, hs, hc, he, hacc] <;>
+    (first | exact h.conserve | exact h.qwf | exact h.qauth | exact h.qhold | exact h.qNotCancelled | exact h.sauth | exact h.saged | exact h.shold | exact h.sNotCancelled | exact h.cancelledLt | exact h.qsDisjoint | exact h.idLt | exact h.nonceLe | exact h.noReplay | exact h.idsUnique | exact h.solvent | exact h.nodup | exact h.cfgSub | exact hfz | exact htf)
 
 theorem inv_freeze (k : Nat) (approvals : List (Nat × S)) : Inv A (step A s (.freeze k approvals)) := by
   simp only [step]
-  (repeat' split) <;> first | exact h | exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl
+  split
+  · exact h
+  · rename_i hk
+    have hk' : k ∈ s.accounts := by simpa using hk
+    split
+    · refine inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl (fun x hx => ?_) h.tempIn
+      rcases List.mem_cons.1 hx with rfl | hx
+      · exact hk'
+      · exact h.frozenIn x hx
+    · split
+      · refine inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl h.frozenIn (fun x hx => ?_)
+        rcases List.mem_cons.1 hx with rfl | hx
+        · exact hk'
+        · exact h.tempIn x hx
+      · exact h
 
 theorem inv_release (k : Nat) (approvals : List (Nat × S)) : Inv A (step A s (.release k approvals)) := by
   simp only [step]
   split
-  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl
+  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      (fun x hx => h.frozenIn x (List.mem_filter.1 hx).1) (fun x hx => h.tempIn x (List.mem_filter.1 hx).1)
   · exact h
 
 theorem inv_tick (t : Nat) (sig : S) : Inv A (step A s (.tick t sig)) := by
   simp only [step]
   split
-  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl
+  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl h.frozenIn
+      (fun x hx => h.tempIn x (List.mem_filter.1 hx).1)
   · exact h
 
 theorem inv_advise (k d : Nat) (sig : S) : Inv A (step A s (.advise k d sig)) := by
   simp only [step]
   split
-  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl
+  · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl h.frozenIn h.tempIn
   · exact h
+
+/-- Opening grows the account list by a fresh id whose balance starts at 0: nothing else moves. -/
+theorem inv_open (k : Nat) (sig : S) (a : Nat) (ap : S) : Inv A (step A s (.«open» k sig a ap)) := by
+  simp only [step]
+  split
+  case isFalse => exact h
+  case isTrue hok =>
+    have hk : k ∉ s.accounts := ((openOK_iff A s k sig a ap).1 hok).1
+    have hsub : ∀ x ∈ s.accounts, x ∈ s.accounts ++ [k] := fun x hx => List.mem_append_left _ hx
+    have hq0 : qsum s.queue k = 0 :=
+      qsum_eq_zero _ _ (fun e he hp => hk (hp ▸ (h.qwf e he).2.1))
+    refine ⟨?_, ?_, h.qauth, h.qhold, h.qNotCancelled, h.sauth, h.saged, h.shold, h.sNotCancelled,
+      h.cancelledLt, h.qsDisjoint, h.idLt, h.nonceLe, h.noReplay, h.idsUnique, ?_, ?_,
+      fun x hx => hsub x (h.cfgSub hx), fun x hx => hsub x (h.frozenIn x hx), fun x hx => hsub _ (h.tempIn x hx)⟩
+    · show total (s.accounts ++ [k]) (upd s.bal k 0) = s.supply
+      rw [total_append_one, total_upd_notmem _ _ _ _ hk, ← h.conserve]
+      simp [upd]
+    · intro e he
+      obtain ⟨h1, h2, h3⟩ := h.qwf e he
+      exact ⟨h1, hsub _ h2, hsub _ h3⟩
+    · intro p
+      show qsum s.queue p ≤ upd s.bal k 0 p
+      by_cases hp : p = k
+      · subst hp; simp [hq0]
+      · simp only [upd, hp, ↓reduceIte]; exact h.solvent p
+    · show (s.accounts ++ [k]).Nodup
+      refine List.nodup_append.2 ⟨h.nodup, by simp, fun x hx y hy hxy => hk ?_⟩
+      rw [List.mem_singleton] at hy
+      rw [← hy, ← hxy]; exact hx
 
 /-- **Every event preserves the invariant.** -/
 theorem inv_step (e : Event S) : Inv A (step A s e) := by
@@ -607,6 +701,7 @@ theorem inv_step (e : Event S) : Inv A (step A s e) := by
   | release k approvals => exact inv_release A s h k approvals
   | tick t sig => exact inv_tick A s h t sig
   | advise k d sig => exact inv_advise A s h k d sig
+  | «open» k sig a ap => exact inv_open A s h k sig a ap
 
 end Preserve
 
@@ -668,19 +763,21 @@ theorem transitions_cfg {S : Type} (A : AuthScheme S) (s : State S) (es : List (
 section Guarantees
 variable {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat)
 
-/-- **1. Money is conserved.** After any sequence of events, the accounts hold exactly what they
-held at genesis. -/
+/-- **1. Money is conserved.** After any sequence of events, the accounts — genesis ones and every
+one opened since — hold exactly what the genesis accounts held at genesis. -/
 theorem money_conserved (es : List (Event S)) :
-    total cfg.accounts (run A (genesis (S := S) cfg bal0) es).bal = total cfg.accounts bal0 := by
+    total (run A (genesis (S := S) cfg bal0) es).accounts (run A (genesis (S := S) cfg bal0) es).bal =
+      total cfg.accounts bal0 := by
   have hc := (inv_run A _ (inv_genesis A cfg bal0) es).conserve
-  rw [run_cfg, run_supply] at hc
+  rw [run_supply] at hc
   simpa [genesis] using hc
 
 /-- **2. Money leaves an account only by its owner's transfer, oldest first.** If any event lowers
-a balance, it settled a queued transfer from that account: signed by the owner over this
+an account's balance, it settled a queued transfer from that account: signed by the owner over this
 configuration's exact message, aged past its hold, never cancelled, not frozen, covered by the
-balance, and the payer's oldest queued transfer. -/
-theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat)
+balance, and the payer's oldest queued transfer. (A key that is not an account holds no money; the
+only thing that can touch its leftover `bal` entry is opening it, which sets it to 0 — see 2′.) -/
+theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat) (hk : k ∈ s.accounts)
     (hd : (step A s e).bal k < s.bal k) :
     ∃ x ∈ s.queue, x.payer = k ∧ x.amount ≤ s.bal k ∧ (step A s e).bal k = s.bal k - x.amount ∧
       A.verify k (payMsg s.cfg k x.payee x.amount x.nonce) x.sig = true ∧
@@ -719,18 +816,61 @@ theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat)
   | release => simp only [step] at hd; split at hd <;> simp at hd
   | tick => simp only [step] at hd; split at hd <;> simp at hd
   | advise => simp only [step] at hd; split at hd <;> simp at hd
+  | «open» k' sig a ap =>
+    exfalso
+    simp only [step] at hd
+    split at hd
+    · rename_i hok
+      by_cases hkk : k = k'
+      · subst hkk; exact ((openOK_iff A s k sig a ap).1 hok).1 hk
+      · simp [upd, hkk] at hd
+    · simp at hd
 
 theorem debit_only_by_owner_always (es : List (Event S)) :
-    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, t.2.2.bal k < t.1.bal k →
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k ∈ t.1.accounts, t.2.2.bal k < t.1.bal k →
       ∃ x ∈ t.1.queue, x.payer = k ∧ x.amount ≤ t.1.bal k ∧ t.2.2.bal k = t.1.bal k - x.amount ∧
         A.verify k (payMsg t.1.cfg k x.payee x.amount x.nonce) x.sig = true ∧
         x.submittedAt + x.hold ≤ t.1.now ∧ x.id ∉ t.1.cancelled ∧ isFrozen t.1 k = false ∧
         isOldest t.1 x = true ∧ t.1.adviceHold x.id ≤ t.1.now :=
-  every_transition A (fun a _ b => ∀ k, b.bal k < a.bal k → ∃ x ∈ a.queue, x.payer = k ∧ x.amount ≤ a.bal k ∧
+  every_transition A (fun a _ b => ∀ k ∈ a.accounts, b.bal k < a.bal k → ∃ x ∈ a.queue, x.payer = k ∧
+      x.amount ≤ a.bal k ∧
       b.bal k = a.bal k - x.amount ∧ A.verify k (payMsg a.cfg k x.payee x.amount x.nonce) x.sig = true ∧
       x.submittedAt + x.hold ≤ a.now ∧ x.id ∉ a.cancelled ∧ isFrozen a k = false ∧ isOldest a x = true ∧
       a.adviceHold x.id ≤ a.now)
-    (fun s e h k hd => debit_only_by_owner A s h e k hd) _ (inv_genesis A cfg bal0) es
+    (fun s e h k hk hd => debit_only_by_owner A s h e k hk hd) _ (inv_genesis A cfg bal0) es
+
+/-- **2′. Off the account list, the only change is opening.** If an event lowers the `bal` entry of
+a key that is not an account, that event opened the key and its balance is now 0. -/
+theorem off_list_only_open_resets (s : State S) (h : Inv A s) (e : Event S) (k : Nat) (hk : k ∉ s.accounts)
+    (hd : (step A s e).bal k < s.bal k) : k ∈ (step A s e).accounts ∧ (step A s e).bal k = 0 := by
+  cases e with
+  | «open» k' sig a ap =>
+    simp only [step] at hd ⊢
+    split at hd
+    · rename_i hok
+      by_cases hkk : k = k'
+      · subst hkk; simp [hok, upd]
+      · simp [upd, hkk] at hd
+    · simp at hd
+  | settle id =>
+    exfalso
+    simp only [step] at hd
+    split at hd
+    · rename_i x hf
+      obtain ⟨hx, _⟩ := find_mem hf
+      obtain ⟨_, hp, hq⟩ := h.qwf x hx
+      split at hd
+      · have hkp : k ≠ x.payer := fun e => hk (e ▸ hp)
+        have hkq : k ≠ x.payee := fun e => hk (e ▸ hq)
+        simp [upd, hkp, hkq] at hd
+      · simp at hd
+    · simp at hd
+  | submit => exfalso; simp only [step] at hd; split at hd <;> simp [afterSubmit] at hd
+  | cancel => exfalso; simp only [step] at hd; (repeat' split at hd) <;> simp at hd
+  | freeze => exfalso; simp only [step] at hd; (repeat' split at hd) <;> simp at hd
+  | release => exfalso; simp only [step] at hd; split at hd <;> simp at hd
+  | tick => exfalso; simp only [step] at hd; split at hd <;> simp at hd
+  | advise => exfalso; simp only [step] at hd; split at hd <;> simp at hd
 
 /-- **3. Every settled transfer was signed by its payer, waited out its hold, and was never
 cancelled** — and its hold was at least what its own size requires. -/
@@ -751,9 +891,15 @@ theorem settled_were_authorized (es : List (Event S)) :
 /-- **4. A freeze freezes:** while a key is frozen (lasting or temporary), no event lowers its balance. -/
 theorem freeze_freezes (s : State S) (h : Inv A s) (e : Event S) (k : Nat) (hk : isFrozen s k = true) :
     s.bal k ≤ (step A s e).bal k := by
+  have hka : k ∈ s.accounts := by
+    simp only [isFrozen, Bool.or_eq_true, List.contains_iff_mem, List.any_eq_true, Bool.and_eq_true,
+      beq_iff_eq] at hk
+    rcases hk with hk | ⟨x, hx, hxk, _⟩
+    · exact h.frozenIn k hk
+    · exact hxk ▸ h.tempIn x hx
   apply Nat.le_of_not_lt
   intro hlt
-  obtain ⟨_, _, _, _, _, _, _, _, hnf, _, _⟩ := debit_only_by_owner A s h e k hlt
+  obtain ⟨_, _, _, _, _, _, _, _, hnf, _, _⟩ := debit_only_by_owner A s h e k hka hlt
   rw [hk] at hnf; exact Bool.noConfusion hnf
 
 theorem freeze_freezes_always (es : List (Event S)) :
@@ -793,6 +939,7 @@ theorem release_needs_two_approvers (s : State S) (e : Event S) (k : Nat) (hk : 
     (repeat' split) <;> simp [hk]
   | tick => exfalso; apply hout; simp only [step]; split <;> simp [hk]
   | advise => exfalso; apply hout; simp only [step]; split <;> simp [hk]
+  | «open» => exfalso; apply hout; simp only [step]; split <;> exact hk
 
 /-- **5b. Only two configured approvers can impose a lasting freeze.** One approver alone can
 freeze a key only temporarily (`freezeLen`), so a single stolen approver key can't lock an
@@ -831,6 +978,7 @@ theorem lasting_freeze_needs_two (s : State S) (e : Event S) (k : Nat) (hk : k �
     · exact hin
   | tick => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa using hin
   | advise => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa using hin
+  | «open» => exfalso; apply hk; simp only [step] at hin; split at hin <;> exact hin
 
 theorem release_needs_two_approvers_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k ∈ t.1.frozen, k ∉ t.2.2.frozen →
@@ -902,6 +1050,7 @@ theorem one_temp_freeze_per_key (s : State S) (e : Event S) (k : Nat) (hk : k �
     · exact (List.mem_filter.1 hx).1
     · exact hx
   | advise => simp only [step] at hx; split at hx <;> exact hx
+  | «open» => simp only [step] at hx; split at hx <;> exact hx
 
 /-- **6. Nothing replays.** No two transfers — queued or settled, after any sequence — share a
 payer and nonce. -/
@@ -938,6 +1087,7 @@ theorem clock_only_by_clock_key (s : State S) (e : Event S) (hne : (step A s e).
   | freeze => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
   | release => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
   | advise => exfalso; apply hne; simp only [step]; split <;> rfl
+  | «open» => exfalso; apply hne; simp only [step]; split <;> rfl
 
 theorem clock_only_by_clock_key_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.2.2.now ≠ t.1.now →
@@ -1021,6 +1171,7 @@ theorem hold_only_by_advisor (s : State S) (e : Event S) (i : Nat)
   | freeze => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
   | release => exfalso; apply hne; simp only [step]; split <;> rfl
   | tick => exfalso; apply hne; simp only [step]; split <;> rfl
+  | «open» => exfalso; apply hne; simp only [step]; split <;> rfl
 
 theorem hold_only_by_advisor_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ i, t.2.2.adviceHold i ≠ t.1.adviceHold i →
@@ -1056,6 +1207,7 @@ theorem step_nextId_ge (s : State S) (e : Event S) : s.nextId ≤ (step A s e).n
   | release => simp only [step]; split <;> simp
   | tick => simp only [step]; split <;> simp
   | advise => simp only [step]; split <;> simp
+  | «open» => simp only [step]; split <;> simp
 
 theorem step_advice_same (s : State S) (e : Event S) (hna : ∀ i d sig, e ≠ .advise i d sig) :
     (step A s e).adviceHold = s.adviceHold ∧ (step A s e).advised = s.advised := by
@@ -1067,6 +1219,7 @@ theorem step_advice_same (s : State S) (e : Event S) (hna : ∀ i d sig, e ≠ .
   | freeze => simp only [step]; (repeat' split) <;> simp
   | release => simp only [step]; split <;> simp
   | tick => simp only [step]; split <;> simp
+  | «open» => simp only [step]; split <;> simp
 
 theorem freshClean_step (s : State S) (h : Inv A s) (hc : freshClean s) (e : Event S) :
     freshClean (step A s e) := by
@@ -1112,6 +1265,9 @@ theorem freshClean_step (s : State S) (h : Inv A s) (hc : freshClean s) (e : Eve
   | tick a g =>
     obtain ⟨h1, h2⟩ := step_advice_same A s (.tick a g) (by intros; simp)
     rw [h1, h2]; exact hold0
+  | «open» a g b c =>
+    obtain ⟨h1, h2⟩ := step_advice_same A s (.«open» a g b c) (by intros; simp)
+    rw [h1, h2]; exact hold0
 
 /-- **14. Advice can't be spent in advance.** After any sequence of events, a transfer that
 hasn't been submitted yet carries no hold and hasn't been advised — so a decoy can't use up the
@@ -1125,6 +1281,103 @@ theorem advice_not_spent_in_advance (es : List (Event S)) :
   | cons e es ih =>
     intro s h hc
     exact ih _ (inv_step A s h e) (freshClean_step A s h hc e)
+
+/-- Only `open` touches the account list. -/
+theorem step_accounts (s : State S) (e : Event S) (hno : ∀ k sig a ap, e ≠ .«open» k sig a ap) :
+    (step A s e).accounts = s.accounts := by
+  cases e with
+  | «open» k sig a ap => exact absurd rfl (hno k sig a ap)
+  | submit => simp only [step]; split <;> rfl
+  | cancel => simp only [step]; (repeat' split) <;> rfl
+  | settle => simp only [step]; (repeat' split) <;> rfl
+  | freeze => simp only [step]; (repeat' split) <;> rfl
+  | release => simp only [step]; split <;> rfl
+  | tick => simp only [step]; split <;> rfl
+  | advise => simp only [step]; split <;> rfl
+
+/-- **15. Opening moves no money.** An `open` leaves every existing account's balance, the supply,
+the queue, the settled history, cancellations, nonces, freezes and time exactly as they were; if it
+adds the key, the new account holds 0. -/
+theorem opening_moves_no_money (s : State S) (k : Nat) (sig : S) (a : Nat) (ap : S) :
+    let s' := step A s (.«open» k sig a ap)
+    (∀ x ∈ s.accounts, s'.bal x = s.bal x) ∧ s'.supply = s.supply ∧ s'.queue = s.queue ∧
+      s'.settled = s.settled ∧ s'.cancelled = s.cancelled ∧ s'.lastNonce = s.lastNonce ∧
+      s'.frozen = s.frozen ∧ s'.tempFrozen = s.tempFrozen ∧ s'.now = s.now ∧
+      (s'.accounts = s.accounts ∨ (s'.accounts = s.accounts ++ [k] ∧ s'.bal k = 0)) := by
+  simp only [step]
+  split
+  · rename_i hok
+    have hk : k ∉ s.accounts := ((openOK_iff A s k sig a ap).1 hok).1
+    refine ⟨fun x hx => ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Or.inr ⟨rfl, by simp [upd]⟩⟩
+    have hxk : x ≠ k := fun e => hk (e ▸ hx)
+    simp [upd, hxk]
+  · exact ⟨fun _ _ => rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl⟩
+
+/-- **16. Only the owner plus an approver open an account, within the cap.** If an event adds `k`
+to the accounts, it is `open k` with all five conditions: `k` was not an account; it is no
+approver, clock or live advisor key; the cap had room; the key `k` signed this deployment's open
+message; and one configured approver co-signed it. The list grows by exactly `k`. -/
+theorem open_needs_owner_and_approver (s : State S) (e : Event S) (k : Nat) (hk : k ∉ s.accounts)
+    (hin : k ∈ (step A s e).accounts) :
+    ∃ sig a ap, e = .«open» k sig a ap ∧ k ∉ s.accounts ∧
+      (k ∉ s.cfg.approvers ∧ k ≠ s.cfg.clockKey ∧ (s.cfg.maxAdvice = 0 ∨ k ≠ s.cfg.advisorKey)) ∧
+      s.accounts.length < s.cfg.maxAccounts ∧
+      A.verify k (openMsg s.cfg k) sig = true ∧
+      (a ∈ s.cfg.approvers ∧ A.verify a (openMsg s.cfg k) ap = true) ∧
+      (step A s e).accounts = s.accounts ++ [k] := by
+  by_cases ho : ∃ k' sig a ap, e = .«open» k' sig a ap
+  · obtain ⟨k', sig, a, ap, rfl⟩ := ho
+    by_cases hok : openOK A s k' sig a ap = true
+    · have hs : step A s (.«open» k' sig a ap) = { s with accounts := s.accounts ++ [k'], bal := upd s.bal k' 0 } := by
+        simp only [step, hok, ↓reduceIte]
+      rw [hs] at hin ⊢
+      have hkk : k' = k := by
+        rcases List.mem_append.1 hin with h1 | h1
+        · exact absurd h1 hk
+        · exact (List.mem_singleton.1 h1).symm
+      subst hkk
+      obtain ⟨c1, c2, c3, c4, c5⟩ := (openOK_iff A s k' sig a ap).1 hok
+      exact ⟨sig, a, ap, rfl, c1, c2, c3, c4, c5, rfl⟩
+    · have hs : step A s (.«open» k' sig a ap) = s := by simp only [step, hok]; rfl
+      rw [hs] at hin; exact absurd hin hk
+  · rw [step_accounts A s e (fun k sig a ap he => ho ⟨k, sig, a, ap, he⟩)] at hin
+    exact absurd hin hk
+
+/-- **17. Accounts are never removed.** -/
+theorem accounts_never_removed (s : State S) (e : Event S) : s.accounts ⊆ (step A s e).accounts := by
+  by_cases ho : ∃ k sig a ap, e = .«open» k sig a ap
+  · obtain ⟨k, sig, a, ap, rfl⟩ := ho
+    simp only [step]
+    split
+    · exact List.subset_append_left _ _
+    · exact List.Subset.refl _
+  · rw [step_accounts A s e (fun k sig a ap he => ho ⟨k, sig, a, ap, he⟩)]
+    exact List.Subset.refl _
+
+theorem open_needs_owner_and_approver_always (es : List (Event S)) :
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k, k ∉ t.1.accounts → k ∈ t.2.2.accounts →
+      ∃ sig a ap, t.2.1 = .«open» k sig a ap ∧
+        (k ∉ cfg.approvers ∧ k ≠ cfg.clockKey ∧ (cfg.maxAdvice = 0 ∨ k ≠ cfg.advisorKey)) ∧
+        t.1.accounts.length < cfg.maxAccounts ∧
+        A.verify k (openMsg cfg k) sig = true ∧
+        (a ∈ cfg.approvers ∧ A.verify a (openMsg cfg k) ap = true) ∧
+        t.2.2.accounts = t.1.accounts ++ [k] := by
+  have hstep : ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.2.2 = step A t.1 t.2.1 :=
+    every_transition A (fun a e b => b = step A a e) (fun _ _ _ => rfl) _ (inv_genesis A cfg bal0) es
+  intro t ht k hk hin
+  have hc := transitions_cfg A _ es t ht
+  rw [hstep t ht] at hin ⊢
+  obtain ⟨sig, a, ap, he, _, h2, h3, h4, h5, h6⟩ := open_needs_owner_and_approver A t.1 t.2.1 k hk hin
+  rw [hc] at h2 h3 h4 h5
+  exact ⟨sig, a, ap, he, h2, h3, h4, h5, h6⟩
+
+theorem accounts_never_removed_always (es : List (Event S)) :
+    (∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.1.accounts ⊆ t.2.2.accounts) ∧
+      cfg.accounts ⊆ (run A (genesis (S := S) cfg bal0) es).accounts := by
+  refine ⟨every_transition A (fun a e b => a.accounts ⊆ b.accounts) (fun s e _ => accounts_never_removed A s e) _
+    (inv_genesis A cfg bal0) es, ?_⟩
+  have := (inv_run A _ (inv_genesis A cfg bal0) es).cfgSub
+  rwa [run_cfg] at this
 
 end Guarantees
 
@@ -1170,12 +1423,21 @@ def clock : Nat := 9000
 
 def advisor : Nat := 8000
 
-def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50⟩
+def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6⟩
 
 /-- The same deployment with a different salt: a different fingerprint. -/
-def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50⟩
+def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6⟩
+
+/-- The demo deployment with opening switched off (`maxAccounts = 0`). -/
+def closedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 0⟩
+
+/-- The demo deployment without an advisor (`maxAdvice = 0`): the advisor id is then an ordinary key. -/
+def noAdvisorCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 0, 6⟩
 
 def bal0 : Nat → Nat := fun k => if k = alice ∨ k = mallory then 1000000000 else 0
+
+/-- Genesis balances with a stray entry on a key that is not an account. -/
+def balStray : Nat → Nat := fun k => if k = 333 then 500000000 else bal0 k
 
 def g0 : State Sig := genesis demoCfg bal0
 
@@ -1199,11 +1461,16 @@ def at' (t : Nat) : Event Sig := .tick t (sign clock (tickMsg demoCfg t))
 /-- Advice from the risk advisor's key (or whoever `signer` is) at the key's epoch `n`. -/
 def adviseBy (signer i d : Nat) : Event Sig := .advise i d (sign signer (adviseMsg demoCfg i d))
 
+/-- Opening account `k` in deployment `c`: the new key signs, approver `a` co-signs. -/
+def openIn (c : Config) (k a : Nat) : Event Sig := .«open» k (sign k (openMsg c k)) a (sign a (openMsg c k))
+
+def openBy (k a : Nat) : Event Sig := openIn demoCfg k a
+
 def go (es : List (Event Sig)) : State Sig := run demoAuth g0 es
 
 /-! ## The attacks, rerun against Zeptoverse
 
-Every attack from seven red-team rounds. Each is a real sequence of events; each test passes only
+Every attack from eight red-team rounds. Each is a real sequence of events; each test passes only
 if the attack fails. Times are absolute and signed by the clock key; 200 outlasts any hold (max 102). -/
 
 def attackTests : List (String × Bool) :=
@@ -1357,22 +1624,70 @@ def attackTests : List (String × Bool) :=
       let s := go [pay alice bob 1000 1, pay mallory bob 1000 1, adviseBy advisor 0 50, .settle 1, .settle 0]
       s.bal bob == 1000 && s.queue.length == 1),
    ("7.H an advice signature names one transfer: it can't be moved to another",
-      (go [pay alice bob 1000 1, pay alice bob 1000 2, .advise 1 50 (sign advisor (adviseMsg demoCfg 0 50))]).adviceHold 1 == 0)]
+      (go [pay alice bob 1000 1, pay alice bob 1000 2, .advise 1 50 (sign advisor (adviseMsg demoCfg 0 50))]).adviceHold 1 == 0),
+   -- Round 8: opening accounts after genesis
+   ("8.A opening needs a configured approver's co-signature: self-approval, a stranger, a forged approval — all refused",
+      let m := openMsg demoCfg 333
+      (go [.«open» 333 (sign 333 m) 333 (sign 333 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign 333 m) 900 (sign 900 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign 333 m) 1 (sign 333 m)]).accounts == demoCfg.accounts &&
+      (go [openBy 333 1]).accounts == demoCfg.accounts ++ [333]),
+   ("8.B opening needs the new key's own signature: an approver or a thief signing for it is refused",
+      let m := openMsg demoCfg 333
+      (go [.«open» 333 (sign 1 m) 1 (sign 1 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign mallory m) 1 (sign 1 m)]).accounts == demoCfg.accounts),
+   ("8.C swapped signatures, or signatures for another id, open nothing",
+      let m := openMsg demoCfg 333
+      (go [.«open» 333 (sign 1 m) 1 (sign 333 m)]).accounts == demoCfg.accounts &&
+      (go [.«open» 444 (sign 444 m) 1 (sign 1 m)]).accounts == demoCfg.accounts),
+   ("8.D an existing account can't be opened again (which would wipe its balance)",
+      let s := go [openBy alice 1, openBy mallory 2, openBy bob 3]
+      s.accounts == demoCfg.accounts && s.bal alice == 1000000000 && s.bal mallory == 1000000000),
+   ("8.E approver, clock and advisor ids can't become accounts; without an advisor its id is ordinary",
+      (go [openBy 1 2, openBy 2 1, openBy 3 1, openBy clock 1, openBy advisor 1]).accounts == demoCfg.accounts &&
+      (run demoAuth (genesis noAdvisorCfg bal0) [openIn noAdvisorCfg advisor 1]).accounts.contains advisor),
+   ("8.F the cap holds: with room for two, the third open is refused",
+      (go [openBy 333 1, openBy 444 2, openBy 555 3]).accounts == demoCfg.accounts ++ [333, 444]),
+   ("8.G cap 0 means opening is off, and such a deployment keeps its old fingerprint",
+      (run demoAuth (genesis closedCfg bal0) [openIn closedCfg 333 1]).accounts == closedCfg.accounts &&
+      configHash closedCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50] &&
+      configHash closedCfg != configHash demoCfg),
+   ("8.H an open signed for another deployment is refused, whole or in part",
+      (go [openIn otherCfg 333 1]).accounts == demoCfg.accounts &&
+      (go [.«open» 333 (sign 333 (openMsg demoCfg 333)) 1 (sign 1 (openMsg otherCfg 333))]).accounts == demoCfg.accounts),
+   ("8.I a replayed open does nothing: it neither adds the id twice nor resets a funded account",
+      let s := go [openBy 333 1, pay alice 333 1000 1, at' 200, .settle 0, openBy 333 1, openBy 333 2]
+      s.accounts == demoCfg.accounts ++ [333] && s.bal 333 == 1000),
+   ("8.J an opened account receives, pays and can be frozen; before opening it can do none of it",
+      let s0 := go [pay alice 333 1000 1, freezeBy [1, 2] 333 0]
+      let s := go [openBy 333 1, pay alice 333 1000 1, at' 200, .settle 0, pay 333 bob 400 1, at' 400, .settle 1]
+      let s2 := run demoAuth s [pay 333 bob 100 2, freezeBy [1, 2] 333 0, at' 600, .settle 2]
+      s0.queue.isEmpty && s0.frozen.isEmpty && s.bal 333 == 600 && s.bal bob == 400 &&
+      s2.frozen.contains 333 && s2.bal 333 == 600 && s2.queue.length == 1),
+   ("8.K opening creates no money, even when the new id carried a stray genesis balance",
+      let s := run demoAuth (genesis demoCfg balStray) [openBy 333 1]
+      s.bal 333 == 0 && total s.accounts s.bal == total demoCfg.accounts balStray && s.supply == total demoCfg.accounts balStray),
+   ("8.L opening moves nothing else: queue, time, balances and freezes stay as they were",
+      let s := go [pay alice bob 1000 1, freezeBy [1] mallory 0, at' 10]
+      let s2 := run demoAuth s [openBy 333 1]
+      s2.queue.length == s.queue.length && s2.now == s.now && s2.bal alice == s.bal alice &&
+      isFrozen s2 mallory && s2.nextId == s.nextId)]
 
 def attackTestsOK : Bool := attackTests.all (·.2)
 
 /-! ## Random storms
 
-Long random sequences of signed and forged events. After every step: money is conserved, every
-payer can cover their queue, and no frozen key loses money. -/
+Long random sequences of signed and forged events, opens included. After every step: money is
+conserved, every payer can cover their queue, no frozen key loses money, accounts never shrink and
+a newly opened account holds 0. -/
 
 def stormEvent (r : UInt64) (s : State Sig) : Event Sig :=
   let n := r.toNat
-  let accts := demoCfg.accounts
-  let pick (k : Nat) : Nat := accts.getD ((n / k) % 4) 0
+  let accts := s.accounts ++ [555]           -- every account, plus one id that may not be open yet
+  let pick (k : Nat) : Nat := accts.getD ((n / k) % accts.length) 0
   let amt := ((n / 7) % 6 + 1) * 10000000
   let qid := (s.queue.getD ((n / 19) % (s.queue.length + 1)) ⟨s.nextId, 0, 0, 0, 0, (0, []), 0, 0⟩).id
-  match n % 16 with
+  match n % 17 with
   | 0 | 1 | 2 | 3 => pay (pick 11) (pick 13) amt (s.lastNonce (pick 11) + (n / 17) % 3)
   | 4 => .submit (pick 11) (pick 13) amt (s.lastNonce (pick 11) + 1) (sign mallory (payMsg demoCfg (pick 11) (pick 13) amt 0))
   | 5 | 6 | 7 | 8 => .settle qid
@@ -1381,12 +1696,25 @@ def stormEvent (r : UInt64) (s : State Sig) : Event Sig :=
   | 11 => releaseBy ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
   | 12 => .tick (s.now + 500) (sign mallory (tickMsg demoCfg (s.now + 500)))
   | 13 => adviseBy ([advisor, advisor, mallory].getD ((n / 59) % 3) 0) qid ((n / 53) % 70)
+  | 16 =>
+    -- fresh ids, existing ones, approver / clock / advisor ids; forged and foreign signatures
+    let k := [333, 444, 555, 4242, alice, 1, clock, advisor].getD ((n / 61) % 8) 0
+    let a := [1, 2, 3, 900, k].getD ((n / 67) % 5) 0
+    let m := openMsg demoCfg k
+    match (n / 71) % 6 with
+    | 0 => .«open» k (sign mallory m) a (sign a m)
+    | 1 => .«open» k (sign k m) a (sign mallory m)
+    | 2 => .«open» k (sign k (openMsg otherCfg k)) a (sign a (openMsg otherCfg k))
+    | _ => .«open» k (sign k m) a (sign a m)
   | _ => at' (s.now + (n / 41) % 60 + 1)
 
 def stepOK (a b : State Sig) : Bool :=
-  total demoCfg.accounts b.bal == total demoCfg.accounts bal0 &&
-  demoCfg.accounts.all (fun p => decide (queuedBy b p ≤ b.bal p)) &&
-  demoCfg.accounts.all (fun p => !isFrozen a p || decide (a.bal p ≤ b.bal p)) &&
+  total b.accounts b.bal == total demoCfg.accounts bal0 &&
+  b.accounts.all (fun p => decide (queuedBy b p ≤ b.bal p)) &&
+  a.accounts.all (fun p => !isFrozen a p || decide (a.bal p ≤ b.bal p)) &&
+  a.accounts.all b.accounts.contains &&                                  -- accounts never shrink
+  b.accounts.all (fun k => a.accounts.contains k || b.bal k == 0) &&     -- a newly opened account holds 0
+  decide b.accounts.Nodup && decide (b.accounts.length ≤ demoCfg.maxAccounts) &&
   (match b.settled with
    | x :: _ => b.settled.length == a.settled.length || decide (a.adviceHold x.1.id ≤ a.now)
    | [] => true) &&
@@ -1411,7 +1739,7 @@ open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let failing := attackTests.filter (!·.2)
   if failing.isEmpty && stormsOK 300 200 then
-    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from seven red-team rounds fails; 300 random storms × 200 events, no violation."
+    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from eight red-team rounds fails; 300 random storms × 200 events, no violation."
   else
     throwError m!"🚨 ATTACK TESTS FAILED — everything fails:\n{failing.map (·.1)}"
 
