@@ -103,4 +103,4 @@ jobs:
           node sdk/test/eth/make-vectors.mjs /tmp/eth.json
           cmp /tmp/eth.json service/tests/eth-vectors.json
       - name: Browser SDK in headless Chrome against a live ledger on another origin (real CORS, real keys)
-        run: ./sdk/test/e2e.sh (wallets included)
+        run: ./sdk/test/e2e.sh

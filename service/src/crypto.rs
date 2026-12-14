@@ -372,8 +372,7 @@ fn public_key(id: N, key: &Option<String>, eth: &Option<String>, passkey: &Optio
                 return Err(format!("id {id}: a passkey needs its rpId and at least one origin"));
             }
             for o in &p.origins {
-                let local = o.starts_with("http://localhost") || o.starts_with("http://127.0.0.1");
-                if !(o.starts_with("https://") || local) || o.ends_with('/') {
+                if !(o.starts_with("https://") || is_local_http_origin(o)) || o.ends_with('/') {
                     return Err(format!("id {id}: passkey origin {o} must be an exact https:// origin (no path, no trailing /)"));
                 }
             }
@@ -385,6 +384,16 @@ fn public_key(id: N, key: &Option<String>, eth: &Option<String>, passkey: &Optio
         }
         _ => Err(format!("id {id} needs exactly one of key (Ed25519), ethAddress (wallet) or passkey")),
     }
+}
+
+/// `http://localhost`, `http://127.0.0.1` or `http://[::1]`, optionally with a port, and nothing
+/// else: `http://localhost.example.com` is someone else's site, not this machine.
+pub fn is_local_http_origin(o: &str) -> bool {
+    ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().any(|p| {
+        o.strip_prefix(p).is_some_and(|r| r.is_empty() || r.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+        }))
+    })
 }
 
 /// Everything fixed at genesis. Every public key is hashed into the fingerprint, so swapping a
