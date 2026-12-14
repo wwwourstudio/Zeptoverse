@@ -16,6 +16,58 @@ use std::io::{BufRead, BufReader, Write};
 struct Header {
     zeptoverse_log: u32,
     fingerprint: String,
+    /// A rotated log continues the chain after event `from_seq`, whose hash is `from_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_head: Option<String>,
+}
+
+/// The sealed segments of a rotated log, oldest first: (first seq, last seq, path).
+pub fn segments(path: &str) -> Result<Vec<(u64, u64, String)>, String> {
+    let p = std::path::Path::new(path);
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let prefix = format!("{}.seg.", p.file_name().and_then(|n| n.to_str()).ok_or("bad log path")?);
+    let mut out = Vec::new();
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix(&prefix) else { continue };
+        let Some((a, b)) = rest.split_once('-') else { continue };
+        let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else { continue };
+        out.push((a, b, dir.join(&name).display().to_string()));
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn seg_name(path: &str, first: u64, last: u64) -> String {
+    format!("{path}.seg.{first:020}-{last:020}")
+}
+
+fn sync_dir(path: &str) -> std::io::Result<()> {
+    match std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => File::open(d)?.sync_all(),
+        None => File::open(".")?.sync_all(),
+    }
+}
+
+/// Finishes or undoes a rotation a crash interrupted. Rotation writes `LOG.next` first, then
+/// renames `LOG` to its segment name, then `LOG.next` to `LOG`.
+fn recover_rotation(path: &str) -> Result<(), String> {
+    let next = format!("{path}.next");
+    let (has_log, has_next) = (std::path::Path::new(path).exists(), std::path::Path::new(&next).exists());
+    if has_next && has_log {
+        std::fs::remove_file(&next).map_err(|e| format!("{next}: {e}"))?; // rotation never happened
+    } else if has_next {
+        std::fs::rename(&next, path).map_err(|e| format!("{next}: {e}"))?; // it had sealed the old log
+        sync_dir(path).map_err(|e| e.to_string())?;
+        eprintln!("zeptoverse: finished a log rotation a crash interrupted");
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +83,26 @@ fn link(prev: &str, event_json: &str) -> String {
     h.update(prev.as_bytes());
     h.update(event_json.as_bytes());
     h.finalize().to_hex().to_string()
+}
+
+fn read_lines(path: &str, allow_torn: bool) -> Result<(Vec<String>, bool), String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // Every acknowledged line ends in a newline (written in one call, then fsync'd, then
+    // acknowledged). Only bytes after the last newline can be a crash's torn write.
+    let torn = !raw.is_empty() && !raw.ends_with(b"\n");
+    let mut all: Vec<String> = BufReader::new(&raw[..]).lines().collect::<Result<_, _>>().map_err(|e| format!("{path}: {e}"))?;
+    if torn && allow_torn {
+        all.pop();
+    }
+    Ok((all, torn))
+}
+
+fn parse_header(first: &str, fp: &str) -> Result<Header, String> {
+    let header: Header = serde_json::from_str(first).map_err(|e| format!("log header: {e}"))?;
+    if header.fingerprint != fp {
+        return Err(format!("log belongs to deployment {} but this deployment is {fp}; refusing to replay", header.fingerprint));
+    }
+    Ok(header)
 }
 
 /// A (seq, hash) the log must still contain: kept outside the server (a monitor, a witness,
@@ -51,8 +123,11 @@ impl std::str::FromStr for Checkpoint {
 
 pub struct Journal {
     file: File,
+    path: String,
     pub seq: u64,
     head: String,
+    /// The event this log file continues after (0 unless it was rotated).
+    pub base: u64,
     /// The newest event in the log when it was opened.
     pub last: Option<Event<Sig>>,
 }
@@ -74,40 +149,31 @@ impl Journal {
     pub fn open_from(path: &str, state: &mut State<Sig>, auth: &Ed25519Auth, checkpoints: &[Checkpoint],
                      snap: Option<Snapshot>) -> Result<Journal, String> {
         let fp = format!("{:032x}", state.cfg.fingerprint);
+        recover_rotation(path)?;
+        let segs = segments(path)?;
         // One writer per log, enforced by the OS: a second server would fork the chain.
         let mut file = OpenOptions::new().create(true).append(true).read(true).open(path).map_err(|e| format!("{path}: {e}"))?;
         file.try_lock().map_err(|_| format!("{path} is locked by another running zeptoverse; refusing to start a second writer"))?;
         let exists = file.metadata().map(|m| m.len() > 0).unwrap_or(false);
         if !exists {
+            if !segs.is_empty() {
+                return Err(format!("{path} is empty but rotated segments of it exist; refusing to start a new chain (restore the log)"));
+            }
             if let Some(c) = checkpoints.first() {
                 return Err(format!("log is empty but must contain checkpoint {}:{}", c.seq, c.hash));
             }
-            let h = serde_json::to_string(&Header { zeptoverse_log: 1, fingerprint: fp.clone() }).unwrap();
+            let h = serde_json::to_string(&Header { zeptoverse_log: 1, fingerprint: fp.clone(), from_seq: None, from_head: None }).unwrap();
             file.write_all(format!("{h}\n").as_bytes()).and_then(|_| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
-            return Ok(Journal { file, seq: 0, head: fp, last: None });
+            return Ok(Journal { file, path: path.to_string(), seq: 0, head: fp, base: 0, last: None });
         }
-        let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        // Every acknowledged line ends in a newline (written in one call, then fsync'd, then
-        // acknowledged). Only bytes after the last newline can be a crash's torn write.
-        let torn = !raw.ends_with(b"\n");
-        let reader = BufReader::new(File::open(path).map_err(|e| format!("{path}: {e}"))?);
-        let mut all: Vec<String> = reader.lines().collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-        if torn {
-            all.pop();
-        }
-        let mut lines = all.into_iter();
-        let first = lines.next().ok_or("empty log")?;
-        let header: Header = serde_json::from_str(&first).map_err(|e| format!("log header: {e}"))?;
-        if header.fingerprint != fp {
-            return Err(format!(
-                "log belongs to deployment {} but this deployment is {fp}; refusing to replay",
-                header.fingerprint
-            ));
-        }
-        let mut head = fp;
-        let mut seq = 0u64;
-        let mut hashes: Vec<String> = Vec::new();
-        let mut last = None;
+        let (active, torn) = read_lines(path, true)?;
+        let header = parse_header(active.first().ok_or("empty log")?, &fp)?;
+        let base = header.from_seq.unwrap_or(0);
+        let base_head = match (base, header.from_head.clone()) {
+            (0, _) => fp.clone(),
+            (_, Some(h)) => h,
+            (_, None) => return Err("rotated log header has no from_head — the log was altered".into()),
+        };
         let mut snap = snap;
         if let Some(sn) = &snap {
             if sn.state.cfg != state.cfg {
@@ -117,34 +183,81 @@ impl Journal {
                 snap = None;
             }
         }
-        for (i, l) in lines.enumerate() {
-            let line: Line = serde_json::from_str(&l).map_err(|e| format!("log line {}: {e} — the log was altered", i + 2))?;
-            let event = event_from_json(&line.event).map_err(|e| format!("log line {}: {e}", i + 2))?;
-            let ev_json = serde_json::to_string(&event_to_json(&event)).unwrap();
-            if line.seq != seq + 1 || line.prev != head || line.hash != link(&head, &ev_json) {
-                return Err(format!("log line {}: hash chain broken — the log was altered", i + 2));
-            }
-            let covered = snap.as_ref().is_some_and(|sn| line.seq <= sn.seq);
-            if covered {
-                if snap.as_ref().is_some_and(|sn| line.seq == sn.seq) {
-                    let sn = snap.take().unwrap();
-                    if sn.head != line.hash {
-                        return Err(format!("snapshot at {} doesn't match the log there (head {} vs {})", sn.seq, sn.head, line.hash));
-                    }
-                    let cap = state.settled_cap;
-                    *state = sn.state;
-                    state.settled_cap = cap;
+        // Which files to read: the active log alone when a snapshot covers everything before it,
+        // otherwise every sealed segment first, which must join up from event 1 to `base`.
+        let replay_segments = base > 0 && !snap.as_ref().is_some_and(|sn| sn.seq >= base);
+        let mut files: Vec<(String, Vec<String>)> = Vec::new();
+        if replay_segments {
+            let mut next = 1;
+            for (a, b, p) in segs.iter().filter(|(a, _, _)| *a <= base) {
+                if *a != next || b < a {
+                    return Err(format!("rotated segments don't join up at event {next} ({p}); replaying needs every segment, or a snapshot at or after {base}"));
                 }
-            } else if auth.precheck(&event).is_some() || !state.apply(&crate::crypto::WithOpen::new(auth, &event), &event) {
-                return Err(format!("log line {}: event no longer applies — the log was altered", i + 2));
+                let (lines, torn) = read_lines(p, false)?;
+                if torn {
+                    return Err(format!("{p}: a sealed segment doesn't end cleanly — it was altered"));
+                }
+                files.push((p.clone(), lines));
+                next = b + 1;
             }
-            // An accepted open (re-checked above, or covered by the snapshot) registers its key,
-            // so the keys of opened accounts come back in log order.
-            auth.record(&event);
-            head = line.hash;
-            seq = line.seq;
-            hashes.push(head.clone());
-            last = Some(event);
+            if next != base + 1 {
+                return Err(format!("the log starts after event {base}, and there is no snapshot at or after it nor segments up to it (found up to {}); \
+                                    restore the archived segments or the snapshot", next - 1));
+            }
+        }
+        files.push((path.to_string(), active));
+        let (mut seq, mut head) = if replay_segments || base == 0 { (0u64, fp.clone()) } else { (base, base_head.clone()) };
+        if !replay_segments && base > 0 {
+            if let Some(sn) = snap.as_ref().filter(|sn| sn.seq == base) {
+                if sn.head != base_head {
+                    return Err(format!("snapshot at {base} doesn't match where the log continues (head {} vs {base_head})", sn.head));
+                }
+                let sn = snap.take().unwrap();
+                let cap = state.settled_cap;
+                *state = sn.state;
+                state.settled_cap = cap;
+            }
+        }
+        let hash_base = seq;
+        let mut hashes: Vec<String> = Vec::new();
+        let mut last = None;
+        for (name, lines) in files {
+            let mut it = lines.into_iter();
+            let hdr = parse_header(&it.next().ok_or_else(|| format!("{name}: empty"))?, &fp)?;
+            if hdr.from_seq.unwrap_or(0) != seq || hdr.from_head.clone().unwrap_or_else(|| fp.clone()) != head {
+                return Err(format!("{name}: starts after event {} but the chain is at {seq} — segments were altered or are out of order",
+                                   hdr.from_seq.unwrap_or(0)));
+            }
+            for (i, l) in it.enumerate() {
+                let at = || format!("{name} line {}", i + 2);
+                let line: Line = serde_json::from_str(&l).map_err(|e| format!("{}: {e} — the log was altered", at()))?;
+                let event = event_from_json(&line.event).map_err(|e| format!("{}: {e}", at()))?;
+                let ev_json = serde_json::to_string(&event_to_json(&event)).unwrap();
+                if line.seq != seq + 1 || line.prev != head || line.hash != link(&head, &ev_json) {
+                    return Err(format!("{}: hash chain broken — the log was altered", at()));
+                }
+                let covered = snap.as_ref().is_some_and(|sn| line.seq <= sn.seq);
+                if covered {
+                    if snap.as_ref().is_some_and(|sn| line.seq == sn.seq) {
+                        let sn = snap.take().unwrap();
+                        if sn.head != line.hash {
+                            return Err(format!("snapshot at {} doesn't match the log there (head {} vs {})", sn.seq, sn.head, line.hash));
+                        }
+                        let cap = state.settled_cap;
+                        *state = sn.state;
+                        state.settled_cap = cap;
+                    }
+                } else if auth.precheck(&event).is_some() || !state.apply(&crate::crypto::WithOpen::new(auth, &event), &event) {
+                    return Err(format!("{}: event no longer applies — the log was altered", at()));
+                }
+                // An accepted open (re-checked above, or covered by the snapshot) registers its key,
+                // so the keys of opened accounts come back in log order.
+                auth.record(&event);
+                head = line.hash;
+                seq = line.seq;
+                hashes.push(head.clone());
+                last = Some(event);
+            }
         }
         if let Some(sn) = snap {
             return Err(format!("snapshot is at {} but the log ends at {seq} — the log was cut short", sn.seq));
@@ -153,8 +266,19 @@ impl Journal {
             return Err(format!("account {k} has no key in the log — the log or snapshot was altered"));
         }
         for c in checkpoints {
-            match hashes.get((c.seq as usize).wrapping_sub(1)) {
-                _ if c.seq == 0 => {}
+            if c.seq == 0 {
+                continue;
+            }
+            if c.seq <= hash_base {
+                if c.seq == hash_base && c.hash != base_head {
+                    return Err(format!("checkpoint {}:{} does not match the log — the log was rewritten", c.seq, c.hash));
+                }
+                if c.seq < hash_base {
+                    eprintln!("zeptoverse: checkpoint {} is in an archived segment (not read this start); not re-checked", c.seq);
+                }
+                continue;
+            }
+            match hashes.get((c.seq - hash_base - 1) as usize) {
                 Some(h) if *h == c.hash => {}
                 Some(_) => return Err(format!("checkpoint {}:{} does not match the log — the log was rewritten", c.seq, c.hash)),
                 None => return Err(format!("log ends at {seq} but checkpoint {} exists — the log was cut short (rollback)", c.seq)),
@@ -164,7 +288,35 @@ impl Journal {
             Self::drop_torn_tail(path)?;
             eprintln!("zeptoverse: dropped a partial last log line (crash during write; never acknowledged)");
         }
-        Ok(Journal { file, seq, head, last })
+        Ok(Journal { file, path: path.to_string(), seq, head, base, last })
+    }
+
+    /// Seals this log file as segment `LOG.seg.<first>-<last>` and starts a new one that continues
+    /// the chain, after saving the state there as `LOG.base.snap` (and `LOG.snap`). Call only when
+    /// everything appended is on disk and nothing else is appending. Returns the new file's writer.
+    /// Crash-safe in every order: see `recover_rotation`.
+    pub fn rotate(&mut self, state: &State<Sig>) -> std::io::Result<File> {
+        if self.seq == self.base {
+            return self.writer(); // nothing to seal
+        }
+        Snapshot::write(&format!("{}.base.snap", self.path), self.seq, &self.head, state)?;
+        Snapshot::write(&format!("{}.snap", self.path), self.seq, &self.head, state)?;
+        let next = format!("{}.next", self.path);
+        let h = serde_json::to_string(&Header { zeptoverse_log: 1, fingerprint: format!("{:032x}", state.cfg.fingerprint),
+                                                from_seq: Some(self.seq), from_head: Some(self.head.clone()) }).map_err(std::io::Error::other)?;
+        let mut f = File::create(&next)?;
+        f.write_all(format!("{h}\n").as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        sync_dir(&self.path)?;
+        std::fs::rename(&self.path, seg_name(&self.path, self.base + 1, self.seq))?;
+        std::fs::rename(&next, &self.path)?;
+        sync_dir(&self.path)?;
+        let file = OpenOptions::new().append(true).read(true).open(&self.path)?;
+        file.try_lock().map_err(|_| std::io::Error::other("new log file is locked"))?;
+        self.file = file;
+        self.base = self.seq;
+        self.writer()
     }
 
     fn drop_torn_tail(path: &str) -> Result<(), String> {
