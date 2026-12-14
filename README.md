@@ -126,7 +126,9 @@ entries. Two small proved validators outside Zeptoverse close them: `safePath` a
 
 **Unforgeable signatures.** A signature that verifies for key `k` was made by `k`'s owner.
 - Zeptoverse asks the scheme exactly one question (`verify`).
-- In deployment: Ed25519 or ML-DSA, with keys in passkeys or HSMs.
+- The service implements Ed25519, Ethereum ECDSA (secp256k1, EIP-712) and passkeys (P-256), with keys
+  in passkeys, wallets or HSMs. None of these is quantum-safe. The transport is (see `--pq-only`),
+  but the signatures aren't yet; ML-DSA keys are the planned fix.
 - The demo scheme in the tests is deliberately insecure (secret = public).
 
 **A real hash for the fingerprint.** `configHash` here is a toy mixer; use SHA3 or BLAKE3.
@@ -285,14 +287,21 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
   can reach the server, so keep them on a private network or behind authentication.
 - **Keep the latest checkpoint** from `/health` off the server (a monitor, a second machine), and
   start with `--checkpoint`.
-- **Place it behind TLS** and a rate limiter. The service itself trusts nothing it receives;
-  every event carries its own authority.
+- **Serve HTTPS, post-quantum.** `--tls-cert cert.pem --tls-key key.pem` makes the ledger serve
+  HTTPS itself, with the hybrid key exchange **X25519MLKEM768** (X25519 plus ML-KEM-768, FIPS 203)
+  offered first, so traffic recorded today can't be decrypted later by a quantum computer. Add
+  `--pq-only` to accept nothing else (TLS 1.3 only): a client that can't do ML-KEM gets no
+  connection rather than a classical one. Chrome, Edge and Firefox already do it, and Chrome's own
+  security panel reports `X25519MLKEM768` for the ledger in the SDK test. Every HTTPS response
+  carries `zv-kx`, the key exchange of the connection it came on (the browser Quantum Lock reads
+  it). A proxy in front that ends TLS hides this, so terminate TLS at the ledger if you want the lock.
+- **Rate-limit it.** The service itself trusts nothing it receives; every event carries its own authority.
 - **Back up the log.** It *is* the ledger. Copy it anywhere: a copy can't be altered without
   breaking the chain.
 - **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
   higher nonce is refused, and is re-signed.
-- **Not yet built:** replication to a standby; log rotation; a dashboard; accounts added after
-  genesis (today a new account means a new deployment).
+- **Not yet built:** replication to a standby; log rotation; a dashboard; post-quantum
+  *signatures* (ML-DSA keys; today's keys are Ed25519, secp256k1 and P-256).
 
 ## Scale and performance
 
@@ -362,8 +371,25 @@ returns**, so nobody can settle a risky transfer first (a small theft has no vel
 advisor polling from outside would lose that race):
 
 ```sh
-zeptoverse --advisor-key advisor.key --alert-cmd 'curl -s -d @- https://ntfy.sh/my-wallet-alerts'
+zeptoverse --advisor-key advisor.key --alert-ntfy https://ntfy.sh/your-long-random-topic
 ```
+
+**Phone alerts, over HTTPS, with no shell in between:**
+
+| Flag | What arrives |
+|---|---|
+| `--alert-ntfy URL` | an ntfy push: priority *urgent* for a held transfer, *default* for a heads-up |
+| `--alert-pushover TOKEN:USER` | a Pushover push: high priority when held |
+| `--alert-url URL` (repeatable) | the alert JSON, POSTed (your own webhook) |
+| `--alert-cmd CMD` | the alert JSON on the command's stdin |
+| `--alert-ca ca.pem` | an extra root to trust, for a webhook behind a private CA |
+
+- Every destination has its own thread and its own queue of 1,024, so a slow or dead one delays only
+  itself. Each POST gets a 15 s timeout and up to 3 tries (on 5xx or a network error).
+- URLs must be `https://` (plain `http` only to localhost). The key exchange is X25519MLKEM768 when
+  the receiver supports it, and with `--pq-only` an alert is never sent over anything else.
+- Logs name only the host, never the path, because an ntfy topic or a webhook path is a secret.
+- No score is ever sent: a thief who could read scores would learn where the line is.
 
 - The model is a 10 → 64 → 32 → 1 neural net: about 3 µs a call, 27 µs with its features, on the CPU (no GPU).
 - Features (`risk::FEATURES`): an unfamiliar payee (trust is earned over 3 payments and 500 ticks,
@@ -520,6 +546,23 @@ A page that already holds an opened account's key calls `zv.useAccount(key)` (si
 for you on first use). Tested in Chrome: Ed25519, wallet and passkey accounts each open, receive and
 pay; opening twice, a mismatched id, a missing or non-approver co-signature and passing
 `maxAccounts` are all refused.
+
+**Quantum Lock.** A page can insist that everything it sends and reads crosses post-quantum TLS:
+```js
+const zv = await Zeptoverse.connect({ server: 'https://ledger.example.com', deployment, pin, quantumLock: true });
+zv.quantum                    // { locked: true, kx: 'X25519MLKEM768', reason: '', required: true }
+Zeptoverse.quantumBadge(zv);  // a small corner badge: green "post-quantum (ML-KEM)", or red with the reason
+```
+- Page scripts can't see TLS details, so the lock reads `zv-kx`, which the ledger stamps on every
+  response with the key exchange of *that* connection.
+- `connect` refuses unless the first response came over X25519MLKEM768. After that, a single
+  classical response breaks the lock for good: no more signing, sending or reading until you
+  reconnect, and the badge turns red with the reason.
+- It reports the ledger's word, so pair it with `--pq-only` on the server: then no classical
+  connection can exist at all, and the lock is how the page knows.
+- Tested in Chrome: a plain-http ledger is refused; the post-quantum ledger locks; a downgrade
+  mid-session breaks the lock and stops the next transfer. Chrome's own security details match
+  the badge.
 
 **Passkeys (Face ID, fingerprint, PIN, on iPhone, Android and desktop).** Any account, approver,
 the clock or the advisor can be a passkey. The key lives in the device's secure hardware (Secure
