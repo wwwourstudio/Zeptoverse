@@ -186,7 +186,7 @@ H
 python3 hook.py $HPORT & HOOK=$!
 # The same receiver with key exchange restricted to classical groups (an older webhook endpoint).
 printf 'openssl_conf = i\n[i]\nssl_conf = s\n[s]\nsystem_default = d\n[d]\nGroups = X25519:P-256\n' > classical.cnf
-mkdir old && cp hook.py hook.crt hook.key old/ && (cd old && OPENSSL_CONF=../classical.cnf python3 hook.py $((HPORT+1))) & OLD=$!
+mkdir old && cp hook.py hook.crt hook.key old/; (cd old && OPENSSL_CONF=../classical.cnf exec python3 hook.py $((HPORT+1))) & OLD=$!
 sleep 0.5
 "$SRV" --deployment adv.json --log x.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --alert-url http://example.com/hook >/dev/null 2>err.txt
 grep -q "must be https://" err.txt && ok "an alert URL over plain http is refused at start" || bad "plain http alert URL accepted: $(cat err.txt)"
@@ -297,6 +297,37 @@ sleep 0.5; stop   # a fresh, valid snapshot at 16
 head -n -3 snap.log > s2 && mv s2 snap.log
 "$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" >/dev/null 2>err.txt & P2=$!; sleep 1
 if kill -0 $P2 2>/dev/null; then kill $P2; bad "log cut behind its snapshot still started"; else ok "a log cut short behind its snapshot is refused (rollback): $(cut -c1-90 err.txt)"; fi
+
+echo "— log rotation: sealed segments, archived once the snapshots are backed up"
+rstart() { "$SRV" --deployment deployment.json --log rot.log --listen "127.0.0.1:$PORT" --rotate-every 4 --snapshot-every 0 "$@" >/dev/null 2>srv.err & SPID=$!
+           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; sleep 0.1; done; return 1; }
+rrefused() { "$SRV" --deployment deployment.json --log rot.log --listen "127.0.0.1:$PORT" "$@" >/dev/null 2>err.txt & P2=$!; sleep 1
+             if kill -0 $P2 2>/dev/null; then kill $P2; wait $P2 2>/dev/null; return 1; fi; return 0; }
+rstart || bad "server with --rotate-every did not start"
+for n in 1 2 3 4 5 6 7; do post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $((1000 + n)))" >/dev/null
+  I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); post "$($ZV settle --id $I)" >/dev/null; done
+state; cp state.json before.json; RCP=$(curl -sS "$URL/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["checkpoint"])'); stop
+[ "$(ls rot.log.seg.* 2>/dev/null | wc -l)" = 3 ] && ok "14 events, rotating every 4: three sealed segments ($(ls rot.log.seg.* | sed 's/.*seg\.0*\([0-9]*\)-0*\([0-9]*\)/\1-\2/' | tr '\n' ' '))" || bad "segments: $(ls rot.log*)"
+[ "$(head -1 rot.log.base.snap | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])')" = 12 ] && ok "LOG.base.snap holds the state where the active log begins (12)" || bad "no base snapshot at 12"
+rstart --checkpoint "$RCP"; grep -q "started from the snapshot at 12" srv.err && same && ok "restart from the rotation's snapshot: identical state, checkpoint holds" || bad "rotated restart: $(cat srv.err)"
+expect "…and it keeps taking events" 200 "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce 1100)"
+state; cp state.json before.json; stop
+rstart --full-replay; same && ok "--full-replay re-checks every sealed segment and the log: identical state" || bad "full replay over segments: $(cat srv.err)"
+stop
+mkdir -p archive && mv rot.log.seg.* archive/
+rstart; same && ok "sealed segments archived away: starts from the snapshot, identical state" || bad "after archiving: $(cat srv.err)"
+stop
+cp rot.log.snap snap.bak; echo '{"zeptoverse_snapshot":1}' > rot.log.snap
+rstart; grep -q "ignoring snapshot" srv.err && same && ok "a damaged LOG.snap falls back to LOG.base.snap" || bad "base snapshot fallback: $(cat srv.err)"
+stop
+mv rot.log.snap snap.bad; mv rot.log.base.snap base.bak
+rrefused && ok "segments archived and no snapshot: refused ($(grep -o 'restore the archived[^;]*' err.txt | head -1))" || bad "started with neither segments nor snapshot"
+cp archive/* .; rstart; same && ok "segments restored: full replay from genesis, identical state" || bad "after restoring segments: $(cat srv.err)"
+stop
+SEG2=$(ls rot.log.seg.* | sed -n 2p); cp "$SEG2" seg.bak; sed -i '2s/"amount":"10"/"amount":"11"/' "$SEG2"
+rrefused --full-replay && ok "a tampered sealed segment is refused: $(cut -c1-80 err.txt)" || bad "tampered segment accepted"
+mv seg.bak "$SEG2"; rm "$SEG2"
+rrefused --full-replay && ok "a missing middle segment is refused: $(cut -c1-80 err.txt)" || bad "missing segment accepted"
 
 echo "— opening accounts after genesis"
 for k in olga oscar; do eval "PK_$k=$($ZV keygen $k)"; done

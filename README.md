@@ -298,9 +298,26 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
 - **Rate-limit it.** The service itself trusts nothing it receives; every event carries its own authority.
 - **Back up the log.** It *is* the ledger. Copy it anywhere: a copy can't be altered without
   breaking the chain.
+- **Rotate the log.** `--rotate-every N` (off by default) seals the log every N events. At the
+  boundary the server, still holding the lock, waits until everything staged is on disk, saves the
+  state there as `LOG.base.snap` (and `LOG.snap`), and renames `LOG` to the read-only segment
+  `LOG.seg.<first>-<last>`; a new `LOG` begins with a header naming the event and hash it
+  continues from, so the chain runs unbroken across files. Every step is crash-safe: a restart
+  finishes a rotation that had sealed the old log, or undoes one that hadn't (tested at each step).
+  On start the server uses `LOG.snap`, or `LOG.base.snap` if `LOG.snap` is missing, fails its
+  checks or is older; with neither, it replays every segment from genesis and checks they join up
+  in order. `--full-replay` always does the latter.
+- **What is safe to archive.** Sealed segments (`LOG.seg.*`) never change again. Once
+  `LOG.snap` **and** `LOG.base.snap` are backed up, the segments can be moved off the server
+  (deleted there); keep the archive, since `--full-replay`, a lost snapshot or an audit needs it.
+  Never archive `LOG` itself. A server whose segments are gone and that has no usable snapshot
+  refuses to start rather than begin a new chain; restore either and it starts. A tampered,
+  missing, renamed or reordered segment is refused on any replay that reads it. Checkpoints in
+  archived segments can't be re-checked from a snapshot start (the server says so); the one at
+  the rotation point and every later one are.
 - **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
   higher nonce is refused, and is re-signed.
-- **Not yet built:** replication to a standby; log rotation; a dashboard; post-quantum
+- **Not yet built:** replication to a standby; a dashboard; post-quantum
   *signatures* (ML-DSA keys; today's keys are Ed25519, secp256k1 and P-256).
 
 ## Scale and performance
@@ -338,7 +355,8 @@ What changed:
 - **Bounded memory.** `--keep-settled N` (1,000,000 by default) keeps the newest settled
   transfers in memory; the log keeps all of them.
 - **Crash-tested.** `scripts/load.sh` kills the server with SIGKILL under load and checks that
-  every acknowledged event is in the log after restart.
+  every acknowledged event is in the log after restart, also with `--rotate-every 5000` (kills at
+  random points between rotations, and a full replay over every segment agrees).
 
 **Limits that remain:** one writer (no replication yet); accounts are fixed at genesis; the
 global velocity hold means everyone's transfers wait longer when total flow is high, by design,

@@ -87,6 +87,12 @@ struct Args {
     /// Ignore any snapshot and re-check every event since genesis.
     #[arg(long)]
     full_replay: bool,
+    /// Seal the log every this many events: LOG becomes the read-only segment
+    /// LOG.seg.<first>-<last>, a snapshot of the state there is saved as LOG.base.snap (and
+    /// LOG.snap), and a new LOG continues the hash chain. Sealed segments can then be archived
+    /// (see the README). 0 (the default) never rotates.
+    #[arg(long, default_value_t = 0)]
+    rotate_every: u64,
 }
 
 /// The advisor running inside the server: it must see a transfer before anyone can settle it.
@@ -383,6 +389,7 @@ struct Shared {
     snap_path: Arc<String>,
     snap_every: u64,
     snap_busy: Arc<std::sync::atomic::AtomicBool>,
+    rotate_every: u64,
     node: Arc<Mutex<Node>>,
     commit: Arc<Commit>,
     auth: Arc<Ed25519Auth>,
@@ -466,11 +473,18 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             let before = journal.seq;
             let (bytes, seq, head) = journal.stage(&batch);
             app.commit.push(bytes, seq, head.clone());
+            // Crossed a rotation boundary: seal the log here. Still holding the node lock, so
+            // nothing else is staged meanwhile and the state matches `seq` exactly.
+            let rotate = app.rotate_every > 0 && seq / app.rotate_every > before / app.rotate_every;
             // Crossed a snapshot boundary: copy the state now (it matches `seq` exactly), write it
-            // once those events are on disk, off the lock. One snapshot at a time.
-            let snap = (app.snap_every > 0 && seq / app.snap_every > before / app.snap_every
+            // once those events are on disk, off the lock. One snapshot at a time. (A rotation
+            // writes its own snapshot.)
+            let snap = (!rotate && app.snap_every > 0 && seq / app.snap_every > before / app.snap_every
                 && !app.snap_busy.swap(true, std::sync::atomic::Ordering::AcqRel))
                 .then(|| (seq, head.clone(), state.clone()));
+            if rotate {
+                rotate_log(&app, journal, state, seq);
+            }
             let mut out = json!({ "applied": true, "seq": seq, "logHead": head });
             if matches!(ev, Event::Submit { .. }) {
                 out["id"] = json!(new_id.to_string());
@@ -506,6 +520,32 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
     })
     .await
     .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))
+}
+
+/// Seals the log at `seq` (everything up to it staged, the node lock held by the caller) and
+/// points the group-commit writer at the new log file.
+fn rotate_log(app: &Shared, journal: &mut Journal, state: &State<Sig>, seq: u64) {
+    use std::sync::atomic::Ordering;
+    // Everything staged must be on disk before the file is sealed.
+    app.commit.wait(seq);
+    // A background snapshot (from before this one) must not land after the rotation's newer one.
+    while app.snap_busy.swap(true, Ordering::AcqRel) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let r = journal.rotate(state);
+    app.snap_busy.store(false, Ordering::Release);
+    match r {
+        Ok(file) => {
+            *app.commit.file.lock().unwrap_or_else(|_| fatal("log file")) = file;
+            eprintln!("zeptoverse: rotated the log at event {seq}");
+        }
+        Err(e) => {
+            // The files on disk are in one of the states a restart finishes or undoes; the open
+            // file handles may not be. Stop, and let the restart sort it out from the disk.
+            eprintln!("zeptoverse: FATAL: log rotation at {seq} failed ({e}); exiting so the restart recovers it");
+            std::process::exit(70);
+        }
+    }
 }
 
 /// A panic while holding the lock could leave a half-applied event in memory. Never serve from
@@ -662,32 +702,45 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .expose_headers([header::HeaderName::from_static(zeptoverse::pqtls::KX_HEADER)])
 }
 
+/// Replays the log from the newest snapshot that passes its checks: LOG.snap, or LOG.base.snap
+/// (the state where the active log begins, kept by rotation) if LOG.snap is missing, fails its
+/// checks or is older; with neither, from genesis over every sealed segment. Once chosen, the
+/// snapshot must fit the log: a log cut short behind it is refused, never replayed around.
+fn open_log(a: &Args, d: &Deployment) -> Result<(State<Sig>, Arc<Ed25519Auth>, Journal), String> {
+    use zeptoverse::journal::Snapshot;
+    let mut state = d.genesis()?;
+    state.settled_cap = (a.keep_settled > 0).then_some(a.keep_settled);
+    let auth = Arc::new(d.auth()?);
+    let mut snap: Option<Snapshot> = None;
+    if !a.full_replay {
+        for path in [format!("{}.snap", a.log), format!("{}.base.snap", a.log)] {
+            match Snapshot::read(&path, state.cfg.fingerprint) {
+                Ok(Some(s)) if snap.as_ref().is_none_or(|t| s.seq > t.seq) => {
+                    if snap.is_some() {
+                        eprintln!("zeptoverse: {path} is newer than {}.snap; starting from it", a.log);
+                    }
+                    snap = Some(s);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("zeptoverse: ignoring snapshot ({e}) in {path}"),
+            }
+        }
+    }
+    let from = snap.as_ref().map_or(0, |s| s.seq);
+    let journal = Journal::open_from(&a.log, &mut state, &auth, &a.checkpoints, snap)?;
+    if from > 0 {
+        eprintln!("zeptoverse: started from the snapshot at {from}; signatures re-checked for the {} events after it", journal.seq - from);
+    }
+    Ok((state, auth, journal))
+}
+
 #[tokio::main]
 async fn main() {
     let a = Args::parse();
     let run = || -> Result<Node, String> {
         let text = std::fs::read_to_string(&a.deployment).map_err(|e| format!("{}: {e}", a.deployment))?;
         let d: Deployment = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", a.deployment))?;
-        let auth = Arc::new(d.auth()?);
-        let mut state = d.genesis()?;
-        state.settled_cap = (a.keep_settled > 0).then_some(a.keep_settled);
-        let snap_path = format!("{}.snap", a.log);
-        let snap = if a.full_replay {
-            None
-        } else {
-            match zeptoverse::journal::Snapshot::read(&snap_path, state.cfg.fingerprint) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("zeptoverse: ignoring snapshot ({e}); re-checking the whole log");
-                    None
-                }
-            }
-        };
-        let from = snap.as_ref().map_or(0, |s| s.seq);
-        let journal = Journal::open_from(&a.log, &mut state, &auth, &a.checkpoints, snap)?;
-        if from > 0 {
-            eprintln!("zeptoverse: started from the snapshot at {from}; signatures re-checked for the {} events after it", journal.seq - from);
-        }
+        let (state, auth, journal) = open_log(&a, &d)?;
         let advisor = match &a.advisor_key {
             None => None,
             Some(path) => {
@@ -763,7 +816,7 @@ async fn main() {
     });
     let commit = Arc::new(Commit::new(file, node.journal.seq, node.journal.head().to_string()));
     let shared = Shared { snap_path: Arc::new(format!("{}.snap", a.log)), snap_every: a.snapshot_every,
-        snap_busy: Default::default(), auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()), node: Arc::new(Mutex::new(node)), commit };
+        snap_busy: Default::default(), rotate_every: a.rotate_every, auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()), node: Arc::new(Mutex::new(node)), commit };
     let app = Router::new()
         .route("/v1/events", post(post_event))
         .route("/v1/state", get(get_state))
