@@ -625,9 +625,13 @@ should behave the same, but try it on real devices before launch.
     checks exactly that.
   - The module has **no imports**: it can't reach the network, the page or storage. The build
     refuses a module that has any.
-- **One file.** `node sdk/build.mjs` produces `sdk/dist/zeptoverse.js` (about 462 KB, 325 KB of
+- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 610 KB, 430 KB of
   it the WebAssembly core). It holds the WebAssembly core, the WGSL kernel, the GPU module and
   the SDK. Serve it compressed.
+- **Reproducible.** The same source and the same Rust (`rust-toolchain.toml`) build the same
+  bytes on any machine: the core is built from a fixed path with the build machine's paths
+  mapped out. CI rebuilds the bundle and fails if the committed one differs, so the file a page
+  loads can be checked against this repository (`sha256sum sdk/dist/zeptoverse.js`).
 
 **Safe defaults:**
 - **Fingerprint checks.** `connect` computes the deployment fingerprint in the browser and refuses

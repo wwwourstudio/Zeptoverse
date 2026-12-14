@@ -97,6 +97,10 @@ jobs:
       - name: Clippy (WebAssembly core)
         working-directory: sdk/wasm
         run: cargo clippy --release --target wasm32-unknown-unknown -- -D warnings
+      - name: The published bundle is exactly what the source builds (reproducible WebAssembly core)
+        run: |
+          ./sdk/build.sh
+          git diff --exit-code --stat sdk/dist || { echo "⛔ sdk/dist/zeptoverse.js differs from a fresh build of the source: run sdk/build.sh and commit"; exit 1; }
       - name: EIP-712 vectors from ethers.js are current (deterministic signatures)
         run: |
           (cd sdk/test/eth && npm ci --no-audit --no-fund)
