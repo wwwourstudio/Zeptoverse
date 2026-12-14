@@ -1,0 +1,9 @@
+*.key
+.DS_Store
+.lake/
+__pycache__/
+sdk/test/eth/node_modules/
+sdk/wasm/target/
+service/target/
+vectors.jsonl
+zeptoverse.log

@@ -1,0 +1,106 @@
+name: Zeptoverse
+on: [push, pull_request]
+
+jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pin — Zeptoverse.lean must match Zeptoverse.sha256
+        run: sha256sum -c Zeptoverse.sha256
+
+      - name: Forbidden tokens
+        run: |
+          if grep -nE '\bsorry\b|\badmit\b|native_decide|^\s*axiom\b|implemented_by|@\[extern|debug\.|warningAsError false|\bunsafe\b|set_option\s+maxRecDepth' Zeptoverse.lean ZeptoverseAudit.lean Conformance.lean; then
+            echo "⛔ forbidden token found"; exit 1
+          fi
+
+      - uses: leanprover/lean-action@v1
+        with:
+          build: true          # Zeptoverse (proofs, attack tests, storms, master gate) and the audit
+
+      - name: External audit — every declaration, every guarantee pinned, attack tests re-run
+        run: lake env lean ZeptoverseAudit.lean
+
+      - name: Export fresh traces from the proved machine
+        run: lake env lean --run Conformance.lean 300 200 vectors.jsonl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vectors
+          path: vectors.jsonl
+
+  service:
+    needs: proofs
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vectors
+          path: .
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy
+      - name: Build
+        run: cargo build --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: No unsafe Rust
+        run: grep -q '#!\[forbid(unsafe_code)\]' src/lib.rs && ! grep -rn '\bunsafe\b' src/
+      - name: Conformance (Rust == proved Lean at every one of 60,000 steps), hardening, fuzz
+        run: ZV_VECTORS=../vectors.jsonl cargo test --release --locked -- --nocapture
+      - name: End to end — real keys, live server, HTTP attacks, crash and tamper recovery
+        run: ./scripts/e2e.sh
+      - name: Load — no acknowledged event lost in a crash, paged reads, writers not starved
+        run: ./scripts/load.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - name: Dependencies — advisories, licenses, sources (deny.toml)
+        run: cargo deny check
+      - name: Known vulnerabilities (RustSec)
+        run: cargo audit
+
+  gpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: CPU path, Freivalds, file format, pay-only-on-pass
+        run: node --test gpu/test/*.test.mjs
+      - name: Cross-language vectors are current
+        run: |
+          node gpu/test/make-vectors.mjs /tmp/v
+          for f in service/tests/gpu-vectors/*.zvm; do cmp "$f" "/tmp/v/$(basename "$f")"; done
+      - name: WGSL kernel on a real WebGPU device (headless Chrome), bit-for-bit with the CPU
+        run: node gpu/test/run-browser.mjs
+
+  sdk:
+    needs: service
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Clippy (WebAssembly core)
+        working-directory: sdk/wasm
+        run: cargo clippy --release --target wasm32-unknown-unknown -- -D warnings
+      - name: EIP-712 vectors from ethers.js are current (deterministic signatures)
+        run: |
+          (cd sdk/test/eth && npm ci --no-audit --no-fund)
+          node sdk/test/eth/make-vectors.mjs /tmp/eth.json
+          cmp /tmp/eth.json service/tests/eth-vectors.json
+      - name: Browser SDK in headless Chrome against a live ledger on another origin (real CORS, real keys)
+        run: ./sdk/test/e2e.sh (wallets included)

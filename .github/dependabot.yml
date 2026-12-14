@@ -1,0 +1,22 @@
+# Updates arrive as pull requests that must pass every CI job: the proofs, Rust == Lean on 60,000
+# steps, the reference-engine comparison, the crypto known-answer tests, end to end, the browser
+# SDK. Crypto crates come one at a time so a behaviour change has one suspect.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /service
+    schedule: { interval: weekly }
+    groups:
+      web: { patterns: ["axum*", "tokio*", "tower*", "hyper*", "clap*", "serde*"] }
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: cargo
+    directory: /sdk/wasm
+    schedule: { interval: weekly }
+  - package-ecosystem: npm
+    directory: /sdk/test/eth
+    schedule: { interval: monthly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
