@@ -294,7 +294,10 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
   connection rather than a classical one. Chrome, Edge and Firefox already do it, and Chrome's own
   security panel reports `X25519MLKEM768` for the ledger in the SDK test. Every HTTPS response
   carries `zv-kx`, the key exchange of the connection it came on (the browser Quantum Lock reads
-  it). A proxy in front that ends TLS hides this, so terminate TLS at the ledger if you want the lock.
+  it). It describes the ledger's own TLS connection. A proxy in front that ends TLS and talks to
+  the ledger over plain http drops it (the lock reports why); one that opens a *new* HTTPS
+  connection to the ledger passes on the header of that inner connection, so the lock would show
+  the proxy-to-ledger hop, not the browser's. Terminate TLS at the ledger if you rely on the lock.
 - **Rate-limit it.** The service itself trusts nothing it receives; every event carries its own authority.
 - **Back up the log.** It *is* the ledger. Copy it anywhere: a copy can't be altered without
   breaking the chain.
@@ -353,7 +356,9 @@ What changed:
   than its snapshot is refused: that's a rollback. `--full-replay` ignores snapshots.
   A snapshot is trusted like the machine it's on.
 - **Bounded memory.** `--keep-settled N` (1,000,000 by default) keeps the newest settled
-  transfers in memory; the log keeps all of them.
+  transfers in memory; the log keeps all of them. On start the files replayed are read into
+  memory whole: from a snapshot, just the active log (so `--rotate-every` bounds it); on a full
+  replay, every sealed segment too. Streaming them isn't built yet.
 - **Crash-tested.** `scripts/load.sh` kills the server with SIGKILL under load and checks that
   every acknowledged event is in the log after restart, also with `--rotate-every 5000` (kills at
   random points between rotations, and a full replay over every segment agrees).
@@ -577,7 +582,8 @@ Zeptoverse.quantumBadge(zv);  // a small corner badge: green "post-quantum (ML-K
   classical response breaks the lock for good: no more signing, sending or reading until you
   reconnect, and the badge turns red with the reason.
 - It reports the ledger's word, so pair it with `--pq-only` on the server: then no classical
-  connection can exist at all, and the lock is how the page knows.
+  connection can exist at all, and the lock is how the page knows. Behind a proxy that
+  re-encrypts to the ledger, the word is about the proxy's hop, not the page's (see above).
 - Tested in Chrome: a plain-http ledger is refused; the post-quantum ledger locks; a downgrade
   mid-session breaks the lock and stops the next transfer. Chrome's own security details match
   the badge.
@@ -600,6 +606,11 @@ A WebAuthn assertion counts as a signature on a Zeptoverse message only if all o
 - the P-256 signature checks out.
 
 Each condition has a test that tampers with it, and one changed byte anywhere is refused.
+
+Not checked: the signature counter (synced passkeys always report 0, so it can't detect a copied
+key) and `crossOrigin`/`topOrigin` (a page on an allowed origin embedded in another site's frame
+still counts as that origin). Replays are stopped by nonces and epochs, not by the passkey; list
+only origins you control, and send `frame-ancestors` in their Content-Security-Policy.
 
 The browser test drives **Chrome's real WebAuthn stack**, through its virtual platform
 authenticator over the DevTools protocol:
