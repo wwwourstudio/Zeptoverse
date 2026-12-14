@@ -20,3 +20,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
+    ignore:
+      # Its tags are Rust versions (newer than any released Rust, e.g. 1.120.0), and CI's Rust must
+      # match rust-toolchain.toml: a new Rust comes as a deliberate change to both, not a bot bump.
+      - dependency-name: "dtolnay/rust-toolchain"
