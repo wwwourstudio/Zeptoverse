@@ -344,41 +344,70 @@ fn fatal(what: &str) -> ! {
     std::process::exit(70)
 }
 
-/// Checks the one signature of a transfer, tick or advice before taking the node lock (they
-/// depend only on the fixed deployment), so the lock is held for bookkeeping, not cryptography.
-/// Returns the verified (key, message) to reuse inside the lock, or a rejection for a transfer
-/// whose signature fails (its first check, so the reason is the same as the engine's).
-fn preverify(auth: &Ed25519Auth, cfg: &zeptoverse::engine::Config, ev: &Event<Sig>) -> Result<Option<(N, Vec<N>)>, &'static str> {
-    use zeptoverse::engine::{advise_msg, pay_msg, tick_msg, Auth};
-    let (pk, msg, sig) = match ev {
-        Event::Submit { payer, payee, amount, nonce, sig } => (*payer, pay_msg(cfg, *payer, *payee, *amount, *nonce), sig),
-        Event::Tick { time, sig } => (cfg.clock_key, tick_msg(cfg, *time), sig),
-        Event::Advise { id, extra, sig } => (cfg.advisor_key, advise_msg(cfg, *id, *extra), sig),
-        _ => return Ok(None),
-    };
-    if auth.verify(pk, &msg, sig) {
-        Ok(Some((pk, msg)))
-    } else if matches!(ev, Event::Submit { .. }) {
-        Err("signature does not verify for the payer and this exact transfer")
-    } else {
-        Ok(None)
-    }
+/// Signature checks done before taking the node lock, so the lock is held for bookkeeping, not
+/// cryptography. Each result is (key, message, signature, verified); inside the lock the engine's
+/// check of exactly that triple reuses it. Keys are fixed per id (genesis, or derived when opened),
+/// so a result can't go stale; a message that changed meanwhile (a freeze epoch moved on) misses
+/// the cache and is checked again under the lock.
+#[derive(Default)]
+struct Checked {
+    results: Vec<(N, Vec<N>, Sig, bool)>,
+    /// A freeze or release message: the engine counts only configured approvers on it, so a
+    /// signature by any other id on it is never checked at all.
+    approvals_msg: Option<Vec<N>>,
 }
 
-/// The deployment's signature checks (with an open's own key), plus one already-verified
-/// (key, message, signature).
+/// Checks the signatures of a transfer, tick or advice, and every approval on a freeze or release
+/// (at the account's current epoch, read with a brief lock). Approvals by ids that aren't
+/// approvers are skipped (the engine ignores them), and a repeated (id, signature) is checked once.
+/// A transfer whose signature fails is refused here (its first check, so the reason is the same).
+fn preverify(app: &Shared, ev: &Event<Sig>) -> Result<Checked, &'static str> {
+    use zeptoverse::engine::{advise_msg, freeze_msg, pay_msg, rel_msg, tick_msg, Auth};
+    let (auth, cfg) = (&*app.auth, &*app.cfg);
+    let one = |pk: N, msg: Vec<N>, sig: &Sig| {
+        let ok = auth.verify(pk, &msg, sig);
+        Checked { results: vec![(pk, msg, sig.clone(), ok)], approvals_msg: None }
+    };
+    Ok(match ev {
+        Event::Submit { payer, payee, amount, nonce, sig } => {
+            let c = one(*payer, pay_msg(cfg, *payer, *payee, *amount, *nonce), sig);
+            if !c.results[0].3 {
+                return Err("signature does not verify for the payer and this exact transfer");
+            }
+            c
+        }
+        Event::Tick { time, sig } => one(cfg.clock_key, tick_msg(cfg, *time), sig),
+        Event::Advise { id, extra, sig } => one(cfg.advisor_key, advise_msg(cfg, *id, *extra), sig),
+        Event::Freeze { key, approvals } | Event::Release { key, approvals } => {
+            let epoch = lock(app).state.captures.get(*key);
+            let msg = if matches!(ev, Event::Freeze { .. }) { freeze_msg(cfg, *key, epoch) } else { rel_msg(cfg, *key, epoch) };
+            let mut results: Vec<(N, Vec<N>, Sig, bool)> = Vec::new();
+            for (id, sig) in approvals {
+                if cfg.approvers.contains(id) && !results.iter().any(|r| r.0 == *id && r.2 == *sig) {
+                    results.push((*id, msg.clone(), sig.clone(), auth.verify(*id, &msg, sig)));
+                }
+            }
+            Checked { results, approvals_msg: Some(msg) }
+        }
+        _ => Checked::default(),
+    })
+}
+
+/// The deployment's signature checks (with an open's own key), answered from `Checked` first.
 struct Pre<'a> {
     inner: zeptoverse::crypto::WithOpen<'a, Ed25519Auth>,
-    ok: Option<(N, Vec<N>, &'a Sig)>,
+    checked: &'a Checked,
+    approvers: &'a [N],
 }
 
 impl zeptoverse::engine::Auth for Pre<'_> {
     type Sig = Sig;
     fn verify(&self, pk: N, msg: &[N], sig: &Sig) -> bool {
-        if let Some((p, m, s)) = &self.ok {
-            if *p == pk && m.as_slice() == msg && *s == sig {
-                return true;
-            }
+        if self.checked.approvals_msg.as_deref() == Some(msg) && !self.approvers.contains(&pk) {
+            return false; // not an approver: the engine discards it whatever the signature
+        }
+        if let Some(r) = self.checked.results.iter().find(|r| r.0 == pk && r.1 == msg && r.2 == *sig) {
+            return r.3;
         }
         self.inner.verify(pk, msg, sig)
     }
@@ -413,19 +442,12 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
     let app = node.clone();
     // Signature checks and waiting for the disk are blocking work: keep them off the async workers.
     tokio::task::spawn_blocking(move || {
-        let pre = match preverify(&app.auth, &app.cfg, &ev) {
+        let pre = match preverify(&app, &ev) {
             Ok(p) => p,
             Err(reason) => {
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason }))).into_response();
             }
         };
-        let sig_of = |e: &'_ Event<Sig>| -> Option<Sig> {
-            match e {
-                Event::Submit { sig, .. } | Event::Tick { sig, .. } | Event::Advise { sig, .. } => Some(sig.clone()),
-                _ => None,
-            }
-        };
-        let presig = sig_of(&ev);
         let (seq, out, alert, snap) = {
             let mut n = lock(&app);
             let Node { state, auth, journal, advisor } = &mut *n;
@@ -433,7 +455,7 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             if let Some(reason) = auth.precheck(&ev) {
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason }))).into_response();
             }
-            let checks = Pre { inner: zeptoverse::crypto::WithOpen::new(auth, &ev), ok: pre.zip(presig.as_ref()).map(|((p, m), s)| (p, m, s)) };
+            let checks = Pre { inner: zeptoverse::crypto::WithOpen::new(auth, &ev), checked: &pre, approvers: &app.cfg.approvers };
             let new_id = state.next_id;
             if !state.apply(&checks, &ev) {
                 // A rejected event changed nothing, so explaining it afterwards sees the same state.
@@ -684,11 +706,12 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
     let list: Vec<HeaderValue> = origins
         .iter()
         .map(|o| {
-            if o == "*" || !(o.starts_with("https://") || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")) {
+            let o = o.trim_end_matches('/');
+            if o == "*" || !(o.starts_with("https://") || zeptoverse::crypto::is_local_http_origin(o)) {
                 eprintln!("zeptoverse: --cors-origin must be an exact https:// origin (or localhost for testing), got {o}");
                 std::process::exit(1);
             }
-            HeaderValue::from_str(o.trim_end_matches('/')).unwrap_or_else(|_| {
+            HeaderValue::from_str(o).unwrap_or_else(|_| {
                 eprintln!("zeptoverse: bad --cors-origin {o}");
                 std::process::exit(1)
             })

@@ -7,6 +7,17 @@
 /Conformance.lean          @wwwourstudio
 /service/tests/            @wwwourstudio
 /service/src/engine.rs     @wwwourstudio
+# Signature checks, the wire format, the log and the server that applies events.
+/service/src/crypto.rs     @wwwourstudio
+/service/src/eip712.rs     @wwwourstudio
+/service/src/webauthn.rs   @wwwourstudio
+/service/src/wire.rs       @wwwourstudio
+/service/src/journal.rs    @wwwourstudio
+/service/src/bin/server.rs @wwwourstudio
+# The browser's signing core and the bundle pages load.
+/sdk/wasm/                 @wwwourstudio
+/sdk/dist/                 @wwwourstudio
+/sdk/build.sh              @wwwourstudio
 
 /gpu/kernels/              @wwwourstudio
 /service/src/gpujob.rs     @wwwourstudio

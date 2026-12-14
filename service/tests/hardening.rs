@@ -152,3 +152,27 @@ fn advisor_rules() {
     assert_ne!(with(adv(6, 8000), 50).fingerprint().unwrap(), with(None, 0).fingerprint().unwrap());
     assert_eq!(with(None, 0).fingerprint().unwrap(), deployment(&key(3), &key(4), &key(8), &key(1)).fingerprint().unwrap());
 }
+
+#[test]
+fn localhost_exceptions_are_exact() {
+    for ok in ["http://localhost", "http://localhost:8080", "http://127.0.0.1:3000", "http://[::1]:9"] {
+        assert!(is_local_http_origin(ok), "{ok}");
+    }
+    for bad in ["http://localhost.evil.example", "http://127.0.0.1.evil.example", "http://localhost:80.evil.example",
+                "http://localhost@evil.example", "http://localhost:", "http://localhost/x", "https://localhost.evil.example:1"] {
+        assert!(!is_local_http_origin(bad), "{bad}");
+    }
+    // A passkey can't list someone else's plain-http site as an allowed origin.
+    let pk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let point = hex::encode(pk.verifying_key().to_sec1_point(false).as_bytes());
+    let dep = |origin: &str| -> Result<N, String> {
+        let mut d = deployment(&key(3), &key(4), &key(8), &key(1));
+        d.accounts.push(serde_json::from_value(serde_json::json!({
+            "id": 444, "passkey": {"publicKey": point, "rpId": "localhost", "origins": [origin]}, "balance": 0 })).unwrap());
+        d.fingerprint()
+    };
+    assert!(dep("http://localhost:8080").is_ok());
+    assert!(dep("https://gathered.ai.studio").is_ok());
+    assert!(dep("http://localhost.evil.example").is_err());
+    assert!(dep("http://127.0.0.1.evil.example:8080").is_err());
+}

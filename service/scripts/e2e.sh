@@ -96,6 +96,11 @@ expect "stale approvals (old epoch) are refused" 422 "$($ZV freeze --account 666
 expect "two approvers at the current epoch freeze lasting" 200 "$($ZV freeze --account 666 --approval "$($ZV approve-freeze --key ap1.key --approver 1 --account 666 --epoch 1)" --approval "$($ZV approve-freeze --key ap2.key --approver 2 --account 666 --epoch 1)")"
 expect "a frozen key can't pay" 422 "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 1 --nonce 1)"
 expect "non-approvers can't release" 422 "$($ZV release --account 666 --approval "{\"approver\":\"111\",\"sig\":$(echo "$A1" | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["sig"]))')}" --approval "$A2")"
+R1=$($ZV approve-release --key ap1.key --approver 1 --account 666 --epoch 2)
+PAD=$(python3 -c "import json,sys; a=json.loads(sys.argv[1]); print(','.join([json.dumps({'approver':str(i),'sig':a['sig']}) for i in [111,222,777,9000]*7]))" "$R1")
+expect "a release padded with 28 approvals by non-approvers (one real approver) is refused" 422 "{\"t\":\"release\",\"key\":\"666\",\"approvals\":[$PAD,$R1]}"
+expect "a release with one approver's approval repeated is refused" 422 "$($ZV release --account 666 --approval "$R1" --approval "$R1")"
+state; [ "$(field "d['frozen']")" = "['666']" ] && ok "…and Mallory is still frozen" || bad "frozen list: $(field "d['frozen']")"
 expect "malformed JSON" 400 '{"t":"submit",'
 expect "number past u128" 400 '{"t":"settle","id":340282366920938463463374607431768211456}'
 expect "negative amount" 400 '{"t":"settle","id":-1}'

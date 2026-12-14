@@ -1,5 +1,5 @@
 // Builds sdk/dist/zeptoverse.js: one self-contained ES module (WebAssembly core, WGSL kernel,
-// GPU module and SDK). Run after: cd sdk/wasm && cargo build --release --target wasm32-unknown-unknown
+// GPU module and SDK). Run sdk/build.sh, which builds the WebAssembly core reproducibly first.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 const here = new URL('.', import.meta.url).pathname;
@@ -10,7 +10,7 @@ const sdk = readFileSync(here + 'src/sdk.js', 'utf8');
 const imports = WebAssembly.Module.imports(new WebAssembly.Module(wasm));
 if (imports.length) throw new Error('the WebAssembly core must have no imports, found: ' + JSON.stringify(imports));
 const out = [
-  `// Zeptoverse browser SDK — built ${new Date().toISOString().slice(0, 10)}. Do not edit; see sdk/src.`,
+  '// Zeptoverse browser SDK. Do not edit; built from sdk/src by sdk/build.sh (reproducible: CI rebuilds and compares).',
   `// WebAssembly core sha256: ${createHash('sha256').update(wasm).digest('hex')}`,
   `const ZV_WASM_B64 = ${JSON.stringify(wasm.toString('base64'))};`,
   `const ZV_WGSL = ${JSON.stringify(wgsl)};`,

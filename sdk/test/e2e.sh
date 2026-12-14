@@ -3,8 +3,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 (cd "$ROOT/service" && cargo build --release -q)
-(cd "$ROOT/sdk/wasm" && cargo build --release -q --target wasm32-unknown-unknown)
-node "$ROOT/sdk/build.mjs"
+"$ROOT/sdk/build.sh"
 B="$ROOT/service/target/release"
 W=$(mktemp -d); cd "$W"
 LEDGER=${LEDGER:-18181}; NOCORS=${NOCORS:-18182}; WEB=${WEB:-18183}; ADV=${ADV:-18184}; PQ=${PQ:-18185}
