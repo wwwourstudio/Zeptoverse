@@ -403,6 +403,118 @@ expect "a deployment without maxAccounts (cap 0) opens nothing" 422 "$($ZV open 
 grep -q "does not open" body.json && ok "…saying so" || bad "wrong reason: $(cat body.json)"
 stop
 
+echo "— standby replica: copies the leader's log over post-quantum HTTPS, re-checking everything"
+LP=$((PORT+20)); SP=$((PORT+21)); S3=$((PORT+22)); FKP=$((PORT+23)); CLP=$((PORT+24))
+LURL="https://localhost:$LP"; SURL="http://127.0.0.1:$SP"
+openssl rand -hex 32 > rtok; openssl rand -hex 32 > atok; openssl rand -hex 32 > wrongtok
+up() { for _ in $(seq 100); do curl -s --cacert ca.crt "$1/health" >/dev/null && return 0; sleep 0.1; done; return 1; }
+hf() { curl -sS --cacert ca.crt "$1/health" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('$2'))"; }
+caught() { for _ in $(seq ${3:-100}); do [ "$(hf "$1" seq)" = "$(hf "$2" seq)" ] && return 0; sleep 0.1; done; return 1; }
+on() { local u=$URL; URL=$1; shift; "$@"; URL=$u; }   # run a helper against another server
+lpost() { on "$LURL" post "$1"; }
+export CURL_CA_BUNDLE="$W/ca.crt"
+# The leader: HTTPS (post-quantum key exchange offered first), rotating every 6 events, serving its log.
+"$SRV" --deployment deployment.json --log lead.log --listen "127.0.0.1:$LP" --tls-cert hook.crt --tls-key hook.key \
+  --replication-token rtok --rotate-every 6 --snapshot-every 0 >/dev/null 2>lead.err & LPID=$!
+up "$LURL" || bad "leader did not start: $(cat lead.err)"
+RN=3000; rpay() { RN=$((RN+1)); lpost "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $RN)" >/dev/null
+  lpost "$($ZV settle --id "$(python3 -c "import json; print(json.load(open('body.json'))['id'])")")" >/dev/null; }
+for _ in 1 2 3 4 5; do rpay; done
+[ "$(ls lead.log.seg.* 2>/dev/null | wc -l)" = 1 ] && ok "the leader has 10 events, the first 6 in a sealed segment" || bad "leader segments: $(ls lead.log*)"
+C=$(curl -sS -o lg.txt -w '%{http_code}' "$LURL/v1/log"); [ "$C" = 401 ] && ok "GET /v1/log without the replication token: 401" || bad "log without token: $C"
+C=$(curl -sS -o lg.txt -w '%{http_code}' -H "authorization: Bearer $(cat wrongtok)" "$LURL/v1/log"); [ "$C" = 401 ] && ok "…with a wrong token: 401" || bad "log with wrong token: $C"
+C=$(curl -sS -o lg.txt -D lg.h -w '%{http_code}' -H "authorization: Bearer $(cat rtok)" "$LURL/v1/log?after=3&limit=2")
+[ "$C" = 200 ] && [ "$(python3 -c "import json; print([json.loads(l)['seq'] for l in open('lg.txt')])")" = "[4, 5]" ] && grep -qi '^zv-durable: 10' lg.h \
+  && ok "…with it: the lines after event 3, verbatim, and the durable position (10)" || bad "log read: $C $(head -c 200 lg.txt)"
+"$SRV" --deployment deployment.json --log nolog.log --listen "127.0.0.1:$PORT" >/dev/null 2>/dev/null & SPID=$!; up "$URL"
+C=$(curl -sS -o lg.txt -w '%{http_code}' -H "authorization: Bearer $(cat rtok)" "$URL/v1/log"); stop
+[ "$C" = 404 ] && ok "a server without --replication-token doesn't serve its log at all" || bad "log served without the flag: $C"
+# The standby: its own empty log; copies over post-quantum-only TLS, checked against our private CA.
+sstart() { "$SRV" --deployment deployment.json --log "$1" --listen "127.0.0.1:$2" --follow "$3" --follow-token "${4:-rtok}" --follow-ca ca.crt \
+  --pq-only --admin-token atok --replication-token rtok --snapshot-every 4 >/dev/null 2>"$1.err" & }
+sstart sb.log $SP "$LURL"; SBPID=$!
+up "$SURL" || bad "standby did not start: $(cat sb.log.err)"
+caught "$SURL" "$LURL" && ok "the standby caught up from nothing: 10 events, from the leader's sealed segment and its live log, over X25519MLKEM768 only" \
+  || bad "standby at $(hf "$SURL" seq), leader at $(hf "$LURL" seq): $(cat sb.log.err)"
+on "$LURL" state; cp state.json before.json; on "$SURL" same && ok "…and its state is identical to the leader's, field for field" || bad "standby state differs"
+[ "$(hf "$SURL" checkpoint)" = "$(hf "$LURL" checkpoint)" ] && ok "…with the same hash chain (checkpoint $(hf "$SURL" checkpoint | cut -c1-20)…)" || bad "checkpoints differ"
+[ "$(hf "$SURL" role)" = standby ] && [ "$(hf "$SURL" following)" = True ] && [ "$(hf "$SURL" lag)" = 0 ] && ok "/health on the standby: role standby, following, lag 0" || bad "standby health: $(curl -sS $SURL/health)"
+[ "$(hf "$LURL" role)" = leader ] && ok "/health on the leader: role leader" || bad "leader health"
+C=$(on "$SURL" post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce 3999)")
+[ "$C" = 503 ] && grep -q "send events to the leader" body.json && grep -q "localhost:$LP" body.json && ok "the standby refuses writes (503) and names the leader" || bad "standby write: $C $(cat body.json)"
+T0=$(date +%s%N); rpay; rpay
+caught "$SURL" "$LURL" 50 && ok "new events reach the standby while it waits (long poll): $(( ($(date +%s%N) - T0) / 1000000 )) ms for 4 events, each fsync'd there" || bad "standby didn't follow live: $(hf "$SURL" seq) vs $(hf "$LURL" seq)"
+[ -s sb.log.snap ] && ok "the standby keeps its own snapshots (at $(head -1 sb.log.snap | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])'))" || bad "no standby snapshot"
+cp lead.log cpy.log; cp lead.log.base.snap cpy.log.base.snap   # no segments: they could be archived
+sstart cpy.log $S3 "$LURL"; WPID=$!; up "http://127.0.0.1:$S3"
+caught "http://127.0.0.1:$S3" "$LURL" && grep -q "started from the snapshot at 12" cpy.log.err \
+  && ok "a standby started from a copy of the leader's LOG.base.snap and LOG (segments not needed) catches up" || bad "copy start: $(cat cpy.log.err)"
+kill $WPID; wait $WPID 2>/dev/null
+# A standby with the wrong token, and one whose leader can't do post-quantum key exchange.
+sstart w.log $S3 "$LURL" wrongtok; WPID=$!; up "http://127.0.0.1:$S3"; sleep 1
+[ "$(hf "http://127.0.0.1:$S3" following)" = False ] && hf "http://127.0.0.1:$S3" error | grep -q "refused its log" && ok "a standby with the wrong token copies nothing and says why" || bad "wrong-token standby: $(curl -sS http://127.0.0.1:$S3/health)"
+kill $WPID; wait $WPID 2>/dev/null
+(cd old && OPENSSL_CONF=../classical.cnf exec python3 hook.py $CLP) & CLPID=$!; sleep 0.5
+sstart c.log $S3 "https://localhost:$CLP"; WPID=$!; up "http://127.0.0.1:$S3"; sleep 1
+[ "$(hf "http://127.0.0.1:$S3" seq)" = 0 ] && hf "http://127.0.0.1:$S3" error | grep -q "unreachable" && ok "a leader without post-quantum key exchange is never followed (--pq-only): $(hf "http://127.0.0.1:$S3" error | cut -c1-70)" || bad "classical leader: $(curl -sS http://127.0.0.1:$S3/health)"
+kill $WPID $CLPID; wait $WPID $CLPID 2>/dev/null
+# A leader that serves an edited event: the standby applies what verifies, stops, and says so.
+curl -sS "$LURL/health" > fp.json
+python3 - "$FKP" <<'P' & FKPID=$!
+import http.server, json, sys
+lines = [l for f in sorted(__import__('glob').glob('lead.log.seg.*')) + ['lead.log'] for l in open(f).read().splitlines()[1:]]
+lines[4] = lines[4].replace('"amount":"10"', '"amount":"9999"')
+fp = json.load(open('fp.json'))['fingerprint']
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith('/health'):
+            b = json.dumps({"fingerprint": fp}).encode(); h = []
+        else:
+            after = int(self.path.split('after=')[1].split('&')[0])
+            b = ''.join(l + '\n' for l in lines[after:after + 1000]).encode(); h = [('zv-durable', str(len(lines)))]
+        self.send_response(200)
+        for k, v in h: self.send_header(k, v)
+        self.send_header('content-length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+P
+sleep 0.5
+sstart f.log $S3 "http://127.0.0.1:$FKP"; WPID=$!; up "http://127.0.0.1:$S3"; sleep 1.5
+[ "$(hf "http://127.0.0.1:$S3" seq)" = 4 ] && [ "$(hf "http://127.0.0.1:$S3" ok)" = False ] && hf "http://127.0.0.1:$S3" error | grep -q "hash doesn't match" \
+  && ok "a leader serving an edited event: the standby keeps the 4 events that verify, stops, and /health says ok:false ($(hf "http://127.0.0.1:$S3" error | cut -c1-60)…)" || bad "tampered feed: $(curl -sS http://127.0.0.1:$S3/health)"
+C=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$S3/v1/state"); [ "$C" = 200 ] && ok "…while still serving reads of what it verified" || bad "stopped standby reads: $C"
+kill $WPID $FKPID; wait $WPID $FKPID 2>/dev/null
+# Failover: the leader dies; promotion needs the admin token (or SIGUSR1 on the machine).
+C=$(curl -sS -o pr.json -w '%{http_code}' -X POST "$SURL/v1/promote"); [ "$C" = 401 ] && ok "promotion without the admin token: 401" || bad "promote without token: $C"
+C=$(curl -sS -o pr.json -w '%{http_code}' -X POST -H "authorization: Bearer $(cat atok)" "$LURL/v1/promote"); [ "$C" = 404 ] && ok "a server started without --admin-token can't be promoted over HTTP" || bad "leader promote: $C"
+on "$LURL" state; cp state.json before.json
+kill $LPID; wait $LPID 2>/dev/null; sleep 1
+[ "$(hf "$SURL" following)" = False ] && [ "$(hf "$SURL" ok)" = True ] && ok "leader gone: the standby reports it unreachable, still healthy, still serving reads" || bad "standby after leader loss: $(curl -sS $SURL/health)"
+C=$(curl -sS -o pr.json -w '%{http_code}' -X POST -H "authorization: Bearer $(cat atok)" "$SURL/v1/promote")
+[ "$C" = 200 ] && [ "$(hf "$SURL" role)" = leader ] && ok "POST /v1/promote with the admin token: the standby is the leader ($(python3 -c "import json; print(json.load(open('pr.json'))['checkpoint'][:24])")…)" || bad "promote: $C $(cat pr.json)"
+on "$SURL" same && ok "…holding exactly what the old leader had acknowledged" || bad "promoted state differs"
+C=$(on "$SURL" post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce 3998)"); [ "$C" = 200 ] && ok "…and it takes events" || bad "promoted write: $C $(cat body.json)"
+C=$(curl -sS -o pr.json -w '%{http_code}' -X POST -H "authorization: Bearer $(cat atok)" "$SURL/v1/promote"); [ "$C" = 409 ] && ok "promoting it again: 409, already the leader" || bad "double promote: $C"
+# The old leader comes back with history the new one doesn't have (it took an event alone): as a
+# standby of the new leader it refuses to copy anything, instead of silently forking.
+"$SRV" --deployment deployment.json --log lead.log --listen "127.0.0.1:$LP" --tls-cert hook.crt --tls-key hook.key --snapshot-every 0 >/dev/null 2>/dev/null & LPID=$!
+up "$LURL"; lpost "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce 3997)" >/dev/null; kill $LPID; wait $LPID 2>/dev/null
+sstart lead.log $S3 "$SURL"; WPID=$!; up "http://127.0.0.1:$S3"; sleep 1.5
+[ "$(hf "http://127.0.0.1:$S3" ok)" = False ] && hf "http://127.0.0.1:$S3" error | grep -q "diverged" && ok "the old leader, now behind a promotion it missed, refuses to follow: $(hf "http://127.0.0.1:$S3" error | cut -c1-60)…" || bad "split brain undetected: $(curl -sS http://127.0.0.1:$S3/health)"
+kill $WPID; wait $WPID 2>/dev/null
+# A fresh standby of the new leader (it serves its log too), promoted with SIGUSR1.
+sstart s3.log $S3 "$SURL"; WPID=$!; up "http://127.0.0.1:$S3"
+caught "http://127.0.0.1:$S3" "$SURL" && ok "a new standby of the promoted leader catches up ($(hf "$SURL" seq) events)" || bad "re-follow: $(curl -sS http://127.0.0.1:$S3/health)"
+kill -USR1 $WPID; sleep 0.5
+[ "$(hf "http://127.0.0.1:$S3" role)" = leader ] && grep -q PROMOTED s3.log.err && ok "SIGUSR1 promotes too (for someone with a shell on the machine)" || bad "SIGUSR1: $(curl -sS http://127.0.0.1:$S3/health)"
+kill -USR1 $WPID; sleep 0.5
+kill -0 $WPID 2>/dev/null && grep -q "already the leader" s3.log.err && ok "SIGUSR1 to a leader is refused, and the leader keeps running" || bad "SIGUSR1 to a leader: $(tail -2 s3.log.err)"
+kill $WPID $SBPID; wait $WPID $SBPID 2>/dev/null
+"$SRV" --deployment deployment.json --log sb.log --listen "127.0.0.1:$SP" --full-replay >/dev/null 2>sb2.err & SBPID=$!; up "$SURL"
+on "$SURL" state; [ "$(field "d['seq']")" = 15 ] && ok "the promoted standby's own log replays from genesis (--full-replay): every signature checks, 15 events" || bad "promoted log replay: $(cat sb2.err)"
+kill $SBPID; wait $SBPID 2>/dev/null
+unset CURL_CA_BUNDLE
+
 echo
 echo "E2E: $PASS passed, $FAIL failed  (workdir $W)"
 [ $FAIL -eq 0 ]

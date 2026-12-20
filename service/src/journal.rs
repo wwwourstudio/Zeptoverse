@@ -105,6 +105,86 @@ fn parse_header(first: &str, fp: &str) -> Result<Header, String> {
     Ok(header)
 }
 
+/// The sequence number a log line starts with (`{"seq":N,...`), without parsing the rest.
+fn line_seq(l: &[u8]) -> Option<u64> {
+    let rest = l.strip_prefix(b"{\"seq\":")?;
+    let end = rest.iter().position(|b| !b.is_ascii_digit())?;
+    std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+}
+
+/// The log lines of events `after + 1` up to `upto` (at most `limit` of them), verbatim, for a
+/// standby catching up: from the sealed segment holding `after + 1`, or else the active log. Only
+/// whole lines (ending in a newline) are returned. Fewer than asked for means "ask again from
+/// where this ends"; none, with `after < upto`, means those events are no longer on this machine
+/// (archived) or a rotation moved them meanwhile (asking again finds them).
+pub fn lines_after(path: &str, after: u64, upto: u64, limit: usize) -> Result<Vec<String>, String> {
+    use std::io::Read;
+    let want = after + 1;
+    if want > upto || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let file = segments(path)?.into_iter().find(|(a, b, _)| *a <= want && want <= *b).map(|s| s.2).unwrap_or_else(|| path.to_string());
+    let f = match File::open(&file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()), // renamed by a rotation just now
+        Err(e) => return Err(format!("{file}: {e}")),
+    };
+    let mut r = BufReader::new(f);
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    let mut header = true;
+    loop {
+        buf.clear();
+        // A line is never longer than an event (64 KiB request limit) plus its chain fields.
+        if (&mut r).take(1 << 20).read_until(b'\n', &mut buf).map_err(|e| format!("{file}: {e}"))? == 0 || !buf.ends_with(b"\n") {
+            break;
+        }
+        if std::mem::take(&mut header) {
+            continue;
+        }
+        let Some(seq) = line_seq(&buf) else { return Err(format!("{file}: a line without a sequence number — the log was altered")) };
+        if seq < want {
+            continue;
+        }
+        if out.is_empty() && seq != want {
+            return Ok(Vec::new()); // `want` isn't on this machine any more (archived)
+        }
+        if seq > upto || out.len() >= limit {
+            break;
+        }
+        buf.pop();
+        out.push(String::from_utf8(std::mem::take(&mut buf)).map_err(|_| format!("{file}: not UTF-8 — the log was altered"))?);
+    }
+    Ok(out)
+}
+
+/// Checks one log line received from another server (a standby's leader) against the chain as it
+/// stands here: it must be event `seq + 1`, continue `head`, and its hash must be the hash of its
+/// own event. Returns the event and its hash. This proves the line extends this log; whether the
+/// event is allowed (signatures, balances, holds) is the engine's to say when it is applied.
+pub fn check_line(text: &str, seq: u64, head: &str) -> Result<(Event<Sig>, String), String> {
+    let line: Line = serde_json::from_str(text).map_err(|e| format!("not a log line: {e}"))?;
+    let event = event_from_json(&line.event)?;
+    let ev_json = serde_json::to_string(&event_to_json(&event)).unwrap();
+    if line.seq != seq + 1 {
+        return Err(format!("expected event {} but got event {}", seq + 1, line.seq));
+    }
+    if line.prev != head {
+        return Err(format!("event {} doesn't continue this log (it follows {}, this log is at {head})", line.seq, line.prev));
+    }
+    if line.hash != link(head, &ev_json) {
+        return Err(format!("event {}'s hash doesn't match its content — altered in transit or at the source", line.seq));
+    }
+    Ok((event, line.hash))
+}
+
+/// The hash a log line carries, read without checking it (to compare a standby's head with the
+/// leader's line at the same position).
+pub fn line_hash(text: &str) -> Option<(u64, String)> {
+    let line: Line = serde_json::from_str(text).ok()?;
+    Some((line.seq, line.hash))
+}
+
 /// A (seq, hash) the log must still contain: kept outside the server (a monitor, a witness,
 /// a printout), it turns "the log was cut short" from silent into fatal.
 #[derive(Clone, Debug)]
