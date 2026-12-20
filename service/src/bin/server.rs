@@ -93,6 +93,26 @@ struct Args {
     /// (see the README). 0 (the default) never rotates.
     #[arg(long, default_value_t = 0)]
     rotate_every: u64,
+    /// Serve this server's log to standbys at GET /v1/log, to callers that present this token
+    /// (a file holding at least 32 random characters) as `Authorization: Bearer`. Without it,
+    /// the log isn't served.
+    #[arg(long)]
+    replication_token: Option<String>,
+    /// Run as a standby of the leader at this URL (https://, or http:// to localhost): copy its log
+    /// as it grows, checking the hash chain and re-applying every event through the proved step
+    /// function (every signature re-checked), serve reads, refuse writes, until promoted.
+    #[arg(long, requires = "follow_token")]
+    follow: Option<String>,
+    /// File holding the leader's --replication-token.
+    #[arg(long, requires = "follow")]
+    follow_token: Option<String>,
+    /// Extra root certificate (PEM) to trust for the leader, e.g. a private CA.
+    #[arg(long, requires = "follow")]
+    follow_ca: Option<String>,
+    /// Allow POST /v1/promote with this token (a file, as for --replication-token) to turn a
+    /// standby into the leader. SIGUSR1 to the process does the same. Fence the old leader first.
+    #[arg(long)]
+    admin_token: Option<String>,
 }
 
 /// The advisor running inside the server: it must see a transfer before anyone can settle it.
@@ -121,6 +141,9 @@ struct Node {
     auth: Arc<Ed25519Auth>,
     journal: Journal,
     advisor: Option<Advisor>,
+    /// The leader's URL while this server is a standby. Checked and cleared under the node lock,
+    /// so after a promotion no copied event can land, and before it no client event can.
+    standby: Option<String>,
 }
 
 /// What the advisor decided about one new transfer.
@@ -278,7 +301,12 @@ struct Commit {
     s: Mutex<CommitState>,
     cv: std::sync::Condvar,
     file: Mutex<std::fs::File>,
+    /// The durable sequence number, for standbys waiting on GET /v1/log.
+    durable_tx: tokio::sync::watch::Sender<u64>,
 }
+
+/// Recent durable log lines kept in memory, so standbys keeping up never read the disk.
+const RECENT_LINES: usize = 16384;
 
 struct CommitState {
     buf: String,
@@ -286,14 +314,18 @@ struct CommitState {
     /// Newest (seq, head) known to be on disk.
     durable: (u64, String),
     writing: bool,
+    /// The newest durable log lines (seq, line without its newline), oldest first.
+    recent: std::collections::VecDeque<(u64, String)>,
 }
 
 impl Commit {
     fn new(file: std::fs::File, seq: u64, head: String) -> Commit {
         Commit {
-            s: Mutex::new(CommitState { buf: String::new(), staged: (seq, head.clone()), durable: (seq, head), writing: false }),
+            s: Mutex::new(CommitState { buf: String::new(), staged: (seq, head.clone()), durable: (seq, head), writing: false,
+                                        recent: Default::default() }),
             cv: Default::default(),
             file: Mutex::new(file),
+            durable_tx: tokio::sync::watch::Sender::new(seq),
         }
     }
     fn push(&self, bytes: String, seq: u64, head: String) {
@@ -329,6 +361,14 @@ impl Commit {
                 std::process::exit(70);
             }
             st = self.s.lock().unwrap_or_else(|_| fatal("commit state"));
+            let n = buf.lines().count() as u64;
+            for (i, l) in buf.lines().enumerate() {
+                st.recent.push_back((upto.0 + 1 - n + i as u64, l.to_string()));
+            }
+            while st.recent.len() > RECENT_LINES {
+                st.recent.pop_front();
+            }
+            self.durable_tx.send_replace(upto.0);
             st.durable = upto;
             st.writing = false;
             self.cv.notify_all();
@@ -336,6 +376,22 @@ impl Commit {
     }
     fn durable(&self) -> (u64, String) {
         self.s.lock().unwrap_or_else(|_| fatal("commit state")).durable.clone()
+    }
+    /// Durable lines after `after` (at most `limit`) from memory, or None if memory doesn't
+    /// reach back that far. Returns the durable sequence number with them.
+    fn recent_after(&self, after: u64, limit: usize) -> (u64, Option<Vec<String>>) {
+        let st = self.s.lock().unwrap_or_else(|_| fatal("commit state"));
+        let d = st.durable.0;
+        if after >= d {
+            return (d, Some(Vec::new()));
+        }
+        match st.recent.front() {
+            Some((first, _)) if *first <= after + 1 => {
+                let skip = (after + 1 - first) as usize;
+                (d, Some(st.recent.iter().skip(skip).take(limit).map(|(_, l)| l.clone()).collect()))
+            }
+            _ => (d, None),
+        }
     }
 }
 
@@ -423,6 +479,26 @@ struct Shared {
     commit: Arc<Commit>,
     auth: Arc<Ed25519Auth>,
     cfg: Arc<zeptoverse::engine::Config>,
+    log_path: Arc<String>,
+    /// Hashes of the tokens (compared hash to hash: constant time, and the token isn't kept).
+    replication_token: Option<blake3::Hash>,
+    admin_token: Option<blake3::Hash>,
+    /// What the standby last heard from its leader.
+    follow: Arc<Mutex<FollowStatus>>,
+}
+
+#[derive(Default, Clone)]
+struct FollowStatus {
+    leader_seq: u64,
+    following: bool,
+    /// Stopped copying for good: something from the leader didn't verify.
+    stopped: bool,
+    error: Option<String>,
+}
+
+fn standby_refusal(leader: &str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "applied": false, "error": "this server is a standby: send events to the leader",
+                                                   "leader": leader }))).into_response()
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -439,6 +515,9 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             return err(StatusCode::BAD_REQUEST, "too many approvals");
         }
     }
+    if let Some(leader) = &lock(&node).standby {
+        return standby_refusal(leader); // early, before spending on signature checks
+    }
     let app = node.clone();
     // Signature checks and waiting for the disk are blocking work: keep them off the async workers.
     tokio::task::spawn_blocking(move || {
@@ -450,7 +529,10 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
         };
         let (seq, out, alert, snap) = {
             let mut n = lock(&app);
-            let Node { state, auth, journal, advisor } = &mut *n;
+            let Node { state, auth, journal, advisor, standby } = &mut *n;
+            if let Some(leader) = standby {
+                return standby_refusal(leader);
+            }
             // An open whose key already signs for another id is refused before the engine.
             if let Some(reason) = auth.precheck(&ev) {
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false, "reason": reason }))).into_response();
@@ -495,18 +577,7 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
             let before = journal.seq;
             let (bytes, seq, head) = journal.stage(&batch);
             app.commit.push(bytes, seq, head.clone());
-            // Crossed a rotation boundary: seal the log here. Still holding the node lock, so
-            // nothing else is staged meanwhile and the state matches `seq` exactly.
-            let rotate = app.rotate_every > 0 && seq / app.rotate_every > before / app.rotate_every;
-            // Crossed a snapshot boundary: copy the state now (it matches `seq` exactly), write it
-            // once those events are on disk, off the lock. One snapshot at a time. (A rotation
-            // writes its own snapshot.)
-            let snap = (!rotate && app.snap_every > 0 && seq / app.snap_every > before / app.snap_every
-                && !app.snap_busy.swap(true, std::sync::atomic::Ordering::AcqRel))
-                .then(|| (seq, head.clone(), state.clone()));
-            if rotate {
-                rotate_log(&app, journal, state, seq);
-            }
+            let snap = after_stage(&app, journal, state, before, seq, &head);
             let mut out = json!({ "applied": true, "seq": seq, "logHead": head });
             if matches!(ev, Event::Submit { .. }) {
                 out["id"] = json!(new_id.to_string());
@@ -524,15 +595,7 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
         };
         // Answer only once it's on disk; alerts likewise.
         app.commit.wait(seq);
-        if let Some((sq, hd, st)) = snap {
-            let (path, busy) = (app.snap_path.clone(), app.snap_busy.clone());
-            std::thread::spawn(move || {
-                if let Err(e) = zeptoverse::journal::Snapshot::write(&path, sq, &hd, &st) {
-                    eprintln!("zeptoverse: snapshot at {sq} failed ({e}); the log is unaffected");
-                }
-                busy.store(false, std::sync::atomic::Ordering::Release);
-            });
-        }
+        write_snap(&app, snap);
         if let Some(al) = &alert {
             if let Some(adv) = lock(&app).advisor.as_ref() {
                 raise(adv, al);
@@ -542,6 +605,35 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
     })
     .await
     .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))
+}
+
+type Snap = (u64, String, State<Sig>);
+
+/// After staging events `before + 1 ..= seq` (node lock held): seals the log if they crossed a
+/// rotation boundary; if they crossed a snapshot boundary, returns a copy of the state (it matches
+/// `seq` exactly) to write with `write_snap` once they're on disk, off the lock. One snapshot at a
+/// time; a rotation writes its own.
+fn after_stage(app: &Shared, journal: &mut Journal, state: &State<Sig>, before: u64, seq: u64, head: &str) -> Option<Snap> {
+    let rotate = app.rotate_every > 0 && seq / app.rotate_every > before / app.rotate_every;
+    let snap = (!rotate && app.snap_every > 0 && seq / app.snap_every > before / app.snap_every
+        && !app.snap_busy.swap(true, std::sync::atomic::Ordering::AcqRel))
+        .then(|| (seq, head.to_string(), state.clone()));
+    if rotate {
+        rotate_log(app, journal, state, seq);
+    }
+    snap
+}
+
+fn write_snap(app: &Shared, snap: Option<Snap>) {
+    if let Some((sq, hd, st)) = snap {
+        let (path, busy) = (app.snap_path.clone(), app.snap_busy.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = zeptoverse::journal::Snapshot::write(&path, sq, &hd, &st) {
+                eprintln!("zeptoverse: snapshot at {sq} failed ({e}); the log is unaffected");
+            }
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
 }
 
 /// Seals the log at `seq` (everything up to it staged, the node lock held by the caller) and
@@ -696,7 +788,323 @@ async fn health(AxState(node): AxState<Shared>) -> Json<Value> {
     // What is on disk, so a checkpoint taken from here always survives a crash.
     let (seq, head) = node.commit.durable();
     let fp = node.cfg.fingerprint;
-    Json(json!({ "ok": true, "seq": seq, "checkpoint": format!("{seq}:{head}"), "fingerprint": format!("{fp:032x}") }))
+    let mut v = json!({ "ok": true, "seq": seq, "checkpoint": format!("{seq}:{head}"), "fingerprint": format!("{fp:032x}"), "role": "leader" });
+    let standby = lock(&node).standby.clone();
+    if let Some(leader) = standby {
+        let f = node.follow.lock().unwrap_or_else(|_| fatal("follow status")).clone();
+        v["role"] = json!("standby");
+        v["leader"] = json!(leader);
+        v["following"] = json!(f.following);
+        v["leaderSeq"] = json!(f.leader_seq);
+        v["lag"] = json!(f.leader_seq.saturating_sub(seq));
+        if let Some(e) = f.error {
+            v["error"] = json!(e);
+        }
+        // A standby that stopped copying for good (its leader's log didn't verify) isn't healthy.
+        v["ok"] = json!(!f.stopped);
+    }
+    Json(v)
+}
+
+/* ---------- Standby replica ---------- */
+
+/// Most log lines in one GET /v1/log answer.
+const LOG_PAGE: usize = 1000;
+
+/// A token file's contents: at least 32 characters, whitespace around them ignored.
+fn read_token(path: &str) -> Result<String, String> {
+    let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?.trim().to_string();
+    if t.len() < 32 {
+        return Err(format!("{path}: a token needs at least 32 characters (e.g. openssl rand -hex 32)"));
+    }
+    Ok(t)
+}
+
+fn bearer_ok(h: &axum::http::HeaderMap, want: &blake3::Hash) -> bool {
+    h.get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| blake3::hash(t.trim().as_bytes()) == *want) // blake3::Hash compares in constant time
+}
+
+/// GET /v1/log?after=SEQ&limit=N&wait=SECS: the durable log lines after event SEQ, verbatim, one
+/// per line (NDJSON), with the durable sequence number in the `zv-durable` header. With `wait`, an
+/// answer that would be empty waits up to that many seconds (at most 30) for new events.
+async fn get_log(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap,
+                 axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let Some(tok) = &app.replication_token else {
+        return err(StatusCode::NOT_FOUND, "this server doesn't serve its log (start it with --replication-token)");
+    };
+    if !bearer_ok(&headers, tok) {
+        return err(StatusCode::UNAUTHORIZED, "the replication token is required");
+    }
+    let num = |k: &str, d: u64| q.get(k).map_or(Ok(d), |v| v.parse::<u64>().map_err(|_| format!("{k} must be a number")));
+    let (after, limit, wait) = match (num("after", 0), num("limit", LOG_PAGE as u64), num("wait", 0)) {
+        (Ok(a), Ok(l), Ok(w)) => (a, (l as usize).clamp(1, LOG_PAGE), w.min(30)),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    if wait > 0 {
+        let mut rx = app.commit.durable_tx.subscribe();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), rx.wait_for(|d| *d > after)).await;
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        let (durable, mem) = app.commit.recent_after(after, limit);
+        let lines = match mem {
+            Some(l) => l,
+            None => zeptoverse::journal::lines_after(&app.log_path, after, durable, limit)?,
+        };
+        Ok::<_, String>((durable, lines))
+    })
+    .await;
+    match read {
+        Ok(Ok((durable, lines))) => {
+            let mut body = lines.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            use axum::http::{header, HeaderName, HeaderValue};
+            ([(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson")),
+              (HeaderName::from_static("zv-durable"), HeaderValue::from(durable))], body).into_response()
+        }
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"),
+    }
+}
+
+/// If the newest event is a transfer the advisor never saw (a leader that died between writing a
+/// transfer and its advice can't happen, but a log written without an advisor can), assess it now,
+/// before anyone can settle it. Returns the advice to persist and the alert to raise after.
+fn hold_newest(n: &mut Node) -> Option<(Event<Sig>, Value)> {
+    let Node { state, auth, journal, advisor, .. } = n;
+    let adv = advisor.as_ref()?;
+    if !matches!(journal.last, Some(Event::Submit { .. })) {
+        return None;
+    }
+    let id = state.next_id.saturating_sub(1);
+    if !state.queue.contains(id) || state.advice.contains_key(&id) {
+        return None;
+    }
+    match assess(state, auth, adv, id) {
+        Verdict::Hold(ev, al) => Some((*ev, al)),
+        _ => None,
+    }
+}
+
+/// Turns this standby into the leader: no copied event lands after this, and client events are
+/// accepted from now on. The caller must have fenced the old leader (see the README).
+fn promote(app: &Shared) -> Result<Value, String> {
+    let (seq, leader, alert) = {
+        let mut n = lock(app);
+        let Some(leader) = n.standby.take() else { return Err("this server is already the leader".into()) };
+        let mut alert = None;
+        if let Some((ev, al)) = hold_newest(&mut n) {
+            let Node { state, journal, .. } = &mut *n;
+            let before = journal.seq;
+            let (bytes, seq, head) = journal.stage(std::slice::from_ref(&ev));
+            app.commit.push(bytes, seq, head.clone());
+            let snap = after_stage(app, journal, state, before, seq, &head);
+            drop(n);
+            app.commit.wait(seq);
+            write_snap(app, snap);
+            eprintln!("zeptoverse: advisor: held transfer {}, the newest event, on promotion", seq);
+            alert = Some(al);
+            n = lock(app);
+        }
+        (n.journal.seq, leader, alert)
+    };
+    app.commit.wait(seq);
+    if let Some(al) = &alert {
+        if let Some(adv) = lock(app).advisor.as_ref() {
+            raise(adv, al);
+        }
+    }
+    {
+        let mut f = app.follow.lock().unwrap_or_else(|_| fatal("follow status"));
+        f.following = false;
+    }
+    let (_, head) = app.commit.durable();
+    eprintln!("zeptoverse: PROMOTED: was a standby of {leader}; now the leader at event {seq} (checkpoint {seq}:{head})");
+    Ok(json!({ "promoted": true, "seq": seq, "checkpoint": format!("{seq}:{head}"), "was": leader }))
+}
+
+/// POST /v1/promote, with the admin token.
+async fn post_promote(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap) -> Response {
+    let Some(tok) = &app.admin_token else {
+        return err(StatusCode::NOT_FOUND, "promotion over HTTP is off (start with --admin-token); SIGUSR1 to the process promotes");
+    };
+    if !bearer_ok(&headers, tok) {
+        return err(StatusCode::UNAUTHORIZED, "the admin token is required");
+    }
+    match tokio::task::spawn_blocking(move || promote(&app)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err(StatusCode::CONFLICT, e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"),
+    }
+}
+
+/// Applies one log line copied from the leader: the chain must continue here, and the event must
+/// pass the proved step function with every signature checked, exactly as if a client had sent
+/// it. Returns its sequence number (and a snapshot to write once it's on disk), or None if this
+/// server was promoted meanwhile.
+fn apply_copied(app: &Shared, line: &str) -> Result<Option<(u64, Option<Snap>)>, String> {
+    let mut n = lock(app);
+    let Node { state, auth, journal, advisor, standby } = &mut *n;
+    if standby.is_none() {
+        return Ok(None);
+    }
+    let at = journal.seq + 1;
+    let (ev, _) = zeptoverse::journal::check_line(line, journal.seq, journal.head())?;
+    if let Some(reason) = auth.precheck(&ev) {
+        return Err(format!("event {at}: {reason}"));
+    }
+    let checks = zeptoverse::crypto::WithOpen::new(&**auth, &ev);
+    if !state.apply(&checks, &ev) {
+        return Err(format!("event {at} is refused by the proved rules here ({}): the leader accepted what it must not",
+                           state.explain(&checks, &ev)));
+    }
+    auth.record(&ev);
+    if let Some(adv) = advisor.as_mut() {
+        // The advisor's memory follows along, so a promoted standby advises as the leader would.
+        match &ev {
+            Event::Open { id, .. } => {
+                if let Some((_, k)) = checks.open.as_ref() {
+                    adv.addr.insert(*id, addr_of(k));
+                }
+            }
+            Event::Settle { .. } => {
+                if let Some((e, t)) = state.settled.front() {
+                    adv.history.record(e.payer, e.payee, e.amount, *t);
+                }
+            }
+            _ => {}
+        }
+    }
+    let before = journal.seq;
+    let (bytes, seq, head) = journal.stage(std::slice::from_ref(&ev));
+    app.commit.push(bytes, seq, head.clone());
+    journal.last = Some(ev);
+    Ok(Some((seq, after_stage(app, journal, state, before, seq, &head))))
+}
+
+/// The standby's loop: ask the leader for what follows this log (long-polling), check and apply
+/// it, fsync, repeat. A network problem is retried; anything that doesn't verify stops copying
+/// for good (this server keeps serving what it verified, and /health says why).
+fn follow(app: Shared, leader: String, agent: ureq::Agent, token: String) {
+    let set = |f: &dyn Fn(&mut FollowStatus)| f(&mut app.follow.lock().unwrap_or_else(|_| fatal("follow status")));
+    let still = || lock(&app).standby.is_some();
+    let stop = |why: String| {
+        eprintln!("zeptoverse: STANDBY STOPPED COPYING: {why}");
+        set(&|f| {
+            f.following = false;
+            f.stopped = true;
+            f.error = Some(why.clone());
+        });
+    };
+    let mut pause = 1u64;
+    let nap = |pause: &mut u64| {
+        std::thread::sleep(std::time::Duration::from_secs(*pause));
+        *pause = (*pause * 2).min(30);
+    };
+    // The leader must run this deployment (its log starts from this fingerprint).
+    let fp = format!("{:032x}", app.cfg.fingerprint);
+    loop {
+        if !still() {
+            return;
+        }
+        let r = agent.get(format!("{leader}/health")).call().map_err(|e| e.to_string())
+            .and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()))
+            .and_then(|b| serde_json::from_str::<Value>(&b).map_err(|e| e.to_string()));
+        match r {
+            Ok(v) if v["fingerprint"] == fp.as_str() => break,
+            Ok(v) => return stop(format!("the leader runs deployment {} but this is {fp}", v["fingerprint"])),
+            Err(e) => {
+                set(&|f| f.error = Some(format!("leader unreachable: {e}")));
+                nap(&mut pause);
+            }
+        }
+    }
+    eprintln!("zeptoverse: standby of {leader}: copying its log");
+    loop {
+        if !still() {
+            return;
+        }
+        let (seq, head) = app.commit.durable();
+        // Ask from one event back: the leader's copy of our newest event must match ours.
+        let url = format!("{leader}/v1/log?after={}&limit={LOG_PAGE}&wait=10", seq.saturating_sub(1));
+        let mut r = match agent.get(&url).header("authorization", format!("Bearer {token}")).call() {
+            Ok(r) => r,
+            Err(e) => {
+                set(&|f| { f.following = false; f.error = Some(format!("leader unreachable: {e}")); });
+                nap(&mut pause);
+                continue;
+            }
+        };
+        let code = r.status().as_u16();
+        if code != 200 {
+            let why = match code {
+                401 | 404 => format!("the leader refused its log (HTTP {code}): check --replication-token there and --follow-token here"),
+                _ => format!("the leader answered HTTP {code}"),
+            };
+            set(&|f| { f.following = false; f.error = Some(why.clone()); });
+            nap(&mut pause);
+            continue;
+        }
+        let Some(leader_seq) = r.headers().get("zv-durable").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) else {
+            set(&|f| f.error = Some("the leader's answer has no zv-durable header".into()));
+            nap(&mut pause);
+            continue;
+        };
+        let body = match r.body_mut().with_config().limit(256 << 20).read_to_string() {
+            Ok(b) => b,
+            Err(e) => {
+                set(&|f| f.error = Some(format!("reading the leader's log: {e}")));
+                nap(&mut pause);
+                continue;
+            }
+        };
+        if leader_seq < seq {
+            return stop(format!("this server is at event {seq} but the leader's log ends at {leader_seq}: the logs have diverged \
+                                 (was the leader restored from an old backup, or is this the old leader?)"));
+        }
+        let mut lines = body.lines();
+        if seq > 0 {
+            match lines.next().and_then(zeptoverse::journal::line_hash) {
+                Some((s, h)) if s == seq && h == head => {}
+                Some((s, h)) if s == seq => {
+                    return stop(format!("event {seq} is {head} here but {h} at the leader: the logs have diverged"));
+                }
+                _ => {
+                    set(&|f| f.error = Some(format!("the leader didn't send event {seq} (archived there, or moved by a rotation)")));
+                    nap(&mut pause);
+                    continue;
+                }
+            }
+        }
+        let mut last = None;
+        for l in lines {
+            match apply_copied(&app, l) {
+                Ok(Some((sq, snap))) => {
+                    last = Some(sq);
+                    if snap.is_some() {
+                        app.commit.wait(sq);
+                        write_snap(&app, snap);
+                    }
+                }
+                Ok(None) => break, // promoted
+                Err(e) => {
+                    if let Some(sq) = last {
+                        app.commit.wait(sq);
+                    }
+                    return stop(format!("{e}. Stopped at event {}, everything up to it verified", app.commit.durable().0));
+                }
+            }
+        }
+        if let Some(sq) = last {
+            app.commit.wait(sq);
+        }
+        pause = 1;
+        set(&|f| { f.leader_seq = leader_seq; f.following = true; f.error = None; });
+    }
 }
 
 /// Exactly the listed origins, only GET/POST, only the content-type header, no credentials:
@@ -805,17 +1213,23 @@ async fn main() {
                                dropped: Default::default() })
             }
         };
-        let mut node = Node { state, auth, journal, advisor };
+        let standby = match &a.follow {
+            Some(u) => {
+                zeptoverse::pqtls::check_url(u)?;
+                Some(u.trim_end_matches('/').to_string())
+            }
+            None => None,
+        };
+        let mut node = Node { state, auth, journal, advisor, standby };
         // A crash between writing a transfer and writing its advice can't happen (one write), but a
         // log whose newest event is a transfer never assessed (written by a server running without
-        // the advisor, or cut at that line) gets assessed now, before anyone can settle it.
-        let last_is_submit = matches!(node.journal.last, Some(Event::Submit { .. }));
-        if let (Some(adv), true) = (node.advisor.as_ref(), last_is_submit) {
-            let id = node.state.next_id.saturating_sub(1);
-            if node.state.queue.contains(id) && !node.state.advice.contains_key(&id) {
-                if let Verdict::Hold(ev, al) = assess(&mut node.state, &node.auth, adv, id) {
-                    node.journal.append(ev.as_ref()).map_err(|e| format!("could not persist advice: {e}"))?;
-                    eprintln!("zeptoverse: advisor: held transfer {id}, the log's newest event, on start");
+        // the advisor, or cut at that line) gets assessed now, before anyone can settle it. (A
+        // standby leaves that to its leader, and does it if promoted.)
+        if node.standby.is_none() {
+            if let Some((ev, al)) = hold_newest(&mut node) {
+                node.journal.append(&ev).map_err(|e| format!("could not persist advice: {e}"))?;
+                eprintln!("zeptoverse: advisor: held transfer {}, the log's newest event, on start", node.state.next_id.saturating_sub(1));
+                if let Some(adv) = node.advisor.as_ref() {
                     raise(adv, &al);
                 }
             }
@@ -838,10 +1252,48 @@ async fn main() {
         std::process::exit(1)
     });
     let commit = Arc::new(Commit::new(file, node.journal.seq, node.journal.head().to_string()));
+    let token = |p: &Option<String>| p.as_deref().map(read_token).transpose().unwrap_or_else(|e| {
+        eprintln!("zeptoverse: {e}");
+        std::process::exit(1)
+    });
+    let follow_with = a.follow.as_ref().map(|_| {
+        let agent = zeptoverse::pqtls::client(a.pq_only, a.follow_ca.as_deref()).unwrap_or_else(|e| {
+            eprintln!("zeptoverse: --follow: {e}");
+            std::process::exit(1)
+        });
+        (agent, token(&a.follow_token).unwrap_or_default())
+    });
+    let standby = node.standby.clone();
     let shared = Shared { snap_path: Arc::new(format!("{}.snap", a.log)), snap_every: a.snapshot_every,
-        snap_busy: Default::default(), rotate_every: a.rotate_every, auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()), node: Arc::new(Mutex::new(node)), commit };
+        snap_busy: Default::default(), rotate_every: a.rotate_every, auth: node.auth.clone(), cfg: Arc::new(node.state.cfg.clone()),
+        node: Arc::new(Mutex::new(node)), commit, log_path: Arc::new(a.log.clone()),
+        replication_token: token(&a.replication_token).map(|t| blake3::hash(t.as_bytes())),
+        admin_token: token(&a.admin_token).map(|t| blake3::hash(t.as_bytes())),
+        follow: Default::default() };
+    if let (Some(leader), Some((agent, tok))) = (standby, follow_with) {
+        let app = shared.clone();
+        std::thread::spawn(move || follow(app, leader, agent, tok));
+    }
+    // SIGUSR1 promotes: only someone with a shell on this machine can send it. Handled on every
+    // server, so one sent to the leader by mistake is refused instead of killing it.
+    {
+        let app = shared.clone();
+        tokio::spawn(async move {
+            let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()) else { return };
+            while sig.recv().await.is_some() {
+                let app = app.clone();
+                match tokio::task::spawn_blocking(move || promote(&app)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => eprintln!("zeptoverse: SIGUSR1: {e}"),
+                    Err(_) => eprintln!("zeptoverse: SIGUSR1: promotion failed"),
+                }
+            }
+        });
+    }
     let app = Router::new()
         .route("/v1/events", post(post_event))
+        .route("/v1/log", get(get_log))
+        .route("/v1/promote", post(post_promote))
         .route("/v1/state", get(get_state))
         .route("/v1/accounts/:id", get(get_account))
         .route("/v1/alerts", get(alerts))
@@ -854,8 +1306,8 @@ async fn main() {
             eprintln!("zeptoverse: TLS: {e}");
             std::process::exit(1);
         })),
-        _ if a.pq_only && a.alert_urls.is_empty() && a.alert_ntfy.is_none() && a.alert_pushover.is_none() => {
-            eprintln!("zeptoverse: --pq-only needs --tls-cert/--tls-key (or HTTPS alerts) to apply to");
+        _ if a.pq_only && a.alert_urls.is_empty() && a.alert_ntfy.is_none() && a.alert_pushover.is_none() && a.follow.is_none() => {
+            eprintln!("zeptoverse: --pq-only needs --tls-cert/--tls-key (or HTTPS alerts, or --follow) to apply to");
             std::process::exit(1);
         }
         _ => None,

@@ -83,8 +83,17 @@ jobs:
         run: |
           node gpu/test/make-vectors.mjs /tmp/v
           for f in service/tests/gpu-vectors/*.zvm; do cmp "$f" "/tmp/v/$(basename "$f")"; done
+      # A pinned Chrome for Testing, checked by hash, rather than whatever Chrome the runner image
+      # ships: the image's Chrome changed under us once and stopped offering a WebGPU adapter.
+      - name: Chrome for Testing (pinned)
+        run: |
+          curl -sSfL -o /tmp/chrome.zip https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-linux64.zip
+          echo "59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e  /tmp/chrome.zip" | sha256sum -c -
+          unzip -q /tmp/chrome.zip -d /tmp/cft && /tmp/cft/chrome-linux64/chrome --version
       - name: WGSL kernel on a real WebGPU device (headless Chrome), bit-for-bit with the CPU
         run: node gpu/test/run-browser.mjs
+        env:
+          CHROME: /tmp/cft/chrome-linux64/chrome
 
   sdk:
     needs: service

@@ -318,9 +318,45 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
   missing, renamed or reordered segment is refused on any replay that reads it. Checkpoints in
   archived segments can't be re-checked from a snapshot start (the server says so); the one at
   the rotation point and every later one are.
+- **Run a standby.** A second server copies the leader's log as it grows and can take over:
+  ```
+  openssl rand -hex 32 > repl.token; openssl rand -hex 32 > admin.token   # one copy on each machine
+  zeptoverse ... --tls-cert cert.pem --tls-key key.pem --replication-token repl.token     # leader
+  zeptoverse --deployment deployment.json --log standby.log --follow https://leader:8443 \
+             --follow-token repl.token --pq-only --admin-token admin.token                # standby
+  ```
+  The standby long-polls `GET /v1/log` (lines after a given event, verbatim, with the durable
+  position in `zv-durable`) over the same post-quantum HTTPS; `--pq-only` makes that link refuse
+  anything but X25519MLKEM768, and `--follow-ca` trusts a private CA. Each line must continue the
+  standby's own hash chain (its newest event is compared with the leader's at the same position),
+  and then its event is re-applied through the proved step function with every signature checked,
+  exactly as if a client had sent it. Only then is it written to the standby's own log and fsync'd.
+  The standby keeps its own snapshots and rotations, serves every read, refuses events with 503
+  (naming the leader), and starts from an empty log (it copies from genesis, from the leader's
+  sealed segments and its live log) or from a copy of the leader's `LOG.base.snap` and `LOG`.
+  `/health` on it shows `role`, `leader`, `following`, `leaderSeq` and `lag`. A leader whose log
+  doesn't verify (an edited or reordered line, an event the rules refuse, a different deployment,
+  a history that forked from the standby's) stops the copying for good: the standby keeps what
+  verified, keeps serving reads, and `/health` says `ok: false` and why. Network trouble is retried.
+  The token lets its holder read the whole history with its signatures, so guard it like the log;
+  a server without `--replication-token` doesn't serve its log at all. A standby given
+  `--replication-token` serves its own log to a standby of its own.
+- **Replication is asynchronous.** The leader answers once an event is on *its* disk; the standby
+  copies it a moment later (`lag`). If the leader's machine is lost, events it acknowledged that
+  hadn't reached the standby aren't in the standby's history. Compare the standby's `seq` with the
+  newest checkpoint you kept off the leader before promoting: anything between was acknowledged
+  but not copied, and is only on the old leader's disk.
+- **Promote on command.** `POST /v1/promote` with `Authorization: Bearer <admin token>` (only on a
+  server started with `--admin-token`), or `kill -USR1` on the standby's machine. From then on no
+  copied event lands and client events are accepted; if the advisor runs there and the newest
+  event is a transfer it never assessed, it's assessed first. **Fence the old leader before you
+  promote** (stop it, and take it out of the load balancer): the server can't see that another
+  copy is still taking events, and two leaders make two histories. Restart a promoted server
+  without `--follow`. An old leader that took events the new one never got refuses to follow it
+  ("the logs have diverged") rather than silently fork; rejoin it as a standby from an empty log.
 - **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
   higher nonce is refused, and is re-signed.
-- **Not yet built:** replication to a standby; a dashboard; post-quantum
+- **Not yet built:** automatic failover and synchronous replication (see above); a dashboard; post-quantum
   *signatures* (ML-DSA keys; today's keys are Ed25519, secp256k1 and P-256).
 
 ## Scale and performance
@@ -361,9 +397,12 @@ What changed:
   replay, every sealed segment too. Streaming them isn't built yet.
 - **Crash-tested.** `scripts/load.sh` kills the server with SIGKILL under load and checks that
   every acknowledged event is in the log after restart, also with `--rotate-every 5000` (kills at
-  random points between rotations, and a full replay over every segment agrees).
+  random points between rotations, and a full replay over every segment agrees). A standby killed
+  three times while copying a leader under load ends with the leader's exact chain, and its own log
+  replays to it from genesis.
 
-**Limits that remain:** one writer (no replication yet); accounts are fixed at genesis; the
+**Limits that remain:** one writer at a time (a standby copies it asynchronously and takes over
+only when told to); accounts are fixed at genesis; the
 global velocity hold means everyone's transfers wait longer when total flow is high, by design,
 which at very large scale costs honest users time.
 
