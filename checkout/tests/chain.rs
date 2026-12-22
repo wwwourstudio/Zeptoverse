@@ -3,13 +3,13 @@
 //! Needs the local chain tool: `npm ci --prefix contracts`, then
 //! `cargo test --release --features chain --test chain`. The contract is compiled from Coinbase's
 //! source (`contracts/build.mjs`); the dollar is our own test token.
+mod common;
 use checkout::chain::*;
 use checkout::escrow::{fee_of, Escrow, EscrowError, ModelEscrow, PaymentId, PaymentInfo};
 use checkout::*;
+use common::*;
 use k256::ecdsa::SigningKey;
 use serde_json::json;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use zeptoverse::webauthn::{sign_for_test, Assertion, Passkey};
 
@@ -17,32 +17,6 @@ const DAY: u64 = 86_400;
 const DOLLAR: u64 = 1_000_000;
 const SHOP: Addr = Addr::test(0x20);
 const FEES: Addr = Addr::test(0x02);
-
-struct Anvil(Child, String);
-impl Drop for Anvil {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn anvil() -> Anvil {
-    let bin = std::env::var("ANVIL").unwrap_or_else(|_| {
-        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
-        let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
-        format!("{}/contracts/node_modules/@foundry-rs/anvil-{os}-{arch}/bin/anvil", env!("CARGO_MANIFEST_DIR"))
-    });
-    let mut child = Command::new(&bin)
-        .args(["--port", "0", "--accounts", "1", "--hardfork", "cancun"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("{bin}: {e}. Run `npm ci --prefix contracts` first."));
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let at = lines.by_ref().map_while(Result::ok).find_map(|l| l.strip_prefix("Listening on ").map(str::to_string)).expect("anvil started");
-    // Keep reading, so anvil never blocks on a full pipe.
-    std::thread::spawn(move || lines.for_each(drop));
-    Anvil(child, format!("http://{at}"))
-}
 
 fn key(n: u8) -> SigningKey {
     SigningKey::from_slice(&[n; 32]).unwrap()
@@ -70,15 +44,10 @@ fn world() -> World {
     for k in [&operator, &buyer, &key(66)] {
         rpc.call("anvil_setBalance", json!([address_of(k).to_string(), "0x56bc75e2d63100000"])).unwrap();
     }
-    let built: serde_json::Value = serde_json::from_str(include_str!("../contracts/contracts.json")).unwrap();
-    let code = |n: &str| hex::decode(built["contracts"][n]["bytecode"].as_str().unwrap()).unwrap();
     let w = Wallet::new(operator.clone(), LOCAL);
-    let escrow = w.deploy(&rpc, &code("AuthCaptureEscrow")).unwrap();
-    let args = [word_addr(escrow), word_addr(Addr([0xca; 20]))].concat();
-    let collector = w.deploy(&rpc, &[code("ERC3009PaymentCollector"), args].concat()).unwrap();
-    let token = w.deploy(&rpc, &code("TestUsd")).unwrap();
+    let (contracts, token) = deploy(&rpc, &w);
     w.transact(&rpc, token, &call_data("mint(address,uint256)", &[word_addr(address_of(&buyer)), word(10_000 * DOLLAR)])).unwrap();
-    let esc = ChainEscrow::connect(&node.1, operator.clone(), Contracts { escrow, collector }).unwrap();
+    let esc = ChainEscrow::connect(&node.1, operator.clone(), contracts).unwrap();
     let mut svc = Service::new(Config::default_for(address_of(&operator), FEES, token, DOLLAR, [9; 32]));
     let pk = Passkey { key: *passkey_key().verifying_key(), rp_id: "pay.example".into(), origins: vec!["https://pay.example".into()] };
     svc.add_buyer(address_of(&buyer), pk, None).unwrap();
