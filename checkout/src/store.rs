@@ -77,6 +77,19 @@ pub(crate) enum Event {
     Expired { id: u64 },
     Released { id: u64, how: How, now: u64 },
     Cancelled { id: u64, reason: CancelReason },
+    /// The service was working at this time.
+    Alive { now: u64 },
+    /// The service is back after a stop: buyers get back the time they couldn't cancel in.
+    Back { now: u64 },
+}
+
+impl Event {
+    pub(crate) fn time(&self) -> Option<u64> {
+        match self {
+            Event::Quote { now, .. } | Event::Open { now, .. } | Event::Cancel { now, .. } | Event::Released { now, .. } | Event::Alive { now } | Event::Back { now } => Some(*now),
+            Event::Buyer { .. } | Event::Merchant { .. } | Event::Unopened { .. } | Event::Expired { .. } | Event::Cancelled { .. } => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

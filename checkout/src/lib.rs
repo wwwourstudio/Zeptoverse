@@ -48,6 +48,16 @@ type N = u128;
 const TAG_CANCEL: N = 0x6368_6563_6b6f_7574_0001;
 const TAG_RELEASE: N = 0x6368_6563_6b6f_7574_0002;
 const DAY: u64 = 86_400;
+const HOUR: u64 = 3_600;
+
+/// A running service writes down that it's alive about this often, so an outage can be measured.
+const ALIVE_EVERY: u64 = 300;
+/// Shorter stops than this don't lengthen a hold that is still running.
+const OUTAGE: u64 = 2 * ALIVE_EVERY;
+/// The least time a buyer gets when the hold ended during the outage.
+const LEAST_BACK: u64 = HOUR;
+/// Kept free before the escrow expires, so the shop can still be paid.
+const TO_PAY: u64 = HOUR;
 
 /// Starting defaults from the plan; amounts in the token's smallest unit, times in seconds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,6 +166,11 @@ pub struct Order {
     pub status: Status,
     /// No hold applied when it was opened.
     pub instant: bool,
+    /// When the escrow stops paying out.
+    pub expires: u64,
+    /// Added to the hold after an outage. Not part of what the buyer signs, so a cancel signed
+    /// before or during the outage still counts.
+    pub extra: u64,
 }
 
 impl Order {
@@ -164,6 +179,11 @@ impl Order {
             Status::Held { until, .. } => until,
             _ => 0,
         }
+    }
+    /// The last moment a held order can be cancelled: the end of its hold, plus any time given back
+    /// after an outage. 0 if it isn't held.
+    pub fn deadline(&self) -> u64 {
+        self.until().saturating_add(self.extra)
     }
     /// Everything about the order, the escrow's own payment id included, so a signature fits only
     /// this order on this chain and contract.
@@ -251,6 +271,10 @@ pub struct Service {
     failed: Option<String>,
     /// Quotes from before a restart that may have been paid without us recording it.
     unsure: BTreeSet<[u8; 32]>,
+    /// The latest time in the log: when the service was last known to be working.
+    seen: u64,
+    /// Reopened, and hasn't yet been told what time it is now.
+    waking: bool,
 }
 
 impl Service {
@@ -267,6 +291,8 @@ impl Service {
             store: None,
             failed: None,
             unsure: BTreeSet::new(),
+            seen: 0,
+            waking: false,
         }
     }
 
@@ -297,6 +323,7 @@ impl Service {
             }
         }
         s.store = Some(store);
+        s.waking = true;
         Ok(s)
     }
 
@@ -308,6 +335,44 @@ impl Service {
     /// The hash of the log's last line. Kept elsewhere, it shows later whether the log was cut short.
     pub fn log_head(&self) -> Option<&str> {
         self.store.as_ref().map(Log::head)
+    }
+
+    /// Every call that knows the time starts here. The first one after a restart gives buyers back
+    /// the time they couldn't cancel in.
+    fn wake(&mut self, now: u64) -> Result<(), Error> {
+        self.ready()?;
+        if self.waking {
+            self.commit(Event::Back { now })?;
+            self.waking = false;
+        }
+        Ok(())
+    }
+
+    /// The service was down from `seen` to `now`. Each hold a buyer could have cancelled in that
+    /// time gets the lost part back.
+    fn apply_back(&mut self, now: u64) {
+        let (seen, mut given) = (self.seen, Vec::new());
+        for o in &mut self.orders {
+            let Status::Held { until, .. } = o.status else { continue };
+            let end = o.deadline();
+            let ended = end < now;
+            if o.instant || end < seen || (!ended && now.saturating_sub(seen) < OUTAGE) {
+                continue;
+            }
+            // As much time left as when the service stopped.
+            let mut new = now + (end - seen);
+            if ended {
+                new = new.max(now + LEAST_BACK);
+            }
+            new = new.min(o.expires.saturating_sub(TO_PAY));
+            if new > end {
+                o.extra = new - until;
+                given.push((o.id, new));
+            }
+        }
+        for (id, new) in given {
+            self.log(format!("order {id}: more time to cancel after an outage, until {new}"));
+        }
     }
 
     fn ready(&self) -> Result<(), Error> {
@@ -329,6 +394,8 @@ impl Service {
     /// step and the state, so repeating the log gives the same state.
     fn apply(&mut self, ev: &Event) -> Result<(), Error> {
         match ev {
+            Event::Alive { .. } => {}
+            Event::Back { now } => self.apply_back(*now),
             Event::Buyer { addr, passkey, guardian } => {
                 if self.buyers.contains_key(addr) {
                     return Err(Error::AlreadyRegistered);
@@ -356,7 +423,7 @@ impl Service {
             Event::Open { salt, payment, now } => self.apply_open(salt, *payment, *now)?,
             Event::Cancel { id, by, sig, now } => {
                 let o = self.held(*id)?;
-                if *now > o.until() {
+                if *now > o.deadline() {
                     return Err(Error::PastDeadline);
                 }
                 let b = self.buyers.get(&o.buyer).ok_or(Error::UnknownBuyer)?;
@@ -377,7 +444,7 @@ impl Service {
                 let o = self.orders.get(*id as usize).ok_or(Error::UnknownOrder)?;
                 let fits = match (how, o.status) {
                     (How::Instant, Status::Held { .. }) => o.instant,
-                    (How::HoldEnded, Status::Held { until, .. }) => *now > until,
+                    (How::HoldEnded, Status::Held { .. }) => *now > o.deadline(),
                     (How::Confirmed(_), Status::Held { .. }) => true,
                     (How::FoundLate, Status::Held { .. } | Status::Cancelling(_)) => true,
                     _ => false,
@@ -407,6 +474,7 @@ impl Service {
                 self.log(format!("order {id}: {why}, refunded to buyer"));
             }
         }
+        self.seen = self.seen.max(ev.time().unwrap_or(0));
         Ok(())
     }
 
@@ -453,6 +521,7 @@ impl Service {
 
     /// The terms the checkout page asks the buyer's wallet to sign.
     pub fn quote(&mut self, buyer: Addr, merchant: Addr, amount: u64, now: u64) -> Result<PaymentInfo, Error> {
+        self.wake(now)?;
         let salt = self.salt(self.next_salt);
         self.commit(Event::Quote { buyer, merchant, amount, now })?;
         self.quotes.get(&salt).map(|q| q.info.clone()).ok_or(Error::NotQuoted)
@@ -491,7 +560,7 @@ impl Service {
 
     /// The buyer has paid into escrow: decide now, by trust level, whether to release or hold.
     pub fn open<E: Escrow>(&mut self, esc: &mut E, payment: PaymentId, now: u64) -> Result<u64, Error> {
-        self.ready()?;
+        self.wake(now)?;
         let state = esc.payment(payment).map_err(Error::Escrow)?.ok_or(Error::UnknownPayment)?;
         let (info, held) = (state.info, state.held);
         if self.opened.contains(&payment) {
@@ -522,6 +591,7 @@ impl Service {
         if now.saturating_add(longest) >= q.info.authorization_expiry {
             return Err(Error::TooLate);
         }
+        let expires = q.info.authorization_expiry;
         let (buyer_addr, merchant, amount) = (q.info.payer, q.info.receiver, q.info.max_amount);
         let b = self.buyers.get_mut(&buyer_addr).ok_or(Error::UnknownBuyer)?;
         let m = self.merchants.get_mut(&merchant).ok_or(Error::UnknownMerchant)?;
@@ -565,7 +635,7 @@ impl Service {
             Some((reason, len)) => Status::Held { until: now + len, reason },
             None => Status::Held { until: now, reason: HoldReason::FirstOrder },
         };
-        self.orders.push(Order { id, payment, buyer: buyer_addr, merchant, amount, status, instant: hold.is_none() });
+        self.orders.push(Order { id, payment, buyer: buyer_addr, merchant, amount, status, instant: hold.is_none(), expires, extra: 0 });
         match hold {
             Some((reason, len)) => {
                 let why = match reason {
@@ -669,6 +739,7 @@ impl Service {
     pub fn cancel<E: Escrow>(&mut self, esc: &mut E, id: u64, by: Canceller, sig: &Assertion, now: u64) -> Result<(), Error> {
         // Accepted and on disk first, so neither a network failure nor a crash can turn a cancel
         // into a release.
+        self.wake(now)?;
         self.commit(Event::Cancel { id, by, sig: sig.into(), now })?;
         let Status::Cancelling(reason) = self.orders[id as usize].status else { return Ok(()) };
         self.finish_cancel(esc, id, reason)
@@ -682,7 +753,7 @@ impl Service {
 
     /// The buyer confirms delivery: release a held order early. Only the buyer, never a guardian.
     pub fn release_early<E: Escrow>(&mut self, esc: &mut E, id: u64, sig: &Assertion, now: u64) -> Result<(), Error> {
-        self.ready()?;
+        self.wake(now)?;
         self.check_release(id, sig)?;
         // An earlier try may have gone through without an answer.
         if self.catch_up(esc, id, now)? {
@@ -696,8 +767,18 @@ impl Service {
     /// orders that changed or, after a restart, were picked up. If the log can't be written it
     /// does nothing: check `storage_error`.
     pub fn tick<E: Escrow>(&mut self, esc: &mut E, now: u64) -> Vec<u64> {
-        let due = |s: Status| matches!(s, Status::Held { until, .. } if now > until) || matches!(s, Status::Cancelling(_));
-        let todo: Vec<(u64, Status)> = self.orders.iter().filter(|o| due(o.status)).map(|o| (o.id, o.status)).collect();
+        if self.wake(now).is_err() {
+            return Vec::new();
+        }
+        let quiet = now >= self.seen.saturating_add(ALIVE_EVERY);
+        if self.store.is_some() && quiet && self.commit(Event::Alive { now }).is_err() {
+            return Vec::new();
+        }
+        let due = |o: &Order| match o.status {
+            Status::Held { .. } => now > o.deadline(),
+            s => matches!(s, Status::Cancelling(_)),
+        };
+        let todo: Vec<(u64, Status)> = self.orders.iter().filter(|o| due(o)).map(|o| (o.id, o.status)).collect();
         for &(id, status) in &todo {
             if self.failed.is_some() {
                 break;

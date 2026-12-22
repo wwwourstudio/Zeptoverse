@@ -260,11 +260,11 @@ fn killed_mid_payment_on_the_real_contract() {
         child.wait().unwrap();
     }
     let mut svc = Service::reopen(log, &mut w.esc).unwrap();
-    w.go_to(w.now() + 60);
-    for _ in 0..2 {
+    // Holds that ended while it was dead get up to an hour more, so go past that.
+    for _ in 0..3 {
         let now = w.now();
         svc.tick(&mut w.esc, now);
-        w.go_to(w.now() + 60);
+        w.go_to(w.now() + 7_200);
     }
     let (mut paid, mut back) = (0, 0);
     for o in svc.orders() {

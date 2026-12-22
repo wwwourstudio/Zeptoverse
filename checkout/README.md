@@ -41,6 +41,11 @@ from it. (`Service::new` keeps everything in memory, for tests and demos.)
   line that was changed, removed or moved, naming its number.
 - The next `tick`s ask the escrow about anything unfinished. Money that arrived just before the crash
   becomes an order, or goes back to the buyer if it's too late to open one.
+- Buyers get back the time they couldn't cancel in: after an outage they have as long left as when it
+  began, and at least an hour if the hold ended during it. A cancel signed before or during
+  the outage still works. The extra time stops an hour before the escrow expires. Stops under 10
+  minutes don't lengthen a hold that is still running. For this, a running service writes a line to
+  the log about every 5 minutes.
 - If the disk fails, the service stops acting until it's reopened. Watch `storage_error()`.
 
 ## Run it
@@ -70,7 +75,7 @@ released, and checks the balances. Its header says what it needs.
 
 - `tests/rules.rs`: 25 tests, covering the rules above, network failures and the model escrow's
   guarantees.
-- `tests/restart.rs`: 14 tests. One kills the service before and after each of the 12 escrow calls in
+- `tests/restart.rs`: 24 tests. One kills the service before and after each of the 12 escrow calls in
   a run of purchases, with and without a half-written line (48 crashes), restarts it, and checks every
   cent and receipt. One more, in `src/lib.rs`, makes the disk fail.
 - `tests/chain.rs`: 8 tests on Coinbase's `AuthCaptureEscrow`, compiled from its source. They cover
@@ -88,7 +93,7 @@ released, and checks the balances. Its header says what it needs.
   each one, every cent is accounted for and nothing has reached the attacker.
 - Ten checks broken on purpose (passkeys, fee cap, who may capture, quoted terms, hold end, both
   expiry checks, familiarity, daily limit) each made a test fail.
-- Nine more in the chain adapter and the outage handling, the same way, and 15 in the restart code.
+- Nine more in the chain adapter and the outage handling, the same way, and 27 in the restart code.
 
 ## The public test run
 
@@ -115,8 +120,9 @@ USDC. All four transactions succeeded and used about 0.0000032 test ETH in fees.
   money anywhere else: the buyer's signed terms fix the shop, the fee cap and the expiry.
 - Deposits are numbers the operator enters. Nothing checks they exist, and paying refunds out of
   them isn't built.
-- Holds keep running while the service is down. If a hold ends during an outage, the shop is paid at
-  the next start, even if the buyer tried to cancel meanwhile and couldn't.
+- If the service comes back less than an hour before an escrow expires, there is no room for extra
+  time: the shop is paid at once. After it expires, the buyer is refunded. Extra time only covers this
+  service being stopped, not the network or the buyer's phone being down.
 - The log is one file on one machine: losing the disk loses it, and buyers then take their money back
   after 8 days. Someone who can edit the file can cut off its end or change what no passkey signs, such
   as deposits; `log_head()`, kept elsewhere, shows if the end was cut off. `kill -9` was tested, a power

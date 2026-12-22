@@ -262,13 +262,180 @@ fn quotes_nobody_paid_are_forgotten_so_restarts_stay_quick() {
     assert_eq!(esc.calls.get(), before, "nothing left to ask about");
 }
 
+/// A $50 first order at time 0, held 7 days, with the service last seen working at `last`.
+fn held_then_down(log: &Log, esc: &mut Chain, last: u64) -> Service {
+    let mut s = start(log);
+    buy(&mut s, esc, SHOP, 5_000, 0);
+    s.tick(esc, last);
+    restart(s, log, esc)
+}
+
+#[test]
+fn a_hold_that_ended_during_an_outage_can_still_be_cancelled() {
+    for tick_first in [false, true] {
+        let (log, mut esc) = (Log::new("grace"), Chain::new());
+        let mut s = held_then_down(&log, &mut esc, 7 * DAY - 12 * HOUR);
+        // Signed while the service was down; the buyer's app sends it again once we're back.
+        let sig = sign(1, &s.order(0).unwrap().cancel_message());
+        let back = 7 * DAY + 6 * HOUR;
+        if tick_first {
+            assert!(s.tick(&mut esc, back).is_empty());
+        }
+        s.cancel(&mut esc, 0, Canceller::Buyer, &sig, back + 60).unwrap();
+        assert_eq!((esc.model.balance(BUYER), esc.model.balance(SHOP)), (START, 0));
+    }
+}
+
+#[test]
+fn after_an_outage_the_buyer_gets_the_lost_time_back_and_then_the_shop_is_paid() {
+    let (log, mut esc) = (Log::new("lost"), Chain::new());
+    // The last 12 hours of the hold were lost.
+    let mut s = held_then_down(&log, &mut esc, 7 * DAY - 12 * HOUR);
+    let back = 7 * DAY + 6 * HOUR;
+    s.tick(&mut esc, back);
+    assert_eq!(s.order(0).unwrap().deadline(), back + 12 * HOUR);
+    assert!(s.receipts().last().unwrap().event.contains("more time to cancel"));
+    // Another restart keeps the extra time and doesn't add to it.
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, back + 60);
+    assert_eq!(s.order(0).unwrap().deadline(), back + 12 * HOUR);
+    s.tick(&mut esc, back + 12 * HOUR);
+    assert_eq!(esc.model.balance(SHOP), 0, "not before the extra time ends");
+    let sig = sign(1, &s.order(0).unwrap().cancel_message());
+    assert_eq!(s.cancel(&mut esc, 0, Canceller::Buyer, &sig, back + 12 * HOUR + 1), Err(Error::PastDeadline));
+    s.tick(&mut esc, back + 12 * HOUR + 1);
+    assert_eq!(esc.model.balance(SHOP), net(5_000));
+}
+
+#[test]
+fn a_hold_still_running_after_an_outage_gets_longer_by_the_time_lost() {
+    let (log, mut esc) = (Log::new("running"), Chain::new());
+    let mut s = held_then_down(&log, &mut esc, DAY);
+    s.tick(&mut esc, DAY + 10 * HOUR);
+    assert_eq!(s.order(0).unwrap().deadline(), 7 * DAY + 10 * HOUR);
+    // A second outage, of three days: the extra time stops an hour before the escrow expires (day 8).
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, 5 * DAY);
+    assert_eq!(s.order(0).unwrap().deadline(), 8 * DAY - HOUR);
+    s.tick(&mut esc, 8 * DAY - HOUR + 1);
+    assert_eq!(esc.model.balance(SHOP), net(5_000), "the shop can still be paid");
+}
+
+#[test]
+fn after_a_long_outage_the_buyer_has_as_long_left_as_when_it_began() {
+    let (log, mut esc) = (Log::new("long"), Chain::new());
+    let mut s = start(&log);
+    buy(&mut s, &mut esc, SHOP, 5_000, 0);
+    s.tick(&mut esc, 7 * DAY + 1);
+    let big = buy(&mut s, &mut esc, SHOP, 60_000, 8 * DAY); // held until day 9
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, 12 * DAY);
+    assert_eq!(s.order(big).unwrap().deadline(), 13 * DAY);
+}
+
+#[test]
+fn a_quick_restart_delays_nobody_unless_the_hold_ended_meanwhile() {
+    let (log, mut esc) = (Log::new("quick"), Chain::new());
+    let mut s = held_then_down(&log, &mut esc, 5 * DAY);
+    s.tick(&mut esc, 5 * DAY + 60);
+    assert_eq!(s.order(0).unwrap().deadline(), 7 * DAY);
+    s.tick(&mut esc, 7 * DAY - 30);
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, 7 * DAY + 30);
+    assert_eq!(s.order(0).unwrap().deadline(), 7 * DAY + 30 + HOUR, "an hour at least");
+}
+
+#[test]
+fn a_quiet_service_that_is_running_is_not_an_outage() {
+    let (log, mut esc) = (Log::new("quiet"), Chain::new());
+    let mut s = start(&log);
+    buy(&mut s, &mut esc, SHOP, 5_000, 0);
+    let lines = log.text().lines().count();
+    for t in 0..1_200 {
+        s.tick(&mut esc, t); // twice a second or every second, it's a line every few minutes
+    }
+    assert!((1..=4).contains(&(log.text().lines().count() - lines)), "{}", log.text());
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, 1_260);
+    assert_eq!(s.order(0).unwrap().deadline(), 7 * DAY);
+}
+
+#[test]
+fn orders_with_nothing_left_to_cancel_are_not_delayed() {
+    let (log, mut esc) = (Log::new("nothing"), Chain::new());
+    let mut s = start(&log);
+    let held = buy(&mut s, &mut esc, SHOP, 5_000, 0);
+    let paid = pay(&mut s, &mut esc, SHOP2, 4_000, 7 * DAY + 1);
+    s.open(&mut Unanswered(&mut esc), paid, 7 * DAY + 1).unwrap(); // instant, but not confirmed
+    esc.down = true;
+    s.tick(&mut esc, 7 * DAY + 600); // the hold ended while we were up; the network was down
+    esc.down = false;
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, 7 * DAY + 12 * HOUR);
+    assert_eq!((status(&s, held), status(&s, 1)), (Status::Released, Status::Released));
+}
+
+#[test]
+fn an_instant_order_unfinished_at_the_crash_is_paid_at_once_after_it() {
+    let (log, mut esc) = (Log::new("instant"), Chain::new());
+    let mut s = start(&log);
+    let paid = pay(&mut s, &mut esc, SHOP2, 4_000, 0);
+    s.open(&mut Unanswered(&mut esc), paid, 0).unwrap();
+    let mut s = restart(s, &log, &mut esc);
+    s.tick(&mut esc, 12 * HOUR);
+    assert_eq!(status(&s, 0), Status::Released);
+}
+
+#[test]
+fn a_forged_line_cannot_pay_the_shop_during_the_extra_time() {
+    let (log, mut esc) = (Log::new("forged-extra"), Chain::new());
+    let mut s = held_then_down(&log, &mut esc, 7 * DAY - 12 * HOUR);
+    s.tick(&mut esc, 7 * DAY + 6 * HOUR); // cancellable until day 7, 18:00
+    drop(s);
+    let bodies: Vec<String> = log.text().lines().map(|l| l.split_once(' ').unwrap().1.to_string()).collect();
+    for (at, ok) in [(7 * DAY + 18 * HOUR, false), (7 * DAY + 18 * HOUR + 1, true)] {
+        let mut b = bodies.clone();
+        b.push(format!(r#"{{"ev":"Released","id":0,"how":"HoldEnded","now":{at}}}"#));
+        std::fs::write(&log.0, store::chained(&b)).unwrap();
+        assert_eq!(Service::reopen(log.path(), &mut esc).is_ok(), ok);
+    }
+}
+
+/// Reads work, but nothing sent gets an answer.
+struct Unanswered<'a>(&'a mut Chain);
+impl Escrow for Unanswered<'_> {
+    fn remember(&mut self, info: &PaymentInfo) -> PaymentId {
+        self.0.remember(info)
+    }
+    fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError> {
+        self.0.payment(id)
+    }
+    fn capture(&mut self, _: Addr, _: PaymentId, _: u64, _: u64, _: u64) -> Result<(), EscrowError> {
+        Err(EscrowError::Unavailable)
+    }
+    fn void(&mut self, _: Addr, _: PaymentId) -> Result<(), EscrowError> {
+        Err(EscrowError::Unavailable)
+    }
+}
+
+#[test]
+fn an_outage_until_just_before_the_escrow_expires_still_pays_the_shop() {
+    let (log, mut esc) = (Log::new("last-hour"), Chain::new());
+    let mut s = held_then_down(&log, &mut esc, 6 * DAY);
+    s.tick(&mut esc, 8 * DAY - 60);
+    assert_eq!(status(&s, 0), Status::Released);
+}
+
 /// A few purchases that touch every kind of step. Every action checks first whether it is still
 /// needed, so running it again after a crash carries on from wherever it stopped.
 fn day_at_the_shops(s: &mut Service, esc: &mut Chain, paid: &mut Vec<PaymentId>) {
     let shops = [(SHOP, 7_000, 0), (SHOP, 6_000, 0), (SHOP2, 4_000, 0), (SHOP, 5_000, 0), (SHOP, 3_000, 8 * DAY)];
     for (i, &(shop, amount, t)) in shops.iter().enumerate() {
         if i == 4 {
-            s.tick(esc, 7 * DAY + 2); // order 1's hold ends and pays the shop
+            // Order 1's hold ends and pays the shop, an hour later if we were down when it ended.
+            for t in [7 * DAY - 1, 7 * DAY + 2, 7 * DAY + 2 * HOUR] {
+                s.tick(esc, t);
+            }
         }
         if paid.len() == i {
             paid.push(pay(s, esc, shop, amount, t));
