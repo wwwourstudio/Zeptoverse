@@ -78,6 +78,10 @@ struct Args {
     /// set for about 1% false alarms on its training data).
     #[arg(long)]
     advise_at: Option<f64>,
+    /// How long (ticks) the advisor holds a payment to a payee its payer has never paid, so its
+    /// "new payee" warning arrives before it can settle. Default: the deployment's maxAdvice.
+    #[arg(long)]
+    notice_hold: Option<u128>,
     /// Shell command run for each alert, with the alert JSON on its stdin (e.g. a script that
     /// pushes it to the owner's phone). Alerts also stream at GET /v1/alerts.
     #[arg(long)]
@@ -162,6 +166,10 @@ struct Advisor {
     /// of processes or connections. Past the bound, that destination's alerts are dropped and counted.
     sinks: Vec<(&'static str, std::sync::mpsc::SyncSender<String>)>,
     dropped: std::sync::atomic::AtomicU64,
+    /// Ticks a new-payee warning holds its transfer (--notice-hold).
+    notice_hold: N,
+    /// Seconds per tick, if known (--tick-unit), to say "about N minutes" in alerts.
+    tick_secs: Option<u64>,
 }
 
 /// Largest number of approvals one event may carry (approver sets are small).
@@ -182,10 +190,21 @@ struct Node {
 /// What the advisor decided about one new transfer.
 enum Verdict {
     /// Held: the advice event (already applied to the state, not yet journaled) and the alert.
+    /// Every alert comes with a hold, so it can be acted on before the transfer settles.
     Hold(Box<Event<Sig>>, Value),
-    /// Not held, but the owner should hear about it.
-    Notice(Value),
     Fine,
+}
+
+/// "N ticks left to cancel", and in minutes or seconds when the tick length is known.
+fn time_left(left: N, tick_secs: Option<u64>) -> String {
+    let ticks = format!("{left} tick{} left to cancel", if left == 1 { "" } else { "s" });
+    match tick_secs {
+        Some(t) => {
+            let secs = left.saturating_mul(N::from(t));
+            if secs >= 120 { format!("{ticks} (about {} minutes)", secs / 60) } else { format!("{ticks} (about {secs} seconds)") }
+        }
+        None => ticks,
+    }
 }
 
 /// Runs the advisor on newly queued transfer `id`. The model is advisory: whatever it says, the
@@ -194,32 +213,42 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
     let Some(e) = state.queue.get(id).cloned() else { return Verdict::Fine };
     let Some(ctx) = zeptoverse::risk::context(state, &adv.addr, id, &adv.history.of(e.payer)) else { return Verdict::Fine };
     let f = zeptoverse::risk::features(&ctx);
-    if !zeptoverse::risk::should_advise(&f, adv.threshold) {
-        // Not held, but money to an address this payer has never paid is worth a heads-up: a
-        // patient thief who warms an address up slowly looks normal to any model, not to the owner.
-        if !ctx.history.is_empty() && !zeptoverse::risk::paid_before(&ctx) {
-            return Verdict::Notice(json!({
-                "type": "notice", "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
-                "now": s(state.now), "settlesAt": s(e.submitted_at.saturating_add(e.hold)),
-                "message": format!("New payee: transfer {id} of {} goes to an address you've never paid. If you didn't make it, cancel it now.", e.amount),
-            }));
-        }
+    let (kind, extra) = if zeptoverse::risk::should_advise(&f, adv.threshold) {
+        ("hold", state.cfg.max_advice)
+    } else if !ctx.history.is_empty() && !zeptoverse::risk::paid_before(&ctx) {
+        // Not risky by score, but money to an address this payer has never paid is worth a
+        // warning (a patient thief who warms an address up slowly looks normal to any model, not
+        // to the owner), and a warning is only worth something if it can arrive before the
+        // money moves: so it is held too, for --notice-hold ticks.
+        ("notice", adv.notice_hold)
+    } else {
         return Verdict::Fine;
-    }
-    let extra = state.cfg.max_advice;
+    };
     let ev = Event::Advise { id, extra, sig: zeptoverse::crypto::sign(&adv.key, &zeptoverse::engine::advise_msg(&state.cfg, id, extra)) };
     if !state.apply(auth, &ev) {
         eprintln!("zeptoverse: advisor: advice for transfer {id} refused ({})", state.explain(auth, &ev));
         return Verdict::Fine;
     }
+    let held = state.advice_hold(id);
+    let settles = e.submitted_at.saturating_add(e.hold);
+    let cancel_by = held.max(settles);
+    let left = time_left(cancel_by.saturating_sub(state.now), adv.tick_secs);
+    let message = if kind == "hold" {
+        format!("DON'T TRUST THIS TRANSFER until you've checked it. Transfer {id} of {} is held until time {cancel_by}: {left}. \
+                 If you didn't make it, cancel it now.", e.amount)
+    } else {
+        format!("New payee: transfer {id} of {} goes to an address you've never paid. It is held until time {cancel_by}: {left}. \
+                 If you didn't make it, cancel it now.", e.amount)
+    };
     // No score in the alert: the stream is public, and scores would teach a thief the boundary.
-    let alert = json!({
-        "type": "hold", "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
-        "heldUntil": s(state.advice_hold(id)), "now": s(state.now),
-        "reasons": zeptoverse::risk::reasons(&ctx, &f),
-        "message": format!("DON'T TRUST THIS TRANSFER until you've checked it. Transfer {id} of {} is held until time {}. If you didn't make it, cancel it now.",
-                           e.amount, state.advice_hold(id)),
+    let mut alert = json!({
+        "type": kind, "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
+        "heldUntil": s(held), "settlesAt": s(settles), "cancelBy": s(cancel_by),
+        "ticksLeft": s(cancel_by.saturating_sub(state.now)), "now": s(state.now), "message": message,
     });
+    if kind == "hold" {
+        alert["reasons"] = json!(zeptoverse::risk::reasons(&ctx, &f));
+    }
     Verdict::Hold(Box::new(ev), alert)
 }
 
@@ -619,7 +648,6 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
                             batch.push(*a);
                             alert = Some(al);
                         }
-                        Verdict::Notice(al) => alert = Some(al),
                         Verdict::Fine => {}
                     },
                     Event::Settle { .. } => {
@@ -1507,8 +1535,13 @@ async fn main() {
                 }
                 let sinks: Vec<_> = sinks.into_iter().map(spawn_sink).collect();
                 let history = zeptoverse::risk::History::from_state(&state);
+                let max = state.cfg.max_advice;
+                let notice_hold = a.notice_hold.unwrap_or(max);
+                if notice_hold == 0 || notice_hold > max {
+                    return Err(format!("--notice-hold must be between 1 and the deployment's maxAdvice ({max})"));
+                }
                 Some(Advisor { key, threshold, addr, history, alerts: tokio::sync::broadcast::channel(256).0, sinks,
-                               dropped: Default::default() })
+                               dropped: Default::default(), notice_hold, tick_secs: a.tick_unit.map(TickUnit::seconds) })
             }
         };
         let standby = match &a.follow {
@@ -1577,6 +1610,10 @@ async fn main() {
         last_copy: Default::default(),
         state_cp: Arc::new(Mutex::new(String::new())), snap_check: Default::default(), tick_unit: a.tick_unit,
         trust_snapshot: a.trust_snapshot };
+    if a.advisor_key.is_none() {
+        eprintln!("zeptoverse: no advisor (--advisor-key): no alerts are raised and no transfer is held for review; \
+                   a payment, even to a new payee, settles as soon as the rules allow");
+    }
     if a.tick_unit.is_none() {
         eprintln!("zeptoverse: WARNING: no --tick-unit: any tick the clock key signs is accepted, so one wrong value (2^128-1, or \
                    milliseconds) stops every hold from ending for good. Start with --tick-unit seconds (or minutes)");

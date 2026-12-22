@@ -519,8 +519,12 @@ zeptoverse --advisor-key advisor.key --alert-ntfy https://ntfy.sh/your-long-rand
   money recently left to barely-known payees (slow drips).
 - A held transfer raises a `hold` alert: a line of JSON on the `--alert-cmd` command's stdin
   (push it to a phone), and an event on `GET /v1/alerts` (server-sent events). It says
-  **DON'T TRUST THIS TRANSFER**, why, and that the owner should cancel it if it wasn't them.
-  Money to an address the payer has never paid raises a `notice` the same way, without a hold.
+  **DON'T TRUST THIS TRANSFER**, why, how long is left to cancel (`cancelBy`, `ticksLeft`, and
+  in minutes with `--tick-unit`), and that the owner should cancel it if it wasn't them.
+  Money to an address the payer has never paid raises a `notice` the same way, and is held too
+  (signed advice in the same log write, for `--notice-hold` ticks, default `maxAdvice`), so the
+  warning arrives before the money can move. Without an advisor there are no alerts and no such
+  holds; the server says so at start.
 - In the browser: `zv.watch({ account, onAlert })` and `Zeptoverse.alarm(alert, { onCancel })`,
   a full-screen warning whose "Cancel it" button signs the cancel with the owner's own key.
 - Advice is an ordinary event in the log, so a restart replays it exactly and never re-runs the model.
@@ -543,7 +547,7 @@ v2 added a "payee jump" feature (the amount against the most ever sent to that p
 of brand-new users, the patient warm-up attack, and a bigger net. It still does **not** catch a
 careful thief whose payment looks like a normal one (about 1–2%); nothing that only looks at
 transfers can. For those the owner has to see it: every payment to an address the payer has
-never paid raises a `notice` alert (not held), and holds, freezes and two approvers still apply.
+never paid raises a `notice` alert and is held until it can be acted on, and holds, freezes and two approvers still apply.
 
 ### Backups
 
