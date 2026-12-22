@@ -30,8 +30,10 @@ fn main() {
 
     println!("1. Connect to the accounting system. Acme and Northwind were paid before.");
     g.sync(&[rec(1, "Acme Supplies Ltd", "11112222"), rec(2, "Northwind Traders", "33334444")], 0);
-    g.mark_known_good(1).unwrap();
-    g.mark_known_good(2).unwrap();
+    for id in [1, 2] {
+        let m = g.known_good_message(id).unwrap();
+        g.mark_known_good(id, 0, &sign_for_test(&owner_key(), RP, ORIGIN, 5, &m)).unwrap();
+    }
     let p = g.submit(1, 48_200, 1).unwrap();
     say(&g, p, "to Acme, usual account");
 
