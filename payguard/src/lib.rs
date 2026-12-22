@@ -17,11 +17,13 @@
 #![forbid(unsafe_code)]
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeptoverse::crypto::msg_bytes;
 use zeptoverse::engine::N;
 use zeptoverse::webauthn::{self, Assertion, Passkey};
+
+pub mod store;
 
 // Message tags: each kind of signed message starts with its own constant, so a signature over one
 // kind can never be used as another.
@@ -34,7 +36,7 @@ const TAG_KNOWN_GOOD: N = 0x7061_7967_7561_7264_0006;
 const TAG_SUPPLIER_KEY: N = 0x7061_7967_7561_7264_0007;
 
 /// A bank account, as the accounting system lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankAccount {
     pub routing: String,
     pub number: String,
@@ -50,7 +52,7 @@ impl BankAccount {
 }
 
 /// One supplier row from the accounting system.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplierRecord {
     pub id: u64,
     pub name: String,
@@ -356,6 +358,10 @@ impl Guard {
 
     pub fn payment(&self, id: u64) -> Option<&Payment> {
         self.payments.get(id as usize)
+    }
+
+    pub fn payment_count(&self) -> usize {
+        self.payments.len()
     }
 
     fn check_approver(&self, approver: usize, msg: &[N], sig: &Assertion) -> Result<(), Error> {
