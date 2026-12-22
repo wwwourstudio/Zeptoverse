@@ -96,7 +96,7 @@ fn a_log_cut_short_or_rewritten_fails_its_checkpoint() {
     std::fs::write(&path, lines[..lines.len() - 1].join("\n") + "\n").unwrap();
     let e = reopen(&d, &path, std::slice::from_ref(&cp)).err().unwrap();
     assert!(e.contains("cut short"), "{e}");
-    let bad = Checkpoint { seq: 2, hash: "00".repeat(32) };
+    let bad = Checkpoint { seq: 2, hash: "00".repeat(32), state: None };
     assert!(reopen(&d, &path, &[bad]).err().unwrap().contains("rewritten"));
 }
 

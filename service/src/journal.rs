@@ -10,7 +10,7 @@ use crate::chain::{link, parse_header, Header, Line};
 use crate::wire::{event_from_json, event_to_json};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 /// The sealed segments of a rotated log, oldest first: (first seq, last seq, path).
 pub fn segments(path: &str) -> Result<Vec<(u64, u64, String)>, String> {
@@ -127,19 +127,130 @@ pub fn lines_after(path: &str, after: u64, upto: u64, limit: usize) -> Result<Ve
 pub use crate::chain::{check_line, line_hash};
 
 /// A (seq, hash) the log must still contain: kept outside the server (a monitor, a witness,
-/// a printout), it turns "the log was cut short" from silent into fatal.
+/// a printout), it turns "the log was cut short" from silent into fatal. With a state hash too
+/// (`SEQ:HASH:STATEHASH`, from /health's `stateCheckpoint`), the state at that event must also
+/// match, so an edited snapshot can't stand in for the log.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     pub seq: u64,
     pub hash: String,
+    pub state: Option<String>,
+}
+
+fn hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl std::str::FromStr for Checkpoint {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
-        let (a, b) = s.split_once(':').ok_or("checkpoint must be SEQ:HASH")?;
-        Ok(Checkpoint { seq: a.parse().map_err(|_| "bad checkpoint seq")?, hash: b.to_lowercase() })
+        let mut it = s.splitn(3, ':');
+        let (Some(a), Some(b)) = (it.next(), it.next()) else { return Err("checkpoint must be SEQ:HASH or SEQ:HASH:STATEHASH".into()) };
+        let state = it.next().map(str::to_lowercase);
+        if state.as_deref().is_some_and(|h| !hex64(h)) {
+            return Err("a checkpoint's state hash must be 64 hex characters".into());
+        }
+        Ok(Checkpoint { seq: a.parse().map_err(|_| "bad checkpoint seq")?, hash: b.to_lowercase(), state })
     }
+}
+
+/// The state's identity, for checkpoints kept off the server: BLAKE3 over its canonical JSON,
+/// leaving out only what a server keeps as a cache (the settled transfers still in memory,
+/// which depend on `--keep-settled`; their count is included). Two servers that applied the
+/// same events have the same state hash.
+pub fn state_hash(s: &State<Sig>) -> String {
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        v: u32,
+        cfg: &'a crate::engine::Config,
+        now: &'a N,
+        bal: &'a crate::engine::NatMap,
+        supply: &'a N,
+        next_id: &'a N,
+        last_nonce: &'a crate::engine::NatMap,
+        queue: &'a crate::engine::Queue<Sig>,
+        recent: &'a crate::engine::Recent,
+        cancelled: &'a std::collections::VecDeque<N>,
+        frozen: &'a Vec<N>,
+        temp_frozen: &'a Vec<(N, N)>,
+        temp_used: &'a Vec<N>,
+        captures: &'a crate::engine::NatMap,
+        advice: &'a std::collections::BTreeMap<N, N>,
+        accounts: &'a Vec<N>,
+        settled_total: u64,
+    }
+    let c = Canon { v: 1, cfg: &s.cfg, now: &s.now, bal: &s.bal, supply: &s.supply, next_id: &s.next_id, last_nonce: &s.last_nonce,
+                    queue: &s.queue, recent: &s.recent, cancelled: &s.cancelled, frozen: &s.frozen, temp_frozen: &s.temp_frozen,
+                    temp_used: &s.temp_used, captures: &s.captures, advice: &s.advice, accounts: &s.accounts,
+                    settled_total: s.settled_total };
+    let mut h = blake3::Hasher::new_derive_key("zeptoverse state v1");
+    serde_json::to_writer(&mut h, &c).expect("state serializes");
+    h.finalize().to_hex().to_string()
+}
+
+fn state_mismatch(seq: u64, got: &str, want: &str) -> String {
+    format!("checkpoint: the state at event {seq} has hash {got}, not {want} — the log or a snapshot was altered")
+}
+
+/// What `replay_to` found.
+#[derive(Debug, PartialEq)]
+pub enum Replayed {
+    /// The state hash at the event asked for, from a replay of every event since genesis.
+    At(String),
+    /// The log's early events aren't on this machine (sealed segments archived): not checked.
+    Archived(String),
+}
+
+/// Whether the log's events since genesis are all on this machine: `None` if so, otherwise why
+/// not (the oldest file starts after event 0: sealed segments were archived).
+pub fn genesis_missing(path: &str, fingerprint: N) -> Result<Option<String>, String> {
+    let first = segments(path)?.first().map(|(_, _, p)| p.clone()).unwrap_or_else(|| path.to_string());
+    let f = File::open(&first).map_err(|e| format!("{first}: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(f).take(1 << 20).read_line(&mut line).map_err(|e| format!("{first}: {e}"))?;
+    let h = parse_header(line.trim_end(), &format!("{fingerprint:032x}"))?;
+    Ok(h.from_seq.filter(|&f| f > 0).map(|from| format!("events 1 to {from} are in archived segments, not on this machine")))
+}
+
+/// Replays the log at `path` read-only from genesis, checking every signature and every rule,
+/// up to event `upto`, and returns the state hash there. Safe while a server appends to the log.
+/// Checkpoints at or before `upto` are checked on the way, state hashes included.
+pub fn replay_to(path: &str, genesis: State<Sig>, auth: Ed25519Auth, upto: u64, checkpoints: &[Checkpoint]) -> Result<Replayed, String> {
+    let mut genesis = genesis;
+    genesis.settled_cap = Some(1); // history isn't needed here, only the state hash
+    let mut r = crate::chain::Replay::new(genesis, auth);
+    for c in checkpoints.iter().filter(|c| c.seq > 0 && c.seq <= upto) {
+        r.expect(c.seq, &c.hash)?;
+    }
+    let states: std::collections::BTreeMap<u64, &str> =
+        checkpoints.iter().filter(|c| c.seq > 0 && c.seq <= upto).filter_map(|c| c.state.as_deref().map(|h| (c.seq, h))).collect();
+    let segs = segments(path)?;
+    let mut files: Vec<String> = segs.iter().map(|(_, _, p)| p.clone()).collect();
+    files.push(path.to_string());
+    if let Some(why) = genesis_missing(path, r.state.cfg.fingerprint)? {
+        return Ok(Replayed::Archived(why));
+    }
+    for p in files {
+        let (lines, _) = read_lines(&p, true)?;
+        let mut it = lines.into_iter();
+        r.header(&it.next().ok_or_else(|| format!("{p}: empty"))?).map_err(|e| format!("{p}: {e}"))?;
+        for l in it {
+            if r.seq >= upto {
+                break;
+            }
+            r.line(&l).map_err(|e| format!("{p}: {e}"))?;
+            if let Some(want) = states.get(&r.seq) {
+                let got = state_hash(&r.state);
+                if got != *want {
+                    return Err(state_mismatch(r.seq, &got, want));
+                }
+            }
+        }
+        if r.seq >= upto {
+            return Ok(Replayed::At(state_hash(&r.state)));
+        }
+    }
+    Err(format!("the log ends at event {} but the snapshot is at {upto} — the log was cut short", r.seq))
 }
 
 pub struct Journal {
@@ -239,6 +350,17 @@ impl Journal {
                 state.settled_cap = cap;
             }
         }
+        let states: std::collections::BTreeMap<u64, &str> =
+            checkpoints.iter().filter(|c| c.seq > 0).filter_map(|c| c.state.as_deref().map(|h| (c.seq, h))).collect();
+        let check_state = |at: u64, st: &State<Sig>| -> Result<(), String> {
+            match states.get(&at) {
+                Some(want) if state_hash(st) != *want => Err(state_mismatch(at, &state_hash(st), want)),
+                _ => Ok(()),
+            }
+        };
+        if seq > 0 && !replay_segments && snap.is_none() {
+            check_state(seq, state)?; // started from the snapshot where this log file begins
+        }
         let hash_base = seq;
         let mut hashes: Vec<String> = Vec::new();
         let mut last = None;
@@ -270,6 +392,10 @@ impl Journal {
                     }
                 } else if auth.precheck(&event).is_some() || !state.apply(&crate::crypto::WithOpen::new(auth, &event), &event) {
                     return Err(format!("{}: event no longer applies — the log was altered", at()));
+                }
+                // A state checkpoint before the snapshot is checked by `replay_to`, not here.
+                if !snap.as_ref().is_some_and(|sn| line.seq < sn.seq) {
+                    check_state(line.seq, state)?;
                 }
                 // An accepted open (re-checked above, or covered by the snapshot) registers its key,
                 // so the keys of opened accounts come back in log order.

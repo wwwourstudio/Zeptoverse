@@ -241,6 +241,11 @@ Three layers of evidence:
   `checkpoint` (`SEQ:HASH`); store it somewhere the server can't write. Start with
   `--checkpoint SEQ:HASH`, and a log that no longer reaches it, or differs at it, refuses to
   start.
+- **Edited state.** `/health` also reports `stateCheckpoint` (`SEQ:HASH:STATEHASH`): the state hash
+  at the newest state on disk (the start, or the last snapshot). `--checkpoint SEQ:HASH:STATEHASH`
+  pins the state there too, so a snapshot whose balances were edited (with its own hash
+  recomputed) is refused. The state hash covers everything but the settled transfers a server
+  keeps in memory, so it doesn't depend on `--keep-settled`.
 
 ### Quickstart
 
@@ -432,7 +437,14 @@ What changed:
   its state must conserve money and keep everyone solvent; only events after it are re-applied
   with signature checks. A snapshot that fails a check is ignored (full replay). A log shorter
   than its snapshot is refused: that's a rollback. `--full-replay` ignores snapshots.
-  A snapshot is trusted like the machine it's on.
+  A snapshot skips signature checks for what it covers, so a start from one is checked before
+  the server accepts anything. With a `--checkpoint SEQ:HASH:STATEHASH` for exactly the snapshot's
+  event, its state must match that hash. Otherwise the server replays the log from genesis
+  (read-only, every signature and rule) and compares the state there; meanwhile events, balance
+  reads and promotion get 503 and `/health` says `"snapshotCheck": "checking"` (`ok: false`). A
+  mismatch exits without having accepted an event. If the early segments are archived and no
+  state checkpoint was given, it refuses to start and says what it needs; `--trust-snapshot`
+  starts anyway, and `/health` shows `trustSnapshot: true`.
 - **Bounded memory.** `--keep-settled N` (1,000,000 by default) keeps the newest settled
   transfers in memory; the log keeps all of them. On start the files replayed are read into
   memory whole: from a snapshot, just the active log (so `--rotate-every` bounds it); on a full
