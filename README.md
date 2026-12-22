@@ -796,7 +796,8 @@ I broke the SDK on purpose, and exactly the two affected checks failed.
 ## Supplier payment guard (`payguard/`)
 
 A prototype that holds the first payment to a changed or never-paid supplier bank account until a
-named approver confirms that exact payment with a passkey. It uses Zeptoverse's passkey checks. See
+named approver confirms that exact payment with a passkey. It uses Zeptoverse's passkey checks, and
+saves every decision to a hash-chained log that is replayed, signatures included, on restart. See
 [payguard/README.md](payguard/README.md) for the rules, the attack tests and the limits.
 
 ## Build

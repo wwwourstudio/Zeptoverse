@@ -22,12 +22,31 @@ record, and the next payment goes to a scammer.
   approval names exactly that change (the supplier, the account or key, and a counter), so it can't
   be reused for another one.
 - Every step goes into a hash-chained receipt log; editing, removing or reordering an entry is found.
+- Everything survives a restart (`store`): each accepted command is saved to a log file and flushed
+  to disk before it counts. Opening the log replays every command from the start and checks every
+  passkey and supplier signature again, so someone who edits the file and recomputes every hash
+  still can't make an approval say something it didn't.
 
 ## Try it
 
 ```bash
 cargo run --release --example demo
 ```
+
+Check a saved log without changing it:
+
+```bash
+cargo run --release --example verify -- payguard.log
+```
+
+## The log file
+
+One JSON line per accepted command: `{"seq", "prev", "body", "hash"}`. Line 1 holds the approvers'
+passkeys and the hold time. Each hash covers the line's number, the previous line's hash and the
+command. Like the Zeptoverse journal: one writer at a time (a file lock), a torn last line from a
+crash is dropped on open, and a refused command is never written. `verify` reads the log without
+taking the lock or changing it, and reports the last line's hash: keep that somewhere else to spot
+a rewrite later.
 
 ## Checks
 
@@ -36,6 +55,10 @@ cargo test --release
 ```
 
 - `tests/guard.rs`: 20 tests, one per rule above.
+- `tests/store.rs`: 10 tests: a restart keeps every supplier, payment and receipt; every command
+  kind survives a restart; a refused command isn't written; an edited or removed line is found by
+  its line number; a log rewritten with fresh hashes still fails its passkey checks; a torn last
+  line is dropped; one writer at a time; `create` won't overwrite; `verify` changes nothing.
 - `tests/attacks.rs`: a red army of scammers. Each round changes a supplier's bank details and then
   tries one of 14 ways to get the payment released without the real approver: their own passkey,
   replaying another payment's approval, an approval for a different amount, after the deadline, an
@@ -46,7 +69,8 @@ cargo test --release
   break-ins. A second test checks the honest owner's confirmation always pays.
 
 Breaking a rule on purpose (no deadline check, a timeout that releases, no passkey check, flags
-ignored, an unguarded "paid before" or supplier-key step) makes these tests fail.
+ignored, an unguarded "paid before" or supplier-key step, a replay that skips signature checks, no
+hash check, no chain-position check, a torn line kept, no file lock) makes these tests fail.
 
 ## Limits
 
@@ -54,7 +78,8 @@ This is a library with a demo, not a product yet:
 
 - No connector to a real accounting or payment system; `sync` takes the supplier list as data.
 - No phone app; the passkey check is real (the same WebAuthn code as Zeptoverse), the alert is not.
-- State lives in memory; nothing is saved to disk.
+- The log is a local file: no standby copy yet, unlike the Zeptoverse journal. Replay time grows
+  with the log; there are no snapshots yet.
 - Account ownership isn't checked against a bank; an approver registers each supplier's key.
 - Look-alike names use simple rules (folded look-alike letters, company suffixes, edit distance ≤ 2),
   not a trained model.
