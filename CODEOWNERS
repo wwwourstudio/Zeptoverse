@@ -34,3 +34,7 @@
 # The supplier payment guard: its rules and its attack tests.
 /payguard/src/              @wwwourstudio
 /payguard/tests/            @wwwourstudio
+
+# The checkout release service: its rules and its attack tests.
+/checkout/src/              @wwwourstudio
+/checkout/tests/            @wwwourstudio

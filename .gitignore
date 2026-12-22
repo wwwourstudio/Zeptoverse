@@ -6,5 +6,6 @@ sdk/test/eth/node_modules/
 sdk/wasm/target/
 service/target/
 payguard/target/
+checkout/target/
 vectors.jsonl
 zeptoverse.log
