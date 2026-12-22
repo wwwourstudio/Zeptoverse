@@ -67,6 +67,8 @@ pub enum EscrowError {
 
 /// What the release service needs from an escrow.
 pub trait Escrow {
+    /// Follows a payment with these terms, and returns the escrow's name for it. Asks nobody.
+    fn remember(&mut self, info: &PaymentInfo) -> PaymentId;
     fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError>;
     /// Pays `amount - fee` to the receiver and `fee` to the fee receiver.
     fn capture(&mut self, caller: Addr, id: PaymentId, amount: u64, fee: u64, now: u64) -> Result<(), EscrowError>;
@@ -169,6 +171,10 @@ fn model_id(i: &PaymentInfo) -> PaymentId {
 }
 
 impl Escrow for ModelEscrow {
+    fn remember(&mut self, info: &PaymentInfo) -> PaymentId {
+        model_id(info)
+    }
+
     fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError> {
         Ok(self.payments.get(&id).cloned())
     }

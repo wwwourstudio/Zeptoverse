@@ -25,9 +25,23 @@ real money.**
 - The fee is 0.4% with a 0.5% cap written into the terms the buyer signs. These are test settings,
   not a price decision.
 - If this service goes down, the buyer can take the money back once the escrow expires (8 days).
+- If this service restarts, it carries on from its log (see below).
 - If the network fails, an accepted cancel stays a cancel and is retried. A payment whose answer was
   lost is looked up on the chain, not guessed.
 - Every step goes into a hash-chained receipt list.
+
+## Restarts
+
+`Service::create(path, config)` keeps a log on disk; `Service::reopen(path, &mut escrow)` starts again
+from it. (`Service::new` keeps everything in memory, for tests and demos.)
+
+- Every step is flushed to disk before money moves or anyone gets an answer. A cancel is on disk
+  before the refund is requested, so a crash can't turn it into a payment to the shop.
+- Starting again repeats the log, checks the rules and every passkey signature again, and refuses a
+  line that was changed, removed or moved, naming its number.
+- The next `tick`s ask the escrow about anything unfinished. Money that arrived just before the crash
+  becomes an order, or goes back to the buyer if it's too late to open one.
+- If the disk fails, the service stops acting until it's reopened. Watch `storage_error()`.
 
 ## Run it
 
@@ -56,10 +70,15 @@ released, and checks the balances. Its header says what it needs.
 
 - `tests/rules.rs`: 25 tests, covering the rules above, network failures and the model escrow's
   guarantees.
-- `tests/chain.rs`: 7 tests on Coinbase's `AuthCaptureEscrow`, compiled from its source. They cover
+- `tests/restart.rs`: 14 tests. One kills the service before and after each of the 12 escrow calls in
+  a run of purchases, with and without a half-written line (48 crashes), restarts it, and checks every
+  cent and receipt. One more, in `src/lib.rs`, makes the disk fail.
+- `tests/chain.rs`: 8 tests on Coinbase's `AuthCaptureEscrow`, compiled from its source. They cover
   hold, release, cancel, reclaim, a late confirmation, and attacks with a stranger's key, a stolen
   operator key, changed terms and forged signatures. One runs 400 random steps on the contract and
-  on the model, and compares every answer and balance.
+  on the model, and compares every answer and balance. One kills the service with
+  `kill -9` 20 times in the middle of payments, then finds every payment ended once and every cent
+  accounted for.
 - `tests/traces.rs`: the proved Lean machine's traces, replayed as purchases through this service, on
   the model and on Coinbase's contract. All 300 (60,000 steps) pass: 1,630 payments went into escrow,
   871 were released and 532 refunded, and after each the money was where Lean says. 7,069 forged or
@@ -69,7 +88,7 @@ released, and checks the balances. Its header says what it needs.
   each one, every cent is accounted for and nothing has reached the attacker.
 - Ten checks broken on purpose (passkeys, fee cap, who may capture, quoted terms, hold end, both
   expiry checks, familiarity, daily limit) each made a test fail.
-- Nine more in the chain adapter and the outage handling, the same way.
+- Nine more in the chain adapter and the outage handling, the same way, and 15 in the restart code.
 
 ## The public test run
 
@@ -96,6 +115,12 @@ USDC. All four transactions succeeded and used about 0.0000032 test ETH in fees.
   money anywhere else: the buyer's signed terms fix the shop, the fee cap and the expiry.
 - Deposits are numbers the operator enters. Nothing checks they exist, and paying refunds out of
   them isn't built.
-- State is in memory: a restart loses it. No phone alerts, shop plugin, subscriptions or AI agent
+- Holds keep running while the service is down. If a hold ends during an outage, the shop is paid at
+  the next start, even if the buyer tried to cancel meanwhile and couldn't.
+- The log is one file on one machine: losing the disk loses it, and buyers then take their money back
+  after 8 days. Someone who can edit the file can cut off its end or change what no passkey signs, such
+  as deposits; `log_head()`, kept elsewhere, shows if the end was cut off. `kill -9` was tested, a power
+  cut wasn't. The settings are fixed when the log is created.
+- No phone alerts, shop plugin, subscriptions or AI agent
   budgets yet.
 - Not audited. Don't use it with real money.

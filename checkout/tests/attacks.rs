@@ -93,8 +93,8 @@ fn check(svc: &Service, esc: &ModelEscrow, orders: &[u64], strays: u64) -> Resul
 fn round(rng: &mut Rng, kind: u64) -> Result<(), String> {
     let mut svc = Service::new(Config::default_for(OPERATOR, FEES, Addr::test(3), 100, [7; 32]));
     svc.add_buyer(BUYER, passkey(1), Some(passkey(2))).unwrap();
-    svc.add_merchant(SHOP, 0);
-    svc.add_merchant(SHOP2, if rng.below(4) == 0 { 30_000 } else { 0 });
+    svc.add_merchant(SHOP, 0).unwrap();
+    svc.add_merchant(SHOP2, if rng.below(4) == 0 { 30_000 } else { 0 }).unwrap();
     let mut esc = ModelEscrow::new();
     esc.mint(BUYER, MINT);
     let mut orders = Vec::new();

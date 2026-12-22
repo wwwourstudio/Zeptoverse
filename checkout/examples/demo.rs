@@ -15,8 +15,8 @@ fn main() {
     let passkey = Passkey { key: *key.verifying_key(), rp_id: rp.into(), origins: vec![origin.into()] };
     let mut svc = Service::new(Config::default_for(Addr::test(1), FEES, Addr::test(3), 100, [7; 32]));
     svc.add_buyer(BUYER, passkey, None).unwrap();
-    svc.add_merchant(SHOP, 0);
-    svc.add_merchant(FAKE, 0);
+    svc.add_merchant(SHOP, 0).unwrap();
+    svc.add_merchant(FAKE, 0).unwrap();
     let mut esc = ModelEscrow::new();
     esc.mint(BUYER, 100_000);
     let buy = |svc: &mut Service, esc: &mut ModelEscrow, shop, cents, now| {

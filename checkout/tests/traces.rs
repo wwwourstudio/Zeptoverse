@@ -57,6 +57,9 @@ struct OnChain {
     _node: Anvil,
 }
 impl Escrow for OnChain {
+    fn remember(&mut self, info: &escrow::PaymentInfo) -> PaymentId {
+        self.esc.remember(info)
+    }
     fn payment(&self, id: PaymentId) -> Result<Option<escrow::PaymentState>, EscrowError> {
         self.esc.payment(id)
     }
@@ -163,7 +166,7 @@ impl<'a, B: Backend> Storm<'a, B> {
         let a = address_of(&self.wallet(k));
         let pk = p256::ecdsa::SigningKey::from_slice(&self.secret(k)).unwrap();
         self.svc.add_buyer(a, Passkey { key: *pk.verifying_key(), rp_id: RP.into(), origins: vec![ORIGIN.into()] }, None).unwrap();
-        self.svc.add_merchant(a, 0);
+        self.svc.add_merchant(a, 0).unwrap();
         self.who.insert(k, a);
         a
     }
