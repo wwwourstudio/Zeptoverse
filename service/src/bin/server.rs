@@ -20,6 +20,28 @@ use zeptoverse::{
     wire::event_from_json,
 };
 
+/// What one unit of the deployment's clock is, for `--tick-unit`.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum TickUnit {
+    Seconds,
+    Minutes,
+}
+
+impl TickUnit {
+    fn seconds(self) -> u64 {
+        match self {
+            TickUnit::Seconds => 1,
+            TickUnit::Minutes => 60,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            TickUnit::Seconds => "seconds",
+            TickUnit::Minutes => "minutes",
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(version, about = "Zeptoverse: the formally verified money state machine, as a service")]
 struct Args {
@@ -32,6 +54,12 @@ struct Args {
     /// Address to listen on
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: String,
+    /// What the clock's ticks count (Unix time in seconds, or in minutes). With it, a tick sent to
+    /// this server more than 2 units ahead of this machine's clock is refused: one tick of 2^128-1,
+    /// or one in milliseconds, would otherwise stop every hold from ever ending and block every
+    /// correct tick after it. Replaying a log and copying one as a standby don't apply the check.
+    #[arg(long, value_enum)]
+    tick_unit: Option<TickUnit>,
     /// SEQ:HASH the log must still contain (repeatable). Keep the latest from /health somewhere
     /// the server can't write; a log cut short or rewritten then refuses to start. SEQ:HASH:STATEHASH
     /// (/health's `stateCheckpoint`) also pins the state there, so an edited snapshot is refused.
@@ -499,6 +527,7 @@ struct Shared {
     state_cp: Arc<Mutex<String>>,
     /// The background replay that checks a snapshot the server started from.
     snap_check: Arc<Mutex<Option<String>>>,
+    tick_unit: Option<TickUnit>,
     trust_snapshot: bool,
 }
 
@@ -528,6 +557,16 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
         Ok(e) => e,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("malformed event: {e}")),
     };
+    if let (Event::Tick { time, .. }, Some(unit)) = (&ev, node.tick_unit) {
+        // Only for ticks sent here: what is already in a log replays as it is.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / unit.seconds();
+        if *time > N::from(now) + 2 {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false,
+                "reason": format!("tick {time} is more than 2 {} ahead of this machine's clock ({now}); \
+                                   a tick this far ahead would stop holds from ending (is the clock in the wrong unit?)", unit.name()) })))
+                .into_response();
+        }
+    }
     if let Event::Freeze { approvals, .. } | Event::Release { approvals, .. } = &ev {
         if approvals.len() > MAX_APPROVALS {
             return err(StatusCode::BAD_REQUEST, "too many approvals");
@@ -1536,8 +1575,12 @@ async fn main() {
             "logFile": std::path::Path::new(&a.log).file_name().map(|f| f.to_string_lossy().to_string()),
         })),
         last_copy: Default::default(),
-        state_cp: Arc::new(Mutex::new(String::new())), snap_check: Default::default(),
+        state_cp: Arc::new(Mutex::new(String::new())), snap_check: Default::default(), tick_unit: a.tick_unit,
         trust_snapshot: a.trust_snapshot };
+    if a.tick_unit.is_none() {
+        eprintln!("zeptoverse: WARNING: no --tick-unit: any tick the clock key signs is accepted, so one wrong value (2^128-1, or \
+                   milliseconds) stops every hold from ending for good. Start with --tick-unit seconds (or minutes)");
+    }
     {
         let n = lock(&shared);
         *shared.state_cp.lock().unwrap_or_else(|_| fatal("state checkpoint")) =

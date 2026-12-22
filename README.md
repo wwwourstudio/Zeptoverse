@@ -291,7 +291,11 @@ velocity adds it as the totals grow.
 The hold rules are fixed in the proved code, so pick units that make them mean something:
 - **Holds run from 0 up to a cap of 102 ticks.**
 - **Size tiers start at 1,000,000 minor units** and double 16 times, up to about 65.5 billion.
-- **A tick is whatever the clock signs.**
+- **A tick is whatever the clock signs.** Start the server with `--tick-unit seconds` (or
+  `minutes`): it then refuses a tick more than 2 units ahead of its own clock. Without it, one
+  wrong tick (2^128-1, or milliseconds instead of seconds) is permanent: time only moves forward,
+  so no held transfer could ever settle and every correct tick after it is refused. Replaying a log
+  and copying one as a standby don't apply the check. The server warns at start if it's missing.
   - If ticks are seconds, the longest hold is under 2 minutes.
   - If ticks are minutes, it's about 1.7 hours, which gives an owner or the approvers real time to
     cancel or freeze.
