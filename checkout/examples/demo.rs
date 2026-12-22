@@ -4,16 +4,16 @@ use checkout::*;
 use zeptoverse::webauthn::{sign_for_test, Passkey};
 
 const DAY: u64 = 86_400;
-const BUYER: Addr = 10;
-const SHOP: Addr = 20;
-const FAKE: Addr = 30;
-const FEES: Addr = 2;
+const BUYER: Addr = Addr::test(10);
+const SHOP: Addr = Addr::test(20);
+const FAKE: Addr = Addr::test(30);
+const FEES: Addr = Addr::test(2);
 
 fn main() {
     let key = p256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
     let (rp, origin) = ("pay.example", "https://pay.example");
     let passkey = Passkey { key: *key.verifying_key(), rp_id: rp.into(), origins: vec![origin.into()] };
-    let mut svc = Service::new(Config::default_for(1, FEES));
+    let mut svc = Service::new(Config::default_for(Addr::test(1), FEES, Addr::test(3), 100, [7; 32]));
     svc.add_buyer(BUYER, passkey, None).unwrap();
     svc.add_merchant(SHOP, 0);
     svc.add_merchant(FAKE, 0);

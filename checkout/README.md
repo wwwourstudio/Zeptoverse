@@ -2,8 +2,8 @@
 
 Decides when a buyer's stablecoin payment, held in escrow, goes to the shop or back to the buyer.
 
-**This is a prototype. It runs against a model escrow with test money. It has not touched a
-blockchain, a testnet or a real escrow contract.**
+**This is a prototype. It drives Coinbase's real escrow contract on a local test chain. It has not
+run on a public test network yet, and it refuses to connect to a network that holds real money.**
 
 ## Rules
 
@@ -24,6 +24,8 @@ blockchain, a testnet or a real escrow contract.**
 - The fee is 0.4% with a 0.5% cap written into the terms the buyer signs. These are test settings,
   not a price decision.
 - If this service goes down, the buyer can take the money back once the escrow expires (8 days).
+- If the network fails, an accepted cancel stays a cancel and is retried. A payment whose answer was
+  lost is looked up on the chain, not guessed.
 - Every step goes into a hash-chained receipt list.
 
 ## Run it
@@ -36,18 +38,38 @@ cargo run --release --example demo
 cargo test --release
 ```
 
+Against the real contract on a local chain (needs Node):
+
+```bash
+npm ci --prefix contracts
+```
+
+```bash
+cargo test --release --features chain --test chain
+```
+
+`examples/testnet.rs` makes two $1 purchases with test money on Base Sepolia, one cancelled and one
+released, and checks the balances. Its header says what it needs.
+
 ## Checks
 
-- `tests/rules.rs`: 19 tests, covering the rules above and the model escrow's guarantees.
+- `tests/rules.rs`: 25 tests, covering the rules above, network failures and the model escrow's
+  guarantees.
+- `tests/chain.rs`: 7 tests on Coinbase's `AuthCaptureEscrow`, compiled from its source. They cover
+  hold, release, cancel, reclaim, a late confirmation, and attacks with a stranger's key, a stolen
+  operator key, changed terms and forged signatures. One runs 400 random steps on the contract and
+  on the model, and compares every answer and balance.
 - `tests/attacks.rs`: 20,000 rounds over 14 strategies (`CHECKOUT_ATTACKS` sets the count). After
   each one, every cent is accounted for and nothing has reached the attacker.
 - Ten checks broken on purpose (passkeys, fee cap, who may capture, quoted terms, hold end, both
   expiry checks, familiarity, daily limit) each made a test fail.
+- Nine more in the chain adapter and the outage handling, the same way.
 
 ## Limits
 
-- `ModelEscrow` is written from the general shape of Coinbase's Commerce Payments Protocol, not from
-  its contract code. A real adapter implements the `Escrow` trait and must be tested on a testnet.
+- Not run on a public test network yet. The published contract addresses in `chain.rs` are unchecked
+  until then, and the test dollar on the local chain is ours, not USDC.
+- One confirmation counts as final. Each step waits up to 60 seconds, one order at a time.
 - The hold rules follow Zeptoverse's, but this code is not covered by the Lean proofs, and the Lean
   traces have not been run against it.
 - Someone who steals the service's own key can pay the shop early or refund early. They can't send

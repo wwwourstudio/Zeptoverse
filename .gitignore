@@ -7,5 +7,6 @@ sdk/wasm/target/
 service/target/
 payguard/target/
 checkout/target/
+checkout/contracts/node_modules/
 vectors.jsonl
 zeptoverse.log

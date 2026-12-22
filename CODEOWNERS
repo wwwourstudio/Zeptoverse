@@ -38,3 +38,4 @@
 # The checkout release service: its rules and its attack tests.
 /checkout/src/              @wwwourstudio
 /checkout/tests/            @wwwourstudio
+/checkout/contracts/        @wwwourstudio

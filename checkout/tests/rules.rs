@@ -1,16 +1,16 @@
 //! The plan's "Rules by trust level", one test each, plus the escrow's money guarantees.
-use checkout::escrow::{Escrow, EscrowError, ModelEscrow, PaymentInfo};
+use checkout::escrow::{Escrow, EscrowError, ModelEscrow, PaymentId, PaymentInfo, PaymentState};
 use checkout::*;
 use zeptoverse::webauthn::{sign_for_test, Assertion, Passkey};
 
 const RP: &str = "pay.example";
 const ORIGIN: &str = "https://pay.example";
-const OPERATOR: Addr = 1;
-const FEES: Addr = 2;
-const BUYER: Addr = 10;
-const SHOP: Addr = 20;
-const OTHER_SHOP: Addr = 21;
-const THIEF: Addr = 99;
+const OPERATOR: Addr = Addr::test(1);
+const FEES: Addr = Addr::test(2);
+const BUYER: Addr = Addr::test(10);
+const SHOP: Addr = Addr::test(20);
+const OTHER_SHOP: Addr = Addr::test(21);
+const THIEF: Addr = Addr::test(99);
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 
@@ -31,7 +31,7 @@ struct World {
 
 /// One buyer (passkey seed 1, guardian seed 2) with $10,000; shops 20 and 21.
 fn world() -> World {
-    let mut svc = Service::new(Config::default_for(OPERATOR, FEES));
+    let mut svc = Service::new(Config::default_for(OPERATOR, FEES, Addr::test(3), 100, [7; 32]));
     svc.add_buyer(BUYER, passkey(1), Some(passkey(2))).unwrap();
     svc.add_merchant(SHOP, 0);
     svc.add_merchant(OTHER_SHOP, 0);
@@ -207,7 +207,7 @@ fn a_quote_is_used_once() {
 fn the_escrow_only_pays_the_merchant_or_the_buyer() {
     let mut esc = ModelEscrow::new();
     esc.mint(BUYER, 10_000);
-    let info = PaymentInfo { operator: OPERATOR, payer: BUYER, receiver: SHOP, max_amount: 10_000, authorization_expiry: 100, max_fee_bps: 100, fee_receiver: FEES, salt: 7 };
+    let info = PaymentInfo { operator: OPERATOR, payer: BUYER, receiver: SHOP, token: Addr::test(3), max_amount: 10_000, pre_approval_expiry: 50, authorization_expiry: 100, refund_expiry: 100, min_fee_bps: 0, max_fee_bps: 100, fee_receiver: FEES, salt: [7; 32] };
     // Only the payer can put money in.
     assert_eq!(esc.pay(THIEF, &info, 10_000), Err(EscrowError::NotPayer));
     let id = esc.pay(BUYER, &info, 10_000).unwrap();
@@ -284,4 +284,124 @@ fn registering_a_buyer_again_cannot_replace_their_passkey() {
     let o = buy(&mut w, SHOP, 5_000, 0);
     let rel = w.svc.order(o).unwrap().release_message();
     assert_eq!(w.svc.release_early(&mut w.esc, o, &sign(9, &rel), HOUR), Err(Error::BadPasskey));
+}
+
+/// An escrow whose network drops out. `before`: the step never arrives. `after`: it happens, but
+/// the answer is lost. `reads`: even asking for the state fails.
+struct Flaky {
+    esc: ModelEscrow,
+    before: bool,
+    after: bool,
+    reads: bool,
+}
+impl Flaky {
+    fn call(&mut self, f: impl FnOnce(&mut ModelEscrow) -> Result<(), EscrowError>) -> Result<(), EscrowError> {
+        if self.before {
+            return Err(EscrowError::Unavailable);
+        }
+        let r = f(&mut self.esc);
+        if self.after { Err(EscrowError::Unavailable) } else { r }
+    }
+}
+impl Escrow for Flaky {
+    fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError> {
+        if self.reads { Err(EscrowError::Unavailable) } else { self.esc.payment(id) }
+    }
+    fn capture(&mut self, c: Addr, id: PaymentId, amount: u64, fee: u64, now: u64) -> Result<(), EscrowError> {
+        self.call(|e| e.capture(c, id, amount, fee, now))
+    }
+    fn void(&mut self, c: Addr, id: PaymentId) -> Result<(), EscrowError> {
+        self.call(|e| e.void(c, id))
+    }
+}
+
+/// A held order, and an escrow whose network can be switched off.
+fn flaky() -> (Service, Flaky, u64) {
+    let mut w = world();
+    let o = buy(&mut w, SHOP, 5_000, 0);
+    (w.svc, Flaky { esc: w.esc, before: false, after: false, reads: false }, o)
+}
+
+#[test]
+fn an_outage_never_turns_a_cancel_into_a_release() {
+    let (mut svc, mut f, o) = flaky();
+    let m = svc.order(o).unwrap().cancel_message();
+    let rel = svc.order(o).unwrap().release_message();
+    f.before = true;
+    svc.cancel(&mut f, o, Canceller::Buyer, &sign(1, &m), HOUR).unwrap();
+    assert_eq!(svc.order(o).unwrap().status, Status::Cancelling(CancelReason::Buyer));
+    // Still down when the hold ends: it must not release, now or later.
+    svc.tick(&mut f, 7 * DAY + 1);
+    f.before = false;
+    assert_eq!(svc.release_early(&mut f, o, &sign(1, &rel), 7 * DAY + 1), Err(Error::NotHeld));
+    svc.tick(&mut f, 7 * DAY + 2);
+    assert_eq!(svc.order(o).unwrap().status, Status::Cancelled(CancelReason::Buyer));
+    assert_eq!((f.esc.balance(BUYER), f.esc.balance(SHOP)), (1_000_000, 0));
+}
+
+#[test]
+fn a_step_that_went_through_without_an_answer_is_recorded_as_what_happened() {
+    // The capture landed but the answer was lost: released, once, not "reclaimed".
+    let (mut svc, mut f, o) = flaky();
+    f.after = true;
+    svc.tick(&mut f, 7 * DAY + 1);
+    assert!(matches!(svc.order(o).unwrap().status, Status::Held { .. }));
+    f.after = false;
+    svc.tick(&mut f, 7 * DAY + 2);
+    assert_eq!(svc.order(o).unwrap().status, Status::Released);
+    assert_eq!(f.esc.balance(SHOP), net(5_000));
+    // The same for a cancel.
+    let (mut svc, mut f, o) = flaky();
+    let m = svc.order(o).unwrap().cancel_message();
+    f.after = true;
+    svc.cancel(&mut f, o, Canceller::Guardian, &sign(2, &m), HOUR).unwrap();
+    f.after = false;
+    svc.tick(&mut f, HOUR + 1);
+    assert_eq!(svc.order(o).unwrap().status, Status::Cancelled(CancelReason::Guardian));
+    assert_eq!(f.esc.balance(BUYER), 1_000_000);
+}
+
+#[test]
+fn an_unreachable_escrow_changes_nothing() {
+    let (mut svc, mut f, o) = flaky();
+    f.reads = true;
+    assert_eq!(svc.tick(&mut f, 7 * DAY + 1), Vec::<u64>::new());
+    assert!(matches!(svc.order(o).unwrap().status, Status::Held { .. }), "not mistaken for a reclaimed payment");
+    f.reads = false;
+    svc.tick(&mut f, 7 * DAY + 2);
+    assert_eq!(svc.order(o).unwrap().status, Status::Released);
+}
+
+#[test]
+fn an_instant_payment_interrupted_by_an_outage_finishes_on_the_next_tick() {
+    let mut w = world();
+    w.svc.add_merchant(OTHER_SHOP, 20_000);
+    let info = w.svc.quote(BUYER, OTHER_SHOP, 5_000, 0).unwrap();
+    let pid = w.esc.pay(BUYER, &info, 5_000).unwrap();
+    let mut f = Flaky { esc: w.esc, before: true, after: false, reads: false };
+    let o = w.svc.open(&mut f, pid, 0).unwrap();
+    f.before = false;
+    w.svc.tick(&mut f, 1);
+    assert_eq!(w.svc.order(o).unwrap().status, Status::Released);
+}
+
+#[test]
+fn if_the_service_comes_back_after_expiry_it_refunds_the_buyer() {
+    let mut w = world();
+    let o = buy(&mut w, SHOP, 5_000, 0);
+    w.svc.tick(&mut w.esc, 30 * DAY);
+    assert_eq!(w.svc.order(o).unwrap().status, Status::Cancelled(CancelReason::Expired));
+    assert_eq!(w.esc.balance(BUYER), 1_000_000);
+}
+
+#[test]
+fn confirming_delivery_again_after_a_lost_answer_succeeds() {
+    let (mut svc, mut f, o) = flaky();
+    let m = svc.order(o).unwrap().release_message();
+    f.after = true;
+    assert_eq!(svc.release_early(&mut f, o, &sign(1, &m), HOUR), Err(Error::Escrow(EscrowError::Unavailable)));
+    f.after = false;
+    svc.release_early(&mut f, o, &sign(1, &m), HOUR).unwrap();
+    assert_eq!(svc.order(o).unwrap().status, Status::Released);
+    assert_eq!(f.esc.balance(SHOP), net(5_000));
 }

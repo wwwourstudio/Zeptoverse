@@ -100,11 +100,23 @@ jobs:
         with:
           components: clippy
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-features --all-targets -- -D warnings
       - name: No unsafe Rust
         run: grep -q '#!\[forbid(unsafe_code)\]' src/lib.rs && ! grep -rn '\bunsafe\b' src/
-      - name: Rules and red army (20,000 checkout attackers, expect 0 break-ins)
-        run: cargo test --release --locked -- --nocapture
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Rebuild Coinbase's escrow from its source and compare with contracts.json
+        run: |
+          npm ci --prefix contracts
+          git init -q /tmp/escrow && cd /tmp/escrow
+          git fetch -q --depth 1 https://github.com/base/commerce-payments b748fdd7a830a655a19a530edcf2a94b9dc7d25f
+          git checkout -q FETCH_HEAD
+          git submodule update -q --init --depth 1 lib/solady lib/spend-permissions
+          git -C lib/spend-permissions submodule update -q --init --depth 1 lib/openzeppelin-contracts
+          node "$GITHUB_WORKSPACE/checkout/contracts/build.mjs" /tmp/escrow --check
+      - name: Rules, red army (20,000 checkout attackers, expect 0 break-ins) and the real escrow contract
+        run: cargo test --release --locked --all-features -- --nocapture
       - name: Demo
         run: cargo run --release --locked --example demo
 

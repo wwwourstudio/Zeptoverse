@@ -1,0 +1,7 @@
+{
+  "name": "checkout-contracts",
+  "private": true,
+  "type": "module",
+  "description": "Compiles the escrow contracts the chain tests run against, and provides the local test chain",
+  "dependencies": { "@foundry-rs/anvil": "1.7.1", "solc": "0.8.28" }
+}
