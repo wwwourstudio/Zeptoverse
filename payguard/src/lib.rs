@@ -11,7 +11,8 @@
 //!   - Refusing cancels it and flags the account for every supplier.
 //!   - A supplier can change its own account with a signature from its registered key; that change
 //!     is trusted without a hold. Signatures carry a counter, so they can't be replayed.
-//!   - Approvers are added or removed only with an existing approver's passkey, never by email.
+//!   - Approvers are added or removed, an account is marked "paid before", and a supplier's signing
+//!     key is registered only with an approver's passkey over a message naming exactly that change.
 //!   - Every decision is written to a hash-chained receipt log.
 #![forbid(unsafe_code)]
 
@@ -29,6 +30,8 @@ const TAG_REFUSE: N = 0x7061_7967_7561_7264_0002;
 const TAG_CHANGE: N = 0x7061_7967_7561_7264_0003;
 const TAG_ADD_APPROVER: N = 0x7061_7967_7561_7264_0004;
 const TAG_REMOVE_APPROVER: N = 0x7061_7967_7561_7264_0005;
+const TAG_KNOWN_GOOD: N = 0x7061_7967_7561_7264_0006;
+const TAG_SUPPLIER_KEY: N = 0x7061_7967_7561_7264_0007;
 
 /// A bank account, as the accounting system lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -298,11 +301,22 @@ impl Guard {
         self.suppliers.iter().find(|(o, s)| **o != id && s.account.fingerprint() == fp).map(|(o, _)| *o)
     }
 
-    /// Marks a supplier's current account as already proven (paid before payguard was installed).
-    pub fn mark_known_good(&mut self, supplier: u64) -> Result<(), Error> {
+    /// What an approver signs to mark a supplier's current account as paid before. It names the
+    /// account, so it can't be reused after the details change.
+    pub fn known_good_message(&self, supplier: u64) -> Result<Vec<N>, Error> {
+        let s = self.suppliers.get(&supplier).ok_or(Error::UnknownSupplier)?;
+        Ok(vec![TAG_KNOWN_GOOD, supplier as N, s.account.fingerprint(), self.admin_seq as N])
+    }
+
+    /// Marks a supplier's current account as already proven (paid before payguard was installed),
+    /// confirmed by an approver's passkey.
+    pub fn mark_known_good(&mut self, supplier: u64, approver: usize, sig: &Assertion) -> Result<(), Error> {
+        let msg = self.known_good_message(supplier)?;
+        self.check_approver(approver, &msg, sig)?;
         let s = self.suppliers.get_mut(&supplier).ok_or(Error::UnknownSupplier)?;
         let fp = s.account.fingerprint();
         s.confirmed = Some(fp);
+        self.admin_seq += 1;
         self.log(&Event::MarkedKnownGood { supplier, account: fp_hex(fp) });
         Ok(())
     }
@@ -326,7 +340,7 @@ impl Guard {
         if let Some(o) = self.shared_with(supplier, fp) {
             reasons.push(HoldReason::SharedAccount(o));
         }
-        let deadline = now + self.hold_ticks;
+        let deadline = now.saturating_add(self.hold_ticks);
         let (status, event) = if self.flagged.contains(&fp) {
             let st = Status::Cancelled(CancelReason::FlaggedAccount);
             (st, Event::PaymentCancelled { payment: id, supplier, amount, account: fp_hex(fp), reason: CancelReason::FlaggedAccount, approver: None })
@@ -409,10 +423,23 @@ impl Guard {
         self.flagged.contains(&account.fingerprint())
     }
 
-    /// Registers the key a supplier signs its own bank-detail changes with.
-    pub fn register_supplier_key(&mut self, supplier: u64, key: VerifyingKey) -> Result<(), Error> {
+    /// What an approver signs to register `key` as the supplier's signing key.
+    pub fn supplier_key_message(&self, supplier: u64, key: &VerifyingKey) -> Result<Vec<N>, Error> {
+        if !self.suppliers.contains_key(&supplier) {
+            return Err(Error::UnknownSupplier);
+        }
+        let h = blake3::derive_key("payguard supplier key v1", key.as_bytes());
+        Ok(vec![TAG_SUPPLIER_KEY, supplier as N, N::from_be_bytes(h[..16].try_into().unwrap()), self.admin_seq as N])
+    }
+
+    /// Registers the key a supplier signs its own bank-detail changes with, confirmed by an
+    /// approver's passkey. A key registered by anyone else could move the supplier's money.
+    pub fn register_supplier_key(&mut self, supplier: u64, key: VerifyingKey, approver: usize, sig: &Assertion) -> Result<(), Error> {
+        let msg = self.supplier_key_message(supplier, &key)?;
+        self.check_approver(approver, &msg, sig)?;
         let s = self.suppliers.get_mut(&supplier).ok_or(Error::UnknownSupplier)?;
         s.key = Some(key);
+        self.admin_seq += 1;
         self.log(&Event::SupplierKeyRegistered { supplier });
         Ok(())
     }

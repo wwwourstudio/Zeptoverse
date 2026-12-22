@@ -29,9 +29,19 @@ fn rec(id: u64, name: &str, n: &str) -> SupplierRecord {
 fn guard() -> Guard {
     let mut g = Guard::new(vec![passkey(1)], 48);
     g.sync(&[rec(1, "Acme Supplies Ltd", "11112222"), rec(2, "Northwind Traders", "33334444")], 0);
-    g.mark_known_good(1).unwrap();
-    g.mark_known_good(2).unwrap();
+    known_good(&mut g, 1);
+    known_good(&mut g, 2);
     g
+}
+
+fn known_good(g: &mut Guard, id: u64) {
+    let m = g.known_good_message(id).unwrap();
+    g.mark_known_good(id, 0, &approve_sig(1, &m)).unwrap();
+}
+
+fn register_key(g: &mut Guard, id: u64, key: ed25519_dalek::VerifyingKey) {
+    let m = g.supplier_key_message(id, &key).unwrap();
+    g.register_supplier_key(id, key, 0, &approve_sig(1, &m)).unwrap();
 }
 
 #[test]
@@ -177,7 +187,7 @@ fn an_account_shared_with_another_supplier_is_flagged() {
 fn a_supplier_signed_change_is_trusted_without_a_hold() {
     let mut g = guard();
     let sk = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
-    g.register_supplier_key(1, sk.verifying_key()).unwrap();
+    register_key(&mut g, 1, sk.verifying_key());
     let new = acct("55554444");
     let msg = zeptoverse::crypto::msg_bytes(&g.supplier_change_message(1, &new).unwrap());
     let ev = g.supplier_change(1, new.clone(), &sk.sign(&msg), 7).unwrap();
@@ -192,7 +202,7 @@ fn a_supplier_signed_change_is_trusted_without_a_hold() {
 fn a_forged_supplier_change_is_refused() {
     let mut g = guard();
     let sk = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
-    g.register_supplier_key(1, sk.verifying_key()).unwrap();
+    register_key(&mut g, 1, sk.verifying_key());
     let new = acct("55554444");
     let msg = zeptoverse::crypto::msg_bytes(&g.supplier_change_message(1, &new).unwrap());
     let thief = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
@@ -237,4 +247,39 @@ fn unknown_supplier_and_zero_amount_are_rejected() {
     let mut g = guard();
     assert_eq!(g.submit(99, 1, 0), Err(Error::UnknownSupplier));
     assert_eq!(g.submit(1, 0, 0), Err(Error::ZeroAmount));
+}
+
+#[test]
+fn marking_an_account_known_good_needs_an_approvers_passkey() {
+    let mut g = guard();
+    // A scammer who changed the details can't then declare the new account "paid before".
+    g.sync(&[rec(1, "Acme Supplies Ltd", "99998888"), rec(2, "Northwind Traders", "33334444")], 5);
+    let m = g.known_good_message(1).unwrap();
+    assert_eq!(g.mark_known_good(1, 0, &approve_sig(9, &m)), Err(Error::BadPasskey));
+    let p = g.submit(1, 100, 6).unwrap();
+    assert!(matches!(g.payment(p).unwrap().status, Status::Held { .. }));
+    // The approval names the account: it can't be reused after the details change again.
+    let m = g.known_good_message(1).unwrap();
+    let sig = approve_sig(1, &m);
+    g.sync(&[rec(1, "Acme Supplies Ltd", "77776666"), rec(2, "Northwind Traders", "33334444")], 7);
+    assert_eq!(g.mark_known_good(1, 0, &sig), Err(Error::BadPasskey));
+}
+
+#[test]
+fn registering_a_supplier_key_needs_an_approvers_passkey() {
+    let mut g = guard();
+    let thief = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
+    let m = g.supplier_key_message(1, &thief.verifying_key()).unwrap();
+    assert_eq!(g.register_supplier_key(1, thief.verifying_key(), 0, &approve_sig(9, &m)), Err(Error::BadPasskey));
+    let new = acct("55554444");
+    let msg = zeptoverse::crypto::msg_bytes(&g.supplier_change_message(1, &new).unwrap());
+    assert_eq!(g.supplier_change(1, new, &thief.sign(&msg), 7), Err(Error::NoSupplierKey));
+}
+
+#[test]
+fn a_deadline_far_in_the_future_does_not_overflow() {
+    let mut g = Guard::new(vec![passkey(1)], u64::MAX);
+    g.sync(&[rec(1, "Acme Supplies Ltd", "11112222")], 0);
+    let p = g.submit(1, 1, 5).unwrap();
+    assert_eq!(g.payment(p).unwrap().status, Status::Held { deadline: u64::MAX });
 }
