@@ -30,3 +30,7 @@
 /advisor/                  @wwwourstudio
 /service/src/risk.rs       @wwwourstudio
 /service/src/risk_weights.rs @wwwourstudio
+
+# The supplier payment guard: its rules and its attack tests.
+/payguard/src/              @wwwourstudio
+/payguard/tests/            @wwwourstudio

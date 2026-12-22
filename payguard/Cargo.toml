@@ -1,0 +1,20 @@
+[package]
+name = "payguard"
+version = "0.1.0"
+edition = "2021"
+description = "Hold the first payment to a changed supplier bank account until a named person confirms it with a passkey"
+license = "Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+# The engine's crypto only: passkey (WebAuthn) checks and the message format. No server.
+zeptoverse = { path = "../service", default-features = false }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize", "fast"] }
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+
+[dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
