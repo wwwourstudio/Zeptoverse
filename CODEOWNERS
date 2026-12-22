@@ -13,11 +13,15 @@
 /service/src/webauthn.rs   @wwwourstudio
 /service/src/wire.rs       @wwwourstudio
 /service/src/journal.rs    @wwwourstudio
+/service/src/chain.rs      @wwwourstudio
 /service/src/bin/server.rs @wwwourstudio
+# The admin console's page: it handles the admin token.
+/service/admin/            @wwwourstudio
 # The browser's signing core and the bundle pages load.
 /sdk/wasm/                 @wwwourstudio
 /sdk/dist/                 @wwwourstudio
 /sdk/build.sh              @wwwourstudio
+/sdk/build.mjs             @wwwourstudio
 
 /gpu/kernels/              @wwwourstudio
 /service/src/gpujob.rs     @wwwourstudio

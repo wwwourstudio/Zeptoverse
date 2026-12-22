@@ -189,6 +189,102 @@ export async function accountId(key, { origins } = {}) {
   return coreCall(await loadCore(), 'zv_account_id', { key: await keySpec(key, origins) }).id;
 }
 
+/* ---------- offline verification: a whole log, or one event ---------- */
+
+async function loadDeployment(deployment) {
+  if (typeof deployment === 'string') {
+    const r = await fetch(deployment);
+    if (!r.ok) throw new ZvError(`could not load deployment (${r.status})`);
+    deployment = await r.json();
+  }
+  const core = await loadCore();
+  return { core, info: coreCall(core, 'zv_load_deployment', deployment) };
+}
+
+async function textOf(f) {
+  if (typeof f === 'string') return { name: 'log', text: f };
+  if (f && typeof f.text === 'function') return { name: f.name ?? 'log', text: await f.text() };
+  throw new ZvError('log files must be strings, Files or Blobs');
+}
+
+/**
+ * Replays a log offline, from its deployment's genesis, with the server's own Rust (the same as
+ * `zeptoverse --full-replay`): every hash link, every signature, every proved rule. Pass the
+ * active log and, if it was rotated, its sealed segments (any order: they're sorted by where they
+ * start). No server is contacted.
+ *
+ *   const r = await Zeptoverse.verifyLog({ deployment, files: [segment1, log], checkpoints: ['120:ab…'] });
+ *   r.valid       // true, or false with r.error, r.file, r.line and r.seq (the last event that verified)
+ *   r.checkpoint  // 'SEQ:HASH' the log leads to: compare it with the server's /health
+ *
+ * The WebAssembly core holds one deployment: a Client on the same page should reconnect after.
+ */
+export async function verifyLog({ deployment, files, checkpoints = [], onProgress, batch = 2000 } = {}) {
+  const { core, info } = await loadDeployment(deployment);
+  const list = await Promise.all((Array.isArray(files) ? files : [files]).map(textOf));
+  if (!list.length) throw new ZvError('no log files given');
+  const parsed = list.map(({ name, text }) => {
+    const nl = text.indexOf('\n');
+    let from = 0;
+    try { from = Number(JSON.parse(nl < 0 ? text : text.slice(0, nl)).from_seq ?? 0); } catch { from = Infinity; }
+    return { name, text, from };
+  }).sort((a, b) => a.from - b.from);
+  coreCall(core, 'zv_log_begin', { checkpoints });
+  const warnings = [];
+  const fail = (error, file, line) => {
+    const st = coreCall(core, 'zv_log_status', {});
+    return { valid: false, error, file, line, seq: st.seq, fingerprint: info.fingerprint, warnings };
+  };
+  let total = 0;
+  for (const [fi, f] of parsed.entries()) {
+    const lines = f.text.split('\n');
+    // Every line the server acknowledged ends in a newline; bytes after the last one are a write a
+    // crash cut short, which the server drops too. Only the newest file may have them.
+    const tail = lines.pop();
+    if (tail !== '') {
+      if (fi !== parsed.length - 1) return fail(`${f.name} doesn't end with a whole line — a sealed segment was altered`, f.name, lines.length + 1);
+      warnings.push(`${f.name}: ignored a partial last line (a write a crash cut short; the server drops it too)`);
+    }
+    if (!lines.length) return fail(`${f.name} is empty`, f.name, 1);
+    try { coreCall(core, 'zv_log_header', { line: lines[0] }); }
+    catch (e) { return fail(`${f.name}: ${e.message}`, f.name, 1); }
+    for (let i = 1; i < lines.length; i += batch) {
+      try { coreCall(core, 'zv_log_lines', { lines: lines.slice(i, i + batch) }); }
+      catch (e) {
+        const st = coreCall(core, 'zv_log_status', {});
+        const at = st.seq - f.from + 2; // the failing event is seq + 1; the header is line 1
+        return fail(e.message, f.name, at);
+      }
+      total += Math.min(batch, lines.length - i);
+      if (onProgress) { onProgress({ file: f.name, events: total }); await new Promise((r) => setTimeout(r, 0)); }
+    }
+  }
+  let out;
+  try { out = coreCall(core, 'zv_log_end', {}); }
+  catch (e) { return { valid: false, error: e.message, seq: total, fingerprint: info.fingerprint, warnings }; }
+  return { valid: true, fingerprint: info.fingerprint, warnings, ...out };
+}
+
+/**
+ * Checks one event offline: its signatures against the deployment's keys. Give an event, or a
+ * log line (then its hash is checked against its content too). A cancel needs the transfer's
+ * `payer`; a freeze or release needs the account's `epoch`.
+ */
+export async function verifyEvent({ deployment, event, payer, epoch } = {}) {
+  const { core, info } = await loadDeployment(deployment);
+  let ev = typeof event === 'string' ? JSON.parse(event) : event;
+  let line = null;
+  if (ev && typeof ev === 'object' && 'hash' in ev && 'prev' in ev && 'event' in ev) {
+    line = coreCall(core, 'zv_check_line', { line: typeof event === 'string' ? event : JSON.stringify(ev) });
+    ev = line.event;
+  }
+  const req = { event: ev };
+  if (payer !== undefined) req.payer = nat(payer, 'payer');
+  if (epoch !== undefined) req.epoch = nat(epoch, 'epoch');
+  const r = coreCall(core, 'zv_verify', req);
+  return { ...r, fingerprint: info.fingerprint, line: line && { seq: line.seq, hash: line.hash, prev: line.prev } };
+}
+
 /* ---------- client ---------- */
 
 function checkServer(url, allowInsecure) {
@@ -529,5 +625,8 @@ export const connect = (o) => Client.connect(o);
 export const ready = () => loadCore().then(() => true);
 export const gpu = { open: (o = {}) => ZvGpu.open({ kernelSource: ZV_WGSL, ...o }), freivalds, matmulCPU, encodeMatrix, decodeMatrix, runCheckedJob };
 export const version = ZV_VERSION;
+/** sha256 of the WebAssembly core inside this bundle (the same Rust as the server, built reproducibly). */
+export const coreSha256 = ZV_WASM_SHA256;
+export const verify = { log: verifyLog, event: verifyEvent };
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, Key, Wallet, Passkey, Client, ZvError, gpu, version });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, verify, verifyLog, verifyEvent, Key, Wallet, Passkey, Client, ZvError, gpu, version, coreSha256 });

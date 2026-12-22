@@ -485,6 +485,11 @@ struct Shared {
     admin_token: Option<blake3::Hash>,
     /// What the standby last heard from its leader.
     follow: Arc<Mutex<FollowStatus>>,
+    /// For the admin console: when this process started, how it was started, and the last
+    /// time a standby asked for log lines (after which event).
+    started: std::time::Instant,
+    settings: Arc<Value>,
+    last_copy: Arc<Mutex<Option<(u64, std::time::Instant)>>>,
 }
 
 #[derive(Default, Clone)]
@@ -838,6 +843,8 @@ async fn get_log(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap,
     if !bearer_ok(&headers, tok) {
         return err(StatusCode::UNAUTHORIZED, "the replication token is required");
     }
+    let asked = q.get("after").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    *app.last_copy.lock().unwrap_or_else(|_| fatal("copy status")) = Some((asked, std::time::Instant::now()));
     let num = |k: &str, d: u64| q.get(k).map_or(Ok(d), |v| v.parse::<u64>().map_err(|_| format!("{k} must be a number")));
     let (after, limit, wait) = match (num("after", 0), num("limit", LOG_PAGE as u64), num("wait", 0)) {
         (Ok(a), Ok(l), Ok(w)) => (a, (l as usize).clamp(1, LOG_PAGE), w.min(30)),
@@ -940,6 +947,137 @@ async fn post_promote(AxState(app): AxState<Shared>, headers: axum::http::Header
         Ok(Err(e)) => err(StatusCode::CONFLICT, e),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"),
     }
+}
+
+/* ---------- Admin console ---------- */
+
+/// The console's files, compiled in. They hold no secrets: the page asks for the admin token and
+/// sends it with each request, so without the token it shows nothing.
+const ADMIN_PAGE: &str = include_str!("../../admin/index.html");
+const ADMIN_JS: &str = include_str!("../../admin/app.js");
+const ADMIN_CSS: &str = include_str!("../../admin/app.css");
+
+/// GET /admin (and its script and style). Only when started with --admin-token. The page may run
+/// only its own script and talk only to this server, and no other site may frame it.
+async fn admin_asset(AxState(app): AxState<Shared>, what: &'static str) -> Response {
+    use axum::http::header;
+    if app.admin_token.is_none() {
+        return err(StatusCode::NOT_FOUND, "the admin console is off (start with --admin-token)");
+    }
+    let (ty, body) = match what {
+        "js" => ("text/javascript; charset=utf-8", ADMIN_JS),
+        "css" => ("text/css; charset=utf-8", ADMIN_CSS),
+        _ => ("text/html; charset=utf-8", ADMIN_PAGE),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, ty),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// The sequence number a snapshot file is at (its first line), without loading the state.
+fn snapshot_seq(path: &str) -> Option<u64> {
+    use std::io::{BufRead, Read};
+    let mut first = String::new();
+    std::io::BufReader::new(std::fs::File::open(path).ok()?).take(4096).read_line(&mut first).ok()?;
+    serde_json::from_str::<Value>(&first).ok()?.get("seq")?.as_u64()
+}
+
+/// Most held transfers and recent events in one status answer.
+const ADMIN_LIST: usize = 100;
+
+/// GET /v1/admin/status: everything the console shows, behind the admin token. Work under the
+/// node lock is bounded (counts, and at most ADMIN_LIST entries); files are read outside it.
+async fn admin_status(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap) -> Response {
+    let Some(tok) = &app.admin_token else {
+        return err(StatusCode::NOT_FOUND, "the admin console is off (start with --admin-token)");
+    };
+    if !bearer_ok(&headers, tok) {
+        return err(StatusCode::UNAUTHORIZED, "the admin token is required");
+    }
+    let (seq, head) = app.commit.durable();
+    let (ledger, standby, base) = {
+        let n = lock(&app);
+        let st = &n.state;
+        // Held: queued transfers whose advice hold hasn't run out. Newest first, a bounded scan.
+        let held: Vec<Value> = st.advice.iter().rev().take(ADMIN_LIST * 50)
+            .filter(|(_, &until)| until > st.now)
+            .filter_map(|(&id, _)| st.queue.get(id))
+            .take(ADMIN_LIST)
+            .map(|e| entry_json(st, e))
+            .collect();
+        (json!({
+            "now": s(st.now), "supply": s(st.supply), "accounts": st.account_set.len(), "queued": st.queue.len(),
+            "settled": st.settled_total, "nextId": s(st.next_id),
+            "frozen": st.frozen.iter().take(ADMIN_LIST).map(|&k| s(k)).collect::<Vec<_>>(), "frozenCount": st.frozen.len(),
+            "tempFrozen": st.temp_frozen.iter().take(ADMIN_LIST).map(|t| json!({"id": s(t.0), "until": s(t.1)})).collect::<Vec<_>>(),
+            "held": held,
+        }), n.standby.clone(), n.journal.base)
+    };
+    let follow = app.follow.lock().unwrap_or_else(|_| fatal("follow status")).clone();
+    let copy = *app.last_copy.lock().unwrap_or_else(|_| fatal("copy status"));
+    // The newest events: from memory, or (after a restart, before any new write) from disk.
+    let from = seq.saturating_sub(20);
+    let lines = match app.commit.recent_after(from, 20).1 {
+        Some(l) if l.len() as u64 == seq - from => l,
+        _ => {
+            let path = app.log_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut out: Vec<String> = Vec::new();
+                while (out.len() as u64) < seq - from {
+                    match zeptoverse::journal::lines_after(&path, from + out.len() as u64, seq, 20) {
+                        Ok(more) if !more.is_empty() => out.extend(more),
+                        _ => break, // archived, or moved by a rotation just now: show what there is
+                    }
+                }
+                out
+            }).await.unwrap_or_default()
+        }
+    };
+    let recent: Vec<Value> = lines.iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|l| json!({ "seq": l["seq"], "hash": l["hash"], "event": l["event"] }))
+        .rev()
+        .collect();
+    let log_path = app.log_path.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let segs = zeptoverse::journal::segments(&log_path).unwrap_or_default();
+        let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        json!({
+            "segments": segs.len(),
+            "firstOnDisk": segs.first().map_or(base + 1, |s| s.0),
+            "activeFrom": base + 1,
+            "bytes": segs.iter().map(|s| size(&s.2)).sum::<u64>() + size(&log_path),
+            "snapshot": snapshot_seq(&format!("{log_path}.snap")),
+            "baseSnapshot": snapshot_seq(&format!("{log_path}.base.snap")),
+        })
+    }).await.unwrap_or(Value::Null);
+    let mut v = json!({
+        "role": if standby.is_some() { "standby" } else { "leader" },
+        "ok": !(standby.is_some() && follow.stopped),
+        "version": env!("CARGO_PKG_VERSION"),
+        "fingerprint": format!("{:032x}", app.cfg.fingerprint),
+        "uptimeSecs": app.started.elapsed().as_secs(),
+        "seq": seq, "checkpoint": format!("{seq}:{head}"),
+        "settings": app.settings.as_ref().clone(),
+        "log": files,
+        "ledger": ledger,
+        "recent": recent,
+        "lastCopyRequest": copy.map(|(after, at)| json!({ "after": after, "secondsAgo": at.elapsed().as_secs() })),
+    });
+    if let Some(leader) = standby {
+        v["standby"] = json!({ "leader": leader, "following": follow.following, "leaderSeq": follow.leader_seq,
+                               "lag": follow.leader_seq.saturating_sub(seq), "stopped": follow.stopped, "error": follow.error });
+    }
+    Json(v).into_response()
 }
 
 /// Applies one log line copied from the leader: the chain must continue here, and the event must
@@ -1269,7 +1407,14 @@ async fn main() {
         node: Arc::new(Mutex::new(node)), commit, log_path: Arc::new(a.log.clone()),
         replication_token: token(&a.replication_token).map(|t| blake3::hash(t.as_bytes())),
         admin_token: token(&a.admin_token).map(|t| blake3::hash(t.as_bytes())),
-        follow: Default::default() };
+        follow: Default::default(), started: std::time::Instant::now(),
+        settings: Arc::new(json!({
+            "https": a.tls_cert.is_some(), "pqOnly": a.pq_only, "advisor": a.advisor_key.is_some(),
+            "snapshotEvery": a.snapshot_every, "rotateEvery": a.rotate_every, "keepSettled": a.keep_settled,
+            "replication": a.replication_token.is_some(), "corsOrigins": a.cors_origins,
+            "logFile": std::path::Path::new(&a.log).file_name().map(|f| f.to_string_lossy().to_string()),
+        })),
+        last_copy: Default::default() };
     if let (Some(leader), Some((agent, tok))) = (standby, follow_with) {
         let app = shared.clone();
         std::thread::spawn(move || follow(app, leader, agent, tok));
@@ -1294,6 +1439,10 @@ async fn main() {
         .route("/v1/events", post(post_event))
         .route("/v1/log", get(get_log))
         .route("/v1/promote", post(post_promote))
+        .route("/v1/admin/status", get(admin_status))
+        .route("/admin", get(|st: AxState<Shared>| admin_asset(st, "page")))
+        .route("/admin/app.js", get(|st: AxState<Shared>| admin_asset(st, "js")))
+        .route("/admin/app.css", get(|st: AxState<Shared>| admin_asset(st, "css")))
         .route("/v1/state", get(get_state))
         .route("/v1/accounts/:id", get(get_account))
         .route("/v1/alerts", get(alerts))

@@ -440,6 +440,20 @@ on "$LURL" state; cp state.json before.json; on "$SURL" same && ok "…and its s
 [ "$(hf "$SURL" checkpoint)" = "$(hf "$LURL" checkpoint)" ] && ok "…with the same hash chain (checkpoint $(hf "$SURL" checkpoint | cut -c1-20)…)" || bad "checkpoints differ"
 [ "$(hf "$SURL" role)" = standby ] && [ "$(hf "$SURL" following)" = True ] && [ "$(hf "$SURL" lag)" = 0 ] && ok "/health on the standby: role standby, following, lag 0" || bad "standby health: $(curl -sS $SURL/health)"
 [ "$(hf "$LURL" role)" = leader ] && ok "/health on the leader: role leader" || bad "leader health"
+# The admin console: on with --admin-token only; its page may run only its own script, talk only
+# to this server, and not be framed; its status needs the token.
+adm() { curl -sS -o adm.json -D adm.h -w '%{http_code}' "$@"; }
+af() { python3 -c "import json; d=json.load(open('adm.json')); print(repr(($1)))"; }
+C=$(adm "$LURL/admin"); C2=$(adm "$LURL/v1/admin/status"); [ "$C" = 404 ] && [ "$C2" = 404 ] && ok "admin console off without --admin-token (404)" || bad "console on the leader: $C $C2"
+C=$(adm "$SURL/admin"); [ "$C" = 200 ] && grep -qi "^content-security-policy:.*script-src 'self'.*connect-src 'self'.*frame-ancestors 'none'" adm.h && grep -qi '^x-frame-options: DENY' adm.h \
+  && ok "GET /admin: the console page, with a CSP that allows only its own script and this server, and no framing" || bad "console page: $C $(cat adm.h)"
+C=$(adm "$SURL/admin/app.js"); [ "$C" = 200 ] && grep -qi '^content-type: text/javascript' adm.h && ok "…its script" || bad "console script: $C"
+C=$(adm "$SURL/v1/admin/status"); C2=$(adm -H "authorization: Bearer $(cat wrongtok)" "$SURL/v1/admin/status")
+[ "$C" = 401 ] && [ "$C2" = 401 ] && ok "GET /v1/admin/status without the token, or with a wrong one: 401" || bad "status auth: $C $C2"
+C=$(adm -H "authorization: Bearer $(cat atok)" "$SURL/v1/admin/status")
+[ "$C" = 200 ] && [ "$(af "d['role'], d['standby']['lag'], d['standby']['following'], d['checkpoint']")" = "('standby', 0, True, '$(hf "$LURL" checkpoint)')" ] \
+  && [ "$(af "d['recent'][0]['seq'] == d['seq'] and len(d['recent']) == min(20, d['seq'])")" = True ] && [ "$(af "d['settings']['pqOnly']")" = True ] \
+  && ok "…with it: role, lag 0, the leader's checkpoint, the newest events, settings" || bad "status: $C $(head -c 300 adm.json)"
 C=$(on "$SURL" post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce 3999)")
 [ "$C" = 503 ] && grep -q "send events to the leader" body.json && grep -q "localhost:$LP" body.json && ok "the standby refuses writes (503) and names the leader" || bad "standby write: $C $(cat body.json)"
 T0=$(date +%s%N); rpay; rpay
@@ -483,6 +497,8 @@ sstart f.log $S3 "http://127.0.0.1:$FKP"; WPID=$!; up "http://127.0.0.1:$S3"; sl
 [ "$(hf "http://127.0.0.1:$S3" seq)" = 4 ] && [ "$(hf "http://127.0.0.1:$S3" ok)" = False ] && hf "http://127.0.0.1:$S3" error | grep -q "hash doesn't match" \
   && ok "a leader serving an edited event: the standby keeps the 4 events that verify, stops, and /health says ok:false ($(hf "http://127.0.0.1:$S3" error | cut -c1-60)…)" || bad "tampered feed: $(curl -sS http://127.0.0.1:$S3/health)"
 C=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$S3/v1/state"); [ "$C" = 200 ] && ok "…while still serving reads of what it verified" || bad "stopped standby reads: $C"
+C=$(adm -H "authorization: Bearer $(cat atok)" "http://127.0.0.1:$S3/v1/admin/status")
+[ "$(af "d['ok'], d['standby']['stopped'], 'hash' in d['standby']['error']")" = "(False, True, True)" ] && ok "…and the admin console shows it stopped, with the reason" || bad "stopped standby status: $C $(head -c 300 adm.json)"
 kill $WPID $FKPID; wait $WPID $FKPID 2>/dev/null
 # Failover: the leader dies; promotion needs the admin token (or SIGUSR1 on the machine).
 C=$(curl -sS -o pr.json -w '%{http_code}' -X POST "$SURL/v1/promote"); [ "$C" = 401 ] && ok "promotion without the admin token: 401" || bad "promote without token: $C"
@@ -495,6 +511,7 @@ C=$(curl -sS -o pr.json -w '%{http_code}' -X POST -H "authorization: Bearer $(ca
 on "$SURL" same && ok "…holding exactly what the old leader had acknowledged" || bad "promoted state differs"
 C=$(on "$SURL" post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce 3998)"); [ "$C" = 200 ] && ok "…and it takes events" || bad "promoted write: $C $(cat body.json)"
 C=$(curl -sS -o pr.json -w '%{http_code}' -X POST -H "authorization: Bearer $(cat atok)" "$SURL/v1/promote"); [ "$C" = 409 ] && ok "promoting it again: 409, already the leader" || bad "double promote: $C"
+C=$(adm -H "authorization: Bearer $(cat atok)" "$SURL/v1/admin/status"); [ "$(af "d['role'], 'standby' in d")" = "('leader', False)" ] && ok "…and its console says leader" || bad "promoted status: $(head -c 300 adm.json)"
 # The old leader comes back with history the new one doesn't have (it took an event alone): as a
 # standby of the new leader it refuses to copy anything, instead of silently forking.
 "$SRV" --deployment deployment.json --log lead.log --listen "127.0.0.1:$LP" --tls-cert hook.crt --tls-key hook.key --snapshot-every 0 >/dev/null 2>/dev/null & LPID=$!

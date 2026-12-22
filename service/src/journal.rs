@@ -6,22 +6,11 @@
 
 use crate::crypto::{Ed25519Auth, Sig};
 use crate::engine::{Event, State, N};
+use crate::chain::{link, parse_header, Header, Line};
 use crate::wire::{event_from_json, event_to_json};
-use serde_json::Value;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-
-#[derive(Serialize, Deserialize)]
-struct Header {
-    zeptoverse_log: u32,
-    fingerprint: String,
-    /// A rotated log continues the chain after event `from_seq`, whose hash is `from_head`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    from_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    from_head: Option<String>,
-}
 
 /// The sealed segments of a rotated log, oldest first: (first seq, last seq, path).
 pub fn segments(path: &str) -> Result<Vec<(u64, u64, String)>, String> {
@@ -70,21 +59,6 @@ fn recover_rotation(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-struct Line {
-    seq: u64,
-    prev: String,
-    hash: String,
-    event: Value,
-}
-
-fn link(prev: &str, event_json: &str) -> String {
-    let mut h = blake3::Hasher::new_derive_key("zeptoverse log v1");
-    h.update(prev.as_bytes());
-    h.update(event_json.as_bytes());
-    h.finalize().to_hex().to_string()
-}
-
 fn read_lines(path: &str, allow_torn: bool) -> Result<(Vec<String>, bool), String> {
     let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     // Every acknowledged line ends in a newline (written in one call, then fsync'd, then
@@ -95,14 +69,6 @@ fn read_lines(path: &str, allow_torn: bool) -> Result<(Vec<String>, bool), Strin
         all.pop();
     }
     Ok((all, torn))
-}
-
-fn parse_header(first: &str, fp: &str) -> Result<Header, String> {
-    let header: Header = serde_json::from_str(first).map_err(|e| format!("log header: {e}"))?;
-    if header.fingerprint != fp {
-        return Err(format!("log belongs to deployment {} but this deployment is {fp}; refusing to replay", header.fingerprint));
-    }
-    Ok(header)
 }
 
 /// The sequence number a log line starts with (`{"seq":N,...`), without parsing the rest.
@@ -158,32 +124,7 @@ pub fn lines_after(path: &str, after: u64, upto: u64, limit: usize) -> Result<Ve
     Ok(out)
 }
 
-/// Checks one log line received from another server (a standby's leader) against the chain as it
-/// stands here: it must be event `seq + 1`, continue `head`, and its hash must be the hash of its
-/// own event. Returns the event and its hash. This proves the line extends this log; whether the
-/// event is allowed (signatures, balances, holds) is the engine's to say when it is applied.
-pub fn check_line(text: &str, seq: u64, head: &str) -> Result<(Event<Sig>, String), String> {
-    let line: Line = serde_json::from_str(text).map_err(|e| format!("not a log line: {e}"))?;
-    let event = event_from_json(&line.event)?;
-    let ev_json = serde_json::to_string(&event_to_json(&event)).unwrap();
-    if line.seq != seq + 1 {
-        return Err(format!("expected event {} but got event {}", seq + 1, line.seq));
-    }
-    if line.prev != head {
-        return Err(format!("event {} doesn't continue this log (it follows {}, this log is at {head})", line.seq, line.prev));
-    }
-    if line.hash != link(head, &ev_json) {
-        return Err(format!("event {}'s hash doesn't match its content — altered in transit or at the source", line.seq));
-    }
-    Ok((event, line.hash))
-}
-
-/// The hash a log line carries, read without checking it (to compare a standby's head with the
-/// leader's line at the same position).
-pub fn line_hash(text: &str) -> Option<(u64, String)> {
-    let line: Line = serde_json::from_str(text).ok()?;
-    Some((line.seq, line.hash))
-}
+pub use crate::chain::{check_line, line_hash};
 
 /// A (seq, hash) the log must still contain: kept outside the server (a monitor, a witness,
 /// a printout), it turns "the log was cut short" from silent into fatal.

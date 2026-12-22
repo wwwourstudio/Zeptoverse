@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Zeptoverse admin</title>
+<link rel="stylesheet" href="/admin/app.css">
+<script type="module" src="/admin/app.js"></script>
+<body>
+<header class="bar">
+  <strong>Zeptoverse admin</strong>
+  <span id="role" class="pill" hidden></span>
+  <code id="fp" class="fp"></code>
+  <span class="spacer"></span>
+  <span id="updated" class="muted"></span>
+  <button id="lock" class="ghost" hidden>Lock</button>
+</header>
+
+<main>
+  <section id="login" class="card narrow">
+    <h2>Admin token</h2>
+    <p class="muted">The token in this server's <code>--admin-token</code> file. It stays in this tab only (cleared when you close it) and is sent to this server alone.</p>
+    <form id="login-form">
+      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="token" required>
+      <button type="submit">Open</button>
+    </form>
+    <p id="login-err" class="err" hidden></p>
+  </section>
+
+  <div id="dash" hidden>
+    <div class="grid">
+      <section class="card">
+        <h2>Health</h2>
+        <dl id="health"></dl>
+      </section>
+      <section class="card" id="standby-card" hidden>
+        <h2>Standby</h2>
+        <dl id="standby"></dl>
+        <button id="promote" class="danger">Promote to leader…</button>
+      </section>
+      <section class="card" id="repl-card">
+        <h2>Replication</h2>
+        <dl id="repl"></dl>
+      </section>
+      <section class="card">
+        <h2>Ledger</h2>
+        <dl id="ledger"></dl>
+      </section>
+      <section class="card">
+        <h2>Log on disk</h2>
+        <dl id="log"></dl>
+      </section>
+      <section class="card">
+        <h2>Settings</h2>
+        <dl id="settings"></dl>
+      </section>
+    </div>
+    <section class="card">
+      <h2>Held by the advisor <span id="held-n" class="count"></span></h2>
+      <p class="muted">Transfers the advisor flagged. They settle only after the hold, and their owner can cancel them meanwhile.</p>
+      <div id="held"></div>
+    </section>
+    <section class="card">
+      <h2>Frozen accounts <span id="frozen-n" class="count"></span></h2>
+      <div id="frozen"></div>
+    </section>
+    <section class="card">
+      <h2>Latest events</h2>
+      <p class="muted">The newest events on disk. To check the whole log independently, give it to the offline verify page (<code>sdk/dist/verify.html</code>): it must reach the checkpoint above.</p>
+      <div id="recent"></div>
+    </section>
+  </div>
+</main>
+
+<dialog id="promote-dlg">
+  <form method="dialog">
+    <h2>Promote this standby?</h2>
+    <p>It stops copying from <code id="dlg-leader"></code> and starts accepting events itself, from event <b id="dlg-seq"></b>.</p>
+    <p class="warn">Stop the old leader first. If both accept events, the ledger forks into two histories, and only one of them can be kept. This can't be undone from here.</p>
+    <label class="check"><input type="checkbox" id="dlg-fenced"> The old leader is stopped and can't come back by itself.</label>
+    <p id="dlg-err" class="err" hidden></p>
+    <div class="actions">
+      <button value="cancel" class="ghost">Cancel</button>
+      <button id="dlg-go" value="go" class="danger" disabled>Promote</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
