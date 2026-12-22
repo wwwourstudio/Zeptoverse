@@ -1,8 +1,7 @@
 //! The escrow the release service drives, as a trait, and a model of it for tests.
 //!
-//! The model follows the shape of Coinbase's Commerce Payments Protocol (authorize into escrow,
-//! then capture, void or reclaim). It is a model written from the protocol's public description,
-//! not the contract: the real one must be checked on a testnet (build plan, stage 1).
+//! The model follows Coinbase's Commerce Payments Protocol (`AuthCaptureEscrow` v1.1.0). It is a
+//! stand-in, not the contract: `tests/chain.rs` runs random steps on both and compares them.
 //!
 //! What the model guarantees, and the tests check:
 //! - only the payer puts money in, and the payment's terms (receiver, fee cap, expiry) are fixed
@@ -13,17 +12,36 @@
 use crate::Addr;
 use std::collections::BTreeMap;
 
-/// The terms the buyer's wallet signs.
+/// The terms the buyer's wallet signs: the same fields as the contract's `PaymentInfo`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PaymentInfo {
     pub operator: Addr,
     pub payer: Addr,
     pub receiver: Addr,
+    pub token: Addr,
     pub max_amount: u64,
+    /// The buyer's signature can't be used after this.
+    pub pre_approval_expiry: u64,
+    /// No capture from here on; the buyer can reclaim.
     pub authorization_expiry: u64,
+    pub refund_expiry: u64,
+    pub min_fee_bps: u16,
     pub max_fee_bps: u16,
     pub fee_receiver: Addr,
-    pub salt: u64,
+    pub salt: [u8; 32],
+}
+
+/// The escrow's own name for a payment: a hash of its terms.
+pub type PaymentId = [u8; 32];
+
+/// What the escrow says about a payment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaymentState {
+    pub info: PaymentInfo,
+    /// Still in escrow.
+    pub held: u64,
+    /// Already paid to the receiver (fee included).
+    pub captured: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,21 +57,32 @@ pub enum EscrowError {
     FeeTooHigh,
     Expired,
     NotExpired,
+    /// Nothing left in escrow to give back.
+    NothingHeld,
+    /// Refused for a reason not listed here.
+    Rejected,
+    /// The network failed or timed out. The step **may still have happened**: ask `payment`.
+    Unavailable,
 }
 
-/// What the release service needs from an escrow. A testnet adapter implements this later.
+/// What the release service needs from an escrow.
 pub trait Escrow {
-    /// The terms and the amount still held for a payment.
-    fn payment(&self, id: u64) -> Option<(PaymentInfo, u64)>;
-    fn capture(&mut self, caller: Addr, id: u64, amount: u64, fee_bps: u16, now: u64) -> Result<(), EscrowError>;
-    fn void(&mut self, caller: Addr, id: u64) -> Result<(), EscrowError>;
+    fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError>;
+    /// Pays `amount - fee` to the receiver and `fee` to the fee receiver.
+    fn capture(&mut self, caller: Addr, id: PaymentId, amount: u64, fee: u64, now: u64) -> Result<(), EscrowError>;
+    /// Returns everything still held to the payer.
+    fn void(&mut self, caller: Addr, id: PaymentId) -> Result<(), EscrowError>;
+}
+
+/// `bps` hundredths of a percent of `amount`, rounded down as the contract does.
+pub fn fee_of(amount: u64, bps: u16) -> u64 {
+    (amount as u128 * bps as u128 / 10_000) as u64
 }
 
 #[derive(Default)]
 pub struct ModelEscrow {
     balances: BTreeMap<Addr, u64>,
-    payments: Vec<(PaymentInfo, u64)>,
-    seen: BTreeMap<PaymentInfo, u64>,
+    payments: BTreeMap<PaymentId, PaymentState>,
 }
 
 impl ModelEscrow {
@@ -76,16 +105,14 @@ impl ModelEscrow {
     }
 
     pub fn held(&self) -> u64 {
-        self.payments.iter().map(|p| p.1).sum()
+        self.payments.values().map(|p| p.held).sum()
     }
 
-    /// The buyer's wallet signs the terms and moves the money into escrow.
-    pub fn pay(&mut self, caller: Addr, info: &PaymentInfo, amount: u64) -> Result<u64, EscrowError> {
+    /// The buyer signs the terms and the operator moves the money into escrow, in one step.
+    /// `caller` stands for whoever signed.
+    pub fn pay(&mut self, caller: Addr, info: &PaymentInfo, amount: u64) -> Result<PaymentId, EscrowError> {
         if caller != info.payer {
             return Err(EscrowError::NotPayer);
-        }
-        if self.seen.contains_key(info) {
-            return Err(EscrowError::AlreadyExists);
         }
         if amount == 0 {
             return Err(EscrowError::ZeroAmount);
@@ -93,71 +120,87 @@ impl ModelEscrow {
         if amount > info.max_amount {
             return Err(EscrowError::OverMax);
         }
+        let id = model_id(info);
+        if self.payments.contains_key(&id) {
+            return Err(EscrowError::AlreadyExists);
+        }
         let bal = self.balances.entry(caller).or_default();
         if *bal < amount {
             return Err(EscrowError::Insufficient);
         }
         *bal -= amount;
-        let id = self.payments.len() as u64;
-        self.payments.push((info.clone(), amount));
-        self.seen.insert(info.clone(), id);
+        self.payments.insert(id, PaymentState { info: info.clone(), held: amount, captured: 0 });
         Ok(id)
     }
 
     /// After expiry, the payer takes back whatever is still held.
-    pub fn reclaim(&mut self, caller: Addr, id: u64, now: u64) -> Result<(), EscrowError> {
-        let (info, left) = self.payments.get_mut(id as usize).ok_or(EscrowError::Unknown)?;
-        if caller != info.payer {
+    pub fn reclaim(&mut self, caller: Addr, id: PaymentId, now: u64) -> Result<(), EscrowError> {
+        let p = self.payments.get(&id).ok_or(EscrowError::Unknown)?;
+        if caller != p.info.payer {
             return Err(EscrowError::NotPayer);
         }
-        if now < info.authorization_expiry {
+        if now < p.info.authorization_expiry {
             return Err(EscrowError::NotExpired);
         }
-        let amount = std::mem::take(left);
-        let payer = info.payer;
-        *self.balances.entry(payer).or_default() += amount;
+        self.give_back(id)
+    }
+
+    fn give_back(&mut self, id: PaymentId) -> Result<(), EscrowError> {
+        let p = self.payments.get_mut(&id).ok_or(EscrowError::Unknown)?;
+        if p.held == 0 {
+            return Err(EscrowError::NothingHeld);
+        }
+        let amount = std::mem::take(&mut p.held);
+        *self.balances.entry(p.info.payer).or_default() += amount;
         Ok(())
     }
 }
 
+fn model_id(i: &PaymentInfo) -> PaymentId {
+    let mut h = blake3::Hasher::new_derive_key("checkout model escrow payment v1");
+    for a in [&i.operator, &i.payer, &i.receiver, &i.token, &i.fee_receiver] {
+        h.update(&a.0);
+    }
+    for n in [i.max_amount, i.pre_approval_expiry, i.authorization_expiry, i.refund_expiry, i.min_fee_bps as u64, i.max_fee_bps as u64] {
+        h.update(&n.to_be_bytes());
+    }
+    h.update(&i.salt);
+    *h.finalize().as_bytes()
+}
+
 impl Escrow for ModelEscrow {
-    fn payment(&self, id: u64) -> Option<(PaymentInfo, u64)> {
-        self.payments.get(id as usize).cloned()
+    fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError> {
+        Ok(self.payments.get(&id).cloned())
     }
 
-    fn capture(&mut self, caller: Addr, id: u64, amount: u64, fee_bps: u16, now: u64) -> Result<(), EscrowError> {
-        let (info, left) = self.payments.get_mut(id as usize).ok_or(EscrowError::Unknown)?;
-        if caller != info.operator {
+    fn capture(&mut self, caller: Addr, id: PaymentId, amount: u64, fee: u64, now: u64) -> Result<(), EscrowError> {
+        let p = self.payments.get_mut(&id).ok_or(EscrowError::Unknown)?;
+        if caller != p.info.operator {
             return Err(EscrowError::NotOperator);
-        }
-        if now >= info.authorization_expiry {
-            return Err(EscrowError::Expired);
         }
         if amount == 0 {
             return Err(EscrowError::ZeroAmount);
         }
-        if amount > *left {
-            return Err(EscrowError::OverCapturable);
-        }
-        if fee_bps > info.max_fee_bps {
+        if fee < fee_of(amount, p.info.min_fee_bps) || fee > fee_of(amount, p.info.max_fee_bps) {
             return Err(EscrowError::FeeTooHigh);
         }
-        *left -= amount;
-        let fee = (amount as u128 * fee_bps as u128 / 10_000) as u64;
-        let (receiver, fee_receiver) = (info.receiver, info.fee_receiver);
-        *self.balances.entry(receiver).or_default() += amount - fee;
-        *self.balances.entry(fee_receiver).or_default() += fee;
+        if now >= p.info.authorization_expiry {
+            return Err(EscrowError::Expired);
+        }
+        if amount > p.held {
+            return Err(EscrowError::OverCapturable);
+        }
+        p.held -= amount;
+        p.captured += amount;
+        *self.balances.entry(p.info.receiver).or_default() += amount - fee;
+        *self.balances.entry(p.info.fee_receiver).or_default() += fee;
         Ok(())
     }
 
-    fn void(&mut self, caller: Addr, id: u64) -> Result<(), EscrowError> {
-        let (info, left) = self.payments.get_mut(id as usize).ok_or(EscrowError::Unknown)?;
-        if caller != info.operator {
+    fn void(&mut self, caller: Addr, id: PaymentId) -> Result<(), EscrowError> {
+        if caller != self.payments.get(&id).ok_or(EscrowError::Unknown)?.info.operator {
             return Err(EscrowError::NotOperator);
         }
-        let amount = std::mem::take(left);
-        let payer = info.payer;
-        *self.balances.entry(payer).or_default() += amount;
-        Ok(())
+        self.give_back(id)
     }
 }

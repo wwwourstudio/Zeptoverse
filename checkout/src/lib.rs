@@ -9,25 +9,49 @@
 //! Like Zeptoverse, a hold settles when it ends unless someone cancels it.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "chain")]
+pub mod chain;
 pub mod escrow;
 
-use escrow::{Escrow, EscrowError, PaymentInfo};
+use escrow::{fee_of, Escrow, EscrowError, PaymentId, PaymentInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use zeptoverse::webauthn::{self, Assertion, Passkey};
 
-/// An address on the chain (a stand-in for a 20-byte address in this prototype).
-pub type Addr = u64;
+/// An address on the chain.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Addr(pub [u8; 20]);
+
+impl Addr {
+    /// A small made-up address, for tests and demos.
+    pub const fn test(n: u8) -> Addr {
+        let mut b = [0u8; 20];
+        b[19] = n;
+        Addr(b)
+    }
+}
+impl std::fmt::Display for Addr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "0x{}", hex::encode(self.0))
+    }
+}
+impl std::fmt::Debug for Addr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
 type N = u128;
 
 const TAG_CANCEL: N = 0x6368_6563_6b6f_7574_0001;
 const TAG_RELEASE: N = 0x6368_6563_6b6f_7574_0002;
 const DAY: u64 = 86_400;
 
-/// Starting defaults from the plan; amounts in cents, times in seconds.
+/// Starting defaults from the plan; amounts in the token's smallest unit, times in seconds.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub operator: Addr,
     pub fee_receiver: Addr,
+    pub token: Addr,
     /// Fee taken at release, in hundredths of a percent.
     pub fee_bps: u16,
     /// The published maximum, written into every payment's terms; the escrow enforces it.
@@ -38,20 +62,28 @@ pub struct Config {
     pub daily_limit: u64,
     /// How long after the longest hold the escrow's authorization expires.
     pub expiry_margin: u64,
+    /// How long the buyer has to sign and pay a quote.
+    pub quote_valid: u64,
+    /// Makes this service's payment ids its own. Pick a fresh random value for every start.
+    pub salt_seed: [u8; 32],
 }
 
 impl Config {
-    pub fn default_for(operator: Addr, fee_receiver: Addr) -> Config {
+    /// `dollar` is one dollar in the token's smallest unit: 1,000,000 for USDC.
+    pub fn default_for(operator: Addr, fee_receiver: Addr, token: Addr, dollar: u64, salt_seed: [u8; 32]) -> Config {
         Config {
             operator,
             fee_receiver,
+            token,
             fee_bps: 40,
             max_fee_bps: 50,
             first_order_hold: 7 * DAY,
             large_hold: DAY,
-            large_over: 50_000,
-            daily_limit: 100_000,
+            large_over: 500 * dollar,
+            daily_limit: 1_000 * dollar,
             expiry_margin: DAY,
+            quote_valid: 3_600,
+            salt_seed,
         }
     }
 }
@@ -69,13 +101,16 @@ pub enum CancelReason {
     Guardian,
     /// The buyer took the money back from the escrow after it expired.
     Reclaimed,
-    /// The escrow expired before the service could release; the buyer can reclaim.
+    /// The escrow expired before the service could release, so the buyer is refunded.
     Expired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Held { until: u64, reason: HoldReason },
+    /// A cancel was accepted but the escrow hasn't confirmed the refund. `tick` keeps trying, and
+    /// the order can no longer be released.
+    Cancelling(CancelReason),
     Released,
     Cancelled(CancelReason),
 }
@@ -107,11 +142,13 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Order {
     pub id: u64,
-    pub payment: u64,
+    pub payment: PaymentId,
     pub buyer: Addr,
     pub merchant: Addr,
     pub amount: u64,
     pub status: Status,
+    /// No hold applied when it was opened.
+    pub instant: bool,
 }
 
 impl Order {
@@ -121,13 +158,20 @@ impl Order {
             _ => 0,
         }
     }
+    /// Everything about the order, the escrow's own payment id included, so a signature fits only
+    /// this order on this chain and contract.
+    fn message(&self, tag: N) -> Vec<N> {
+        let n = |b: &[u8]| b.iter().fold(0, |x: N, &y| x << 8 | y as N);
+        let (p, m) = (&self.payment, &self.merchant.0);
+        vec![tag, self.id as N, n(&p[..16]), n(&p[16..]), self.amount as N, n(&m[..4]), n(&m[4..]), self.until() as N]
+    }
     /// What the buyer or guardian signs to cancel this exact order.
     pub fn cancel_message(&self) -> Vec<N> {
-        vec![TAG_CANCEL, self.id as N, self.payment as N, self.amount as N, self.merchant as N, self.until() as N]
+        self.message(TAG_CANCEL)
     }
     /// What the buyer signs to confirm delivery and release this exact order early.
     pub fn release_message(&self) -> Vec<N> {
-        vec![TAG_RELEASE, self.id as N, self.payment as N, self.amount as N, self.merchant as N, self.until() as N]
+        self.message(TAG_RELEASE)
     }
 }
 
@@ -182,10 +226,10 @@ pub struct Service {
     cfg: Config,
     buyers: BTreeMap<Addr, Buyer>,
     merchants: BTreeMap<Addr, Merchant>,
-    quotes: BTreeMap<u64, (PaymentInfo, bool)>,
+    quotes: BTreeMap<[u8; 32], (PaymentInfo, bool)>,
     next_salt: u64,
     orders: Vec<Order>,
-    opened: BTreeSet<u64>,
+    opened: BTreeSet<PaymentId>,
     receipts: Vec<Receipt>,
 }
 
@@ -239,14 +283,22 @@ impl Service {
         if amount == 0 {
             return Err(Error::ZeroAmount);
         }
-        let salt = self.next_salt;
+        let mut h = blake3::Hasher::new_derive_key("checkout quote salt v1");
+        h.update(&self.cfg.salt_seed);
+        h.update(&self.next_salt.to_be_bytes());
+        let salt = *h.finalize().as_bytes();
         self.next_salt += 1;
+        let authorization_expiry = now.saturating_add(self.longest_hold()).saturating_add(self.cfg.expiry_margin);
         let info = PaymentInfo {
             operator: self.cfg.operator,
             payer: buyer,
             receiver: merchant,
+            token: self.cfg.token,
             max_amount: amount,
-            authorization_expiry: now.saturating_add(self.longest_hold()).saturating_add(self.cfg.expiry_margin),
+            pre_approval_expiry: now.saturating_add(self.cfg.quote_valid),
+            authorization_expiry,
+            refund_expiry: authorization_expiry,
+            min_fee_bps: 0,
             max_fee_bps: self.cfg.max_fee_bps,
             fee_receiver: self.cfg.fee_receiver,
             salt,
@@ -256,8 +308,9 @@ impl Service {
     }
 
     /// The buyer has paid into escrow: decide now, by trust level, whether to release or hold.
-    pub fn open<E: Escrow>(&mut self, esc: &mut E, payment: u64, now: u64) -> Result<u64, Error> {
-        let (info, held) = esc.payment(payment).ok_or(Error::UnknownPayment)?;
+    pub fn open<E: Escrow>(&mut self, esc: &mut E, payment: PaymentId, now: u64) -> Result<u64, Error> {
+        let state = esc.payment(payment).map_err(Error::Escrow)?.ok_or(Error::UnknownPayment)?;
+        let (info, held) = (state.info, state.held);
         if self.opened.contains(&payment) {
             return Err(Error::AlreadyOpen);
         }
@@ -315,7 +368,7 @@ impl Service {
             Some((reason, len)) => Status::Held { until: now + len, reason },
             None => Status::Held { until: now, reason: HoldReason::FirstOrder },
         };
-        self.orders.push(Order { id, payment, buyer: buyer_addr, merchant, amount, status });
+        self.orders.push(Order { id, payment, buyer: buyer_addr, merchant, amount, status, instant: hold.is_none() });
         match hold {
             Some((reason, len)) => {
                 let why = match reason {
@@ -323,29 +376,75 @@ impl Service {
                     HoldReason::Large => "large purchase",
                     HoldReason::DailyLimit => "over the daily limit",
                 };
-                self.log(format!("order {id}: {amount} cents to {merchant} held until {} ({why})", now + len));
+                self.log(format!("order {id}: {amount} to {merchant} held until {} ({why})", now + len));
             }
             None => {
-                self.log(format!("order {id}: {amount} cents to {merchant} accepted"));
-                self.release(esc, id, now, "instant")?;
+                self.log(format!("order {id}: {amount} to {merchant} accepted"));
+                match self.release(esc, id, now, "instant") {
+                    // Not confirmed yet: the order is open and `tick` finishes it.
+                    Ok(()) | Err(Error::Escrow(EscrowError::Unavailable)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(id)
     }
 
     fn release<E: Escrow>(&mut self, esc: &mut E, id: u64, now: u64, how: &str) -> Result<(), Error> {
-        let o = self.orders[id as usize].clone();
-        esc.capture(self.cfg.operator, o.payment, o.amount, self.cfg.fee_bps, now).map_err(Error::Escrow)?;
+        let o = &self.orders[id as usize];
+        let (payment, amount) = (o.payment, o.amount);
+        esc.capture(self.cfg.operator, payment, amount, fee_of(amount, self.cfg.fee_bps), now).map_err(Error::Escrow)?;
+        self.mark_released(id, how);
+        Ok(())
+    }
+
+    fn mark_released(&mut self, id: u64, how: &str) {
         self.orders[id as usize].status = Status::Released;
+        let o = &self.orders[id as usize];
+        let (buyer, merchant, instant, fee) = (o.buyer, o.merchant, o.instant, fee_of(o.amount, self.cfg.fee_bps));
         // A shop becomes familiar only once an order to it has gone through a hold the buyer
         // could cancel. An instant release (already familiar, or backed by a deposit) earns nothing.
-        if how != "instant" {
-            if let Some(b) = self.buyers.get_mut(&o.buyer) {
-                b.familiar.insert(o.merchant);
+        if !instant {
+            if let Some(b) = self.buyers.get_mut(&buyer) {
+                b.familiar.insert(merchant);
             }
         }
-        self.log(format!("order {id}: released to {} ({how}), fee {} bps", o.merchant, self.cfg.fee_bps));
-        Ok(())
+        self.log(format!("order {id}: released to {merchant} ({how}), fee {fee}"));
+    }
+
+    fn mark_cancelled(&mut self, id: u64, reason: CancelReason) {
+        self.orders[id as usize].status = Status::Cancelled(reason);
+        let why = match reason {
+            CancelReason::Buyer => "cancelled by buyer",
+            CancelReason::Guardian => "cancelled by guardian",
+            CancelReason::Reclaimed => "reclaimed by buyer",
+            CancelReason::Expired => "escrow expired before release",
+        };
+        self.log(format!("order {id}: {why}, refunded to buyer"));
+    }
+
+    /// Tries to finish an accepted cancel. If the escrow can't confirm it, the order stays
+    /// `Cancelling` and `tick` tries again.
+    fn finish_cancel<E: Escrow>(&mut self, esc: &mut E, id: u64, reason: CancelReason) {
+        if esc.void(self.cfg.operator, self.orders[id as usize].payment).is_ok() {
+            self.mark_cancelled(id, reason);
+        }
+    }
+
+    /// If the escrow no longer holds the money, an earlier step went through without us hearing.
+    /// Records what actually happened. Returns whether the order is now finished.
+    fn catch_up<E: Escrow>(&mut self, esc: &E, id: u64) -> Result<bool, EscrowError> {
+        let o = &self.orders[id as usize];
+        let p = esc.payment(o.payment)?.ok_or(EscrowError::Unknown)?;
+        if p.held > 0 {
+            return Ok(false);
+        }
+        match (p.captured > 0, o.status) {
+            (true, _) => self.mark_released(id, "confirmed late"),
+            (false, Status::Cancelling(reason)) => self.mark_cancelled(id, reason),
+            (false, _) => self.mark_cancelled(id, CancelReason::Reclaimed),
+        }
+        Ok(true)
     }
 
     fn held(&self, id: u64) -> Result<&Order, Error> {
@@ -356,7 +455,8 @@ impl Service {
         }
     }
 
-    /// The buyer, or their guardian, cancels a held order: the money goes back to the buyer.
+    /// The buyer, or their guardian, cancels a held order: the money goes back to the buyer. `Ok`
+    /// means the cancel stands; the status says whether the refund is confirmed yet.
     pub fn cancel<E: Escrow>(&mut self, esc: &mut E, id: u64, by: Canceller, sig: &Assertion, now: u64) -> Result<(), Error> {
         let o = self.held(id)?;
         if now > o.until() {
@@ -370,14 +470,14 @@ impl Service {
         if webauthn::check(key, &o.cancel_message(), sig).is_err() {
             return Err(Error::BadPasskey);
         }
-        let payment = o.payment;
-        esc.void(self.cfg.operator, payment).map_err(Error::Escrow)?;
-        let (reason, who) = match by {
-            Canceller::Buyer => (CancelReason::Buyer, "buyer"),
-            Canceller::Guardian => (CancelReason::Guardian, "guardian"),
+        let reason = match by {
+            Canceller::Buyer => CancelReason::Buyer,
+            Canceller::Guardian => CancelReason::Guardian,
         };
-        self.orders[id as usize].status = Status::Cancelled(reason);
-        self.log(format!("order {id}: cancelled by {who}, refunded to buyer"));
+        // Accept first, so a network failure can never turn a cancel into a release.
+        self.orders[id as usize].status = Status::Cancelling(reason);
+        self.log(format!("order {id}: cancel accepted"));
+        self.finish_cancel(esc, id, reason);
         Ok(())
     }
 
@@ -388,25 +488,32 @@ impl Service {
         if webauthn::check(&b.passkey, &o.release_message(), sig).is_err() {
             return Err(Error::BadPasskey);
         }
+        // An earlier try may have gone through without an answer.
+        if self.catch_up(esc, id).map_err(Error::Escrow)? {
+            return if self.orders[id as usize].status == Status::Released { Ok(()) } else { Err(Error::NotHeld) };
+        }
         self.release(esc, id, now, "buyer confirmed delivery")
     }
 
-    /// Releases every hold that has ended without a cancel. Returns the orders that changed.
+    /// Releases every hold that has ended without a cancel, and retries anything the escrow hasn't
+    /// confirmed. If the escrow can't be reached, orders wait for the next tick. Returns the
+    /// orders that changed.
     pub fn tick<E: Escrow>(&mut self, esc: &mut E, now: u64) -> Vec<u64> {
-        let due: Vec<u64> = self.orders.iter().filter(|o| matches!(o.status, Status::Held { until, .. } if now > until)).map(|o| o.id).collect();
-        for &id in &due {
-            let o = &self.orders[id as usize];
-            let left = esc.payment(o.payment).map_or(0, |p| p.1);
-            if left == 0 {
-                self.orders[id as usize].status = Status::Cancelled(CancelReason::Reclaimed);
-                self.log(format!("order {id}: buyer reclaimed the payment"));
-                continue;
-            }
-            if let Err(Error::Escrow(EscrowError::Expired)) = self.release(esc, id, now, "hold ended") {
-                self.orders[id as usize].status = Status::Cancelled(CancelReason::Expired);
-                self.log(format!("order {id}: escrow expired before release; buyer can reclaim"));
+        let due = |s: Status| matches!(s, Status::Held { until, .. } if now > until) || matches!(s, Status::Cancelling(_));
+        let todo: Vec<(u64, Status)> = self.orders.iter().filter(|o| due(o.status)).map(|o| (o.id, o.status)).collect();
+        for &(id, status) in &todo {
+            match (self.catch_up(esc, id), status) {
+                (Ok(false), Status::Cancelling(reason)) => self.finish_cancel(esc, id, reason),
+                (Ok(false), _) => {
+                    let how = if self.orders[id as usize].instant { "instant" } else { "hold ended" };
+                    if let Err(Error::Escrow(EscrowError::Expired)) = self.release(esc, id, now, how) {
+                        self.orders[id as usize].status = Status::Cancelling(CancelReason::Expired);
+                        self.finish_cancel(esc, id, CancelReason::Expired);
+                    }
+                }
+                _ => {}
             }
         }
-        due
+        todo.into_iter().filter(|&(id, s)| self.orders[id as usize].status != s).map(|(id, _)| id).collect()
     }
 }

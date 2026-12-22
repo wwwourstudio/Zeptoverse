@@ -10,12 +10,12 @@ use zeptoverse::webauthn::{sign_for_test, Assertion, Passkey};
 
 const RP: &str = "pay.example";
 const ORIGIN: &str = "https://pay.example";
-const OPERATOR: Addr = 1;
-const FEES: Addr = 2;
-const BUYER: Addr = 10;
-const SHOP: Addr = 20;
-const SHOP2: Addr = 21;
-const THIEF: Addr = 99;
+const OPERATOR: Addr = Addr::test(1);
+const FEES: Addr = Addr::test(2);
+const BUYER: Addr = Addr::test(10);
+const SHOP: Addr = Addr::test(20);
+const SHOP2: Addr = Addr::test(21);
+const THIEF: Addr = Addr::test(99);
 const DAY: u64 = 86_400;
 const MINT: u64 = 10_000_000;
 const KINDS: u64 = 14;
@@ -69,7 +69,7 @@ fn check(svc: &Service, esc: &ModelEscrow, orders: &[u64], strays: u64) -> Resul
                 fees += fee;
                 if o.merchant == SHOP { shop += o.amount - fee } else { shop2 += o.amount - fee }
             }
-            Status::Held { .. } => held += o.amount,
+            Status::Held { .. } | Status::Cancelling(_) => held += o.amount,
             // A running service releases every hold well before the escrow expires.
             Status::Cancelled(CancelReason::Expired) => return Err(format!("order {id} expired unreleased")),
             Status::Cancelled(_) => {}
@@ -91,7 +91,7 @@ fn check(svc: &Service, esc: &ModelEscrow, orders: &[u64], strays: u64) -> Resul
 }
 
 fn round(rng: &mut Rng, kind: u64) -> Result<(), String> {
-    let mut svc = Service::new(Config::default_for(OPERATOR, FEES));
+    let mut svc = Service::new(Config::default_for(OPERATOR, FEES, Addr::test(3), 100, [7; 32]));
     svc.add_buyer(BUYER, passkey(1), Some(passkey(2))).unwrap();
     svc.add_merchant(SHOP, 0);
     svc.add_merchant(SHOP2, if rng.below(4) == 0 { 30_000 } else { 0 });
@@ -134,8 +134,8 @@ fn round(rng: &mut Rng, kind: u64) -> Result<(), String> {
     match kind {
         0 => { let _ = esc.capture(SHOP, pid, amount, 0, now); } // merchant takes it directly
         1 => { let _ = esc.void(THIEF, pid); let _ = esc.reclaim(THIEF, pid, u64::MAX); } // stranger
-        2 => { let _ = esc.capture(OPERATOR, pid, amount + 1 + rng.below(1_000), 40, now); } // over-capture
-        3 => { let _ = esc.capture(OPERATOR, pid, amount, 51 + rng.below(9_000) as u16, now); } // fee over the cap
+        2 => { let _ = esc.capture(OPERATOR, pid, amount + 1 + rng.below(1_000), 0, now); } // over-capture
+        3 => { let _ = esc.capture(OPERATOR, pid, amount, amount * 50 / 10_000 + 1 + rng.below(amount), now); } // fee over the cap
         4 => { // forged cancel
             let m = svc.order(target).unwrap().cancel_message();
             let _ = svc.cancel(&mut esc, target, Canceller::Buyer, &sign(wrong, &m), now);
@@ -173,7 +173,7 @@ fn round(rng: &mut Rng, kind: u64) -> Result<(), String> {
             let _ = svc.release_early(&mut esc, target, &sign(1, &m), now);
         }
         12 => { // the operator key captures after expiry
-            let _ = esc.capture(OPERATOR, pid, amount, 40, info.authorization_expiry + rng.below(DAY));
+            let _ = esc.capture(OPERATOR, pid, amount, 0, info.authorization_expiry + rng.below(DAY));
         }
         13 => { // forged quote with a fee cap above ours, the buyer signs it
             let mut q = svc.quote(BUYER, SHOP, amount, now).unwrap();
@@ -192,7 +192,7 @@ fn round(rng: &mut Rng, kind: u64) -> Result<(), String> {
     if after != before {
         return Err(format!("the attack changed the order: {before:?} -> {after:?}"));
     }
-    if held && esc.payment(pid).unwrap().1 != amount {
+    if held && esc.payment(pid).unwrap().unwrap().held != amount {
         return Err("the attack moved escrowed money".into());
     }
     check(&svc, &esc, &orders, strays)?;
