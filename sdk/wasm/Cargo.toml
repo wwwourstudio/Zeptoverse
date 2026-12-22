@@ -3,7 +3,7 @@ name = "zeptoverse-wasm"
 version = "0.1.0"
 edition = "2021"
 description = "Zeptoverse's signing, fingerprint and verification code, compiled to WebAssembly for the browser SDK"
-license = "MIT"
+license = "Apache-2.0"
 publish = false
 
 [lib]
