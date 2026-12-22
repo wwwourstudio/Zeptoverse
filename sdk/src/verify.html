@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="/*ZV_CSP*/">
+<meta name="referrer" content="no-referrer">
+<title>Zeptoverse — verify a log, offline</title>
+<style>/*ZV_STYLE*/</style>
+<body>
+<header>
+  <h1>Verify a Zeptoverse log</h1>
+  <p class="lede">Checks a ledger's log, or one event, on this computer, with the same Rust the server runs (compiled to WebAssembly).
+     Every hash link, every signature and every rule is checked again from the start. This page can't connect to anything: its
+     Content-Security-Policy forbids it, so your files never leave this computer.</p>
+  <p class="meta">SDK <span id="ver"></span> · WebAssembly core sha256 <code id="core"></code></p>
+</header>
+
+<section id="dep-card">
+  <h2><span class="n">1</span> The deployment</h2>
+  <p>The ledger's <code>deployment.json</code>: its accounts, keys and settings. Its fingerprint must match the log's, and it's the number to compare with what the ledger's operator publishes.</p>
+  <label class="drop" id="dep-drop"><input type="file" id="dep-file" accept=".json,application/json"><span>Choose <b>deployment.json</b>, or drop it here</span></label>
+  <div id="dep-out" class="out" hidden></div>
+</section>
+
+<section id="log-card">
+  <h2><span class="n">2</span> Verify a log</h2>
+  <p>The server's log file (<code>--log</code>). If it was rotated, add its sealed segments (<code>LOG.seg.…</code>) too, in any order: the whole chain is replayed from the first event.</p>
+  <label class="drop" id="log-drop"><input type="file" id="log-files" multiple><span>Choose the log files, or drop them here</span></label>
+  <ul id="log-list" class="files"></ul>
+  <label for="cps">Checkpoints you kept (optional), one <code>SEQ:HASH</code> per line. Each must be in the log, or it was rewritten or cut short:</label>
+  <textarea id="cps" rows="3" spellcheck="false" placeholder="1200:3f9a…"></textarea>
+  <button id="log-go" disabled>Verify the log</button>
+  <progress id="log-progress" hidden></progress>
+  <div id="log-out" class="out" hidden></div>
+</section>
+
+<section id="ev-card">
+  <h2><span class="n">3</span> Verify one event</h2>
+  <p>Paste an event (as sent to <code>/v1/events</code>) or a whole log line. Its signatures are checked against the deployment's keys; a log line's hash is checked against its content too.
+     (Whether the event was allowed where it sits takes the whole log: step 2.)</p>
+  <textarea id="ev" rows="5" spellcheck="false" placeholder='{"t":"submit","payer":"111", …}'></textarea>
+  <div class="row">
+    <label>Payer <input id="ev-payer" inputmode="numeric" placeholder="for a cancel"></label>
+    <label>Epoch <input id="ev-epoch" inputmode="numeric" placeholder="for a freeze or release"></label>
+  </div>
+  <button id="ev-go" disabled>Verify the event</button>
+  <div id="ev-out" class="out" hidden></div>
+</section>
+<footer>To trust this page, check its sha256 against the one published with the release, or build it yourself: <code>sdk/build.sh</code> makes the same bytes.</footer>
+
+<script type="module">/*ZV_SCRIPT*/</script>
+</body>
+</html>

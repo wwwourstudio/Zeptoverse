@@ -168,6 +168,8 @@ money or break the guarantees.
   - A broken chain, an event that no longer applies, or a log from another deployment stops the
     server from starting.
   - A partial last line from a crash is dropped. It was never acknowledged.
+  - The hash chain and its replay (`chain.rs`) use no files, so a standby checking its leader's
+    lines and a browser checking a log (`verify.html`) run the same code as the server's own replay.
   - If a write fails, the process exits rather than serve a state the disk doesn't have.
 - **HTTP (`bin/server.rs`).**
   - `POST /v1/events`, `GET /v1/state`, `GET /v1/accounts/{id}` and `GET /health`.
@@ -354,9 +356,35 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
   copy is still taking events, and two leaders make two histories. Restart a promoted server
   without `--follow`. An old leader that took events the new one never got refuses to follow it
   ("the logs have diverged") rather than silently fork; rejoin it as a standby from an empty log.
+- **The admin console.** On a server started with `--admin-token`, open `/admin`, paste the token,
+  and it shows what the server is doing, refreshed every 2 seconds:
+  - health, the durable checkpoint (with a copy button), uptime;
+  - on a standby: its leader, whether it's copying live, how far behind it is, and why it
+    stopped if it did, with a **Promote** button (it asks you to confirm the old leader is stopped
+    first);
+  - on a leader: whether it serves its log, and when a standby last asked for it;
+  - the ledger: clock, supply, accounts, queued and settled transfers, transfers the advisor is
+    holding, frozen accounts;
+  - the log on disk (sealed segments, size, snapshots), the server's settings, and the 20 newest
+    events.
+
+  It reads `GET /v1/admin/status`, which needs the token like `POST /v1/promote`. The token stays
+  in the browser tab (sessionStorage) and is sent only to this server. The page is compiled into
+  the binary and served with a Content-Security-Policy that allows only its own script, only
+  requests to this server, and no framing. Without `--admin-token`, `/admin` is a 404. It
+  changes nothing but promotion: freezes and the rest still need approvers' signatures.
+- **Check the log yourself, offline.** `sdk/dist/verify.html` is one file: open it from disk in a
+  browser, give it the deployment and the log (with its sealed segments, if it was rotated), and
+  it replays every event from genesis with the server's own Rust compiled to WebAssembly: every
+  hash link, every signature, every proved rule. It must reach the checkpoint the ledger shows
+  (`/health`, or the console); any checkpoints you kept must be in it. It names the file and line
+  of anything that doesn't verify, and also checks a single event or log line. Its
+  Content-Security-Policy forbids every connection, so the log never leaves the machine. It is
+  built reproducibly with the SDK (`sdk/build.sh`), so its sha256 can be checked against this
+  repository.
 - **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
   higher nonce is refused, and is re-signed.
-- **Not yet built:** automatic failover and synchronous replication (see above); a dashboard; post-quantum
+- **Not yet built:** automatic failover and synchronous replication (see above); post-quantum
   *signatures* (ML-DSA keys; today's keys are Ed25519, secp256k1 and P-256).
 
 ## Scale and performance
@@ -666,6 +694,9 @@ should behave the same, but try it on real devices before launch.
 - `cancel`, `settle`, `tick` (for a clock service), `advise` (for a risk advisor), `approveRelease` / `release`;
 - `signPay`, for offline signing;
 - `verify(event)`, which checks signatures against the deployment with no server involved;
+- `Zeptoverse.verifyLog({ deployment, files, checkpoints })`, which replays a whole log offline
+  (what `verify.html` runs) and returns its checkpoint, or the file and line where it stops
+  verifying; and `Zeptoverse.verifyEvent({ deployment, event })` for one event or log line;
 - `post(event)`, which sends any signed event.
 
 **How it's built:**
@@ -675,13 +706,14 @@ should behave the same, but try it on real devices before launch.
     checks exactly that.
   - The module has **no imports**: it can't reach the network, the page or storage. The build
     refuses a module that has any.
-- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 610 KB, 430 KB of
-  it the WebAssembly core). It holds the WebAssembly core, the WGSL kernel, the GPU module and
-  the SDK. Serve it compressed.
+- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 760 KB, 540 KB of
+  it the WebAssembly core, which now includes the engine so a browser can replay a log). It holds
+  the WebAssembly core, the WGSL kernel, the GPU module and the SDK. Serve it compressed. The same
+  build writes `sdk/dist/verify.html`, the SDK and the verify page in one file.
 - **Reproducible.** The same source and the same Rust (`rust-toolchain.toml`) build the same
   bytes on any machine: the core is built from a fixed path with the build machine's paths
   mapped out. CI rebuilds the bundle and fails if the committed one differs, so the file a page
-  loads can be checked against this repository (`sha256sum sdk/dist/zeptoverse.js`).
+  loads can be checked against this repository (`sha256sum sdk/dist/zeptoverse.js sdk/dist/verify.html`).
 
 **Safe defaults:**
 - **Fingerprint checks.** `connect` computes the deployment fingerprint in the browser and refuses
@@ -698,7 +730,7 @@ should behave the same, but try it on real devices before launch.
 no wildcard and no cookies, because every event carries its own signature.
 
 **Tested in headless Chrome:** `./sdk/test/e2e.sh` puts the SDK on its own origin, talking to a
-live ledger on another origin through real CORS. It runs 58 checks:
+live ledger on another origin through real CORS. It runs 84 checks:
 - byte-identical signatures with the CLI;
 - pinning, HTTPS and CORS refusals;
 - pay, settle and automatic nonces;
@@ -709,6 +741,13 @@ live ledger on another origin through real CORS. It runs 58 checks:
 - the advisor's per-transfer hold, live alerts through `watch()`, and the DON'T TRUST alarm
   (its "Cancel it" signs with the owner's key; alert text is never parsed as HTML);
 - key redaction.
+
+Then it opens `verify.html` from disk and gives it the logs those ledgers just wrote, through its
+real file pickers (20 checks): they verify to each ledger's own checkpoint, whole or split into
+segments in any order; a missing segment, one changed byte, a deleted event, a rewritten or
+cut-short checkpoint and another deployment's log are each caught and named; a torn last line is
+dropped as the server drops it; and the page makes no network request, even when its own code
+tries.
 
 I broke the SDK on purpose, and exactly the two affected checks failed.
 

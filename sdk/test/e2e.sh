@@ -62,3 +62,57 @@ python3 -m http.server $WEB --bind 127.0.0.1 --directory web >/dev/null 2>&1 & P
 trap 'kill $P1 $P2 $P3 $P4 $P5 2>/dev/null' EXIT
 sleep 1
 ZV_KX_URL="https://localhost:$PQ/" ZV_PASSKEYS="$W/passkeys.json" node "$ROOT/sdk/test/run-page.mjs" "http://localhost:$WEB/test.html"
+
+# The offline verify page (sdk/dist/verify.html), opened from disk, on the logs the ledgers above
+# just wrote: genuine ones must verify to the ledger's own checkpoint; altered, cut or mismatched
+# ones must not.
+CP_A=$(curl -sf http://127.0.0.1:$LEDGER/health | python3 -c "import json,sys; print(json.load(sys.stdin)['checkpoint'])")
+CP_C=$(curl -sf http://127.0.0.1:$ADV/health | python3 -c "import json,sys; print(json.load(sys.stdin)['checkpoint'])")
+mkdir verify && cp a.log c.log deployment.json verify/
+python3 - "$CP_A" "$CP_C" "$(cat web/fixtures.json)" <<'P'
+import json, sys
+cp_a, cp_c, fx = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+d = 'verify/'
+lines = open(d + 'a.log').read().split('\n')[:-1]
+head, ev = lines[0], lines[1:]
+n = len(ev); assert n >= 12, n
+h = json.loads(head)
+def seg(name, a, b, prev):  # events a..b (1-based) as a file that continues after event a-1
+    hd = dict(h) if a == 1 else dict(h, from_seq=a - 1, from_head=prev)
+    open(d + name, 'w').write(json.dumps(hd, separators=(',', ':')) + '\n' + '\n'.join(ev[a - 1:b]) + '\n')
+hash_of = lambda i: json.loads(ev[i - 1])['hash']
+k, m = n // 3, 2 * n // 3
+seg('a.log.seg.1', 1, k, None); seg('a.log.seg.2', k + 1, m, hash_of(k)); seg('a.log.active', m + 1, n, hash_of(m))
+x = next(i for i, l in enumerate(ev) if '"amount":"' in l)  # the first transfer: change its amount
+t = ev[x].replace('"amount":"', '"amount":"9', 1)
+open(d + 'tampered.log', 'w').write('\n'.join([head] + ev[:x] + [t] + ev[x + 1:]) + '\n')
+open(d + 'gap.log', 'w').write('\n'.join([head] + ev[:6] + ev[7:]) + '\n')
+open(d + 'torn.log', 'w').write('\n'.join(lines) + '\n' + ev[-1][:40])
+dep = json.load(open(d + 'deployment.json')); dep['salt'] = '424243'
+json.dump(dep, open(d + 'other-deployment.json', 'w'))
+three = f"3:{hash_of(3)}"
+ok, bad = 'out ok|', 'out bad|'
+ev_cli = json.dumps(fx['cliEvent'])
+altered = dict(fx['cliEvent'], amount='99999')
+cases = [
+  dict(name='shows the deployment and its fingerprint', deployment='deployment.json', want=ok, says=fx['fingerprint']),
+  dict(name='a real ledger log verifies to the ledger\'s own checkpoint', files=['a.log'], want=ok + '✓ This log is genuine', says=cp_a),
+  dict(name='the advisor ledger\'s log (with holds) verifies too', files=['c.log'], want=ok + '✓', says=cp_c),
+  dict(name='a rotated log: sealed segments + active log, in any order', files=['a.log.active', 'a.log.seg.2', 'a.log.seg.1'], want=ok + '✓', says=cp_a),
+  dict(name='a missing segment is named', files=['a.log.seg.1', 'a.log.active'], want=bad, says='a segment is missing'),
+  dict(name='a rotated log alone asks for its earlier segments', files=['a.log.active'], want=bad, says='add the sealed segments'),
+  dict(name='one altered byte is caught (and where)', files=['tampered.log'], want=bad, says=f'line {x + 2}'),
+  dict(name='a deleted event is caught', files=['gap.log'], want=bad, says='expected event 7'),
+  dict(name='a checkpoint you kept is found', files=['a.log'], checkpoints=[three], want=ok, says='1 of 1 found'),
+  dict(name='a checkpoint that differs means the log was rewritten', files=['a.log'], checkpoints=['3:' + 'ab' * 32], want=bad, says='rewritten'),
+  dict(name='a checkpoint past the end means the log was cut short', files=['a.log'], checkpoints=[f"{n + 5}:" + 'cd' * 32], want=bad, says='cut short'),
+  dict(name='a torn last line (crash) is dropped, as the server does', files=['torn.log'], want=ok + '✓', says='partial last line'),
+  dict(name='a log of another deployment is refused', deployment='other-deployment.json', files=['a.log'], want=bad, says='belongs to deployment'),
+  dict(name='one event: a genuine signature', event=ev_cli, want=ok + '✓ The signatures are genuine', says='111'),
+  dict(name='one event: an altered amount fails', event=json.dumps(altered), want=bad + '✗'),
+  dict(name='one log line: hash and signature checked', event=ev[0], want=ok, says='its hash matches'),
+  dict(name='one log line with an altered byte is refused', event=t, want=bad, says="hash doesn't match"),
+]
+json.dump(cases, open(d + 'verify-cases.json', 'w'))
+P
+node "$ROOT/sdk/test/verify-page.mjs" "$W/verify"

@@ -16,6 +16,7 @@ use zeptoverse::eip712;
 use zeptoverse::webauthn::{self, Assertion};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
+use zeptoverse::chain::Replay;
 use zeptoverse::engine::{self, Auth, Config, Event, N};
 use zeptoverse::wire::{event_from_json, event_to_json, num};
 
@@ -28,6 +29,15 @@ struct Loaded {
 thread_local! {
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static DEP: RefCell<Option<Loaded>> = const { RefCell::new(None) };
+    static REPLAY: RefCell<Option<Replaying>> = const { RefCell::new(None) };
+}
+
+/// A log being replayed (zv_log_begin … zv_log_end), with a tally of what it held.
+struct Replaying {
+    r: Replay,
+    kinds: std::collections::BTreeMap<&'static str, u64>,
+    /// Set once a line fails: the replay stops there for good.
+    failed: Option<String>,
 }
 
 /* ---------- memory ---------- */
@@ -397,5 +407,143 @@ pub extern "C" fn zv_message_bytes(ptr: *const u8, len: usize) -> i32 {
             .collect();
         let _ = with_dep(|l| Ok(l.deployment.salt)); // keep the deployment check uniform
         Ok(json!({ "hex": hex::encode(msg_bytes(&msg?)) }))
+    })())
+}
+
+/* ---------- replaying a whole log, offline ---------- */
+
+fn kind(e: &Event<Sig>) -> &'static str {
+    match e {
+        Event::Submit { .. } => "submit",
+        Event::Cancel { .. } => "cancel",
+        Event::Tick { .. } => "tick",
+        Event::Advise { .. } => "advise",
+        Event::Settle { .. } => "settle",
+        Event::Open { .. } => "open",
+        Event::Freeze { .. } => "freeze",
+        Event::Release { .. } => "release",
+    }
+}
+
+fn with_replay<T>(f: impl FnOnce(&mut Replaying) -> Result<T, String>) -> Result<T, String> {
+    REPLAY.with(|r| match &mut *r.borrow_mut() {
+        Some(p) => f(p),
+        None => Err("no log replay started (zv_log_begin)".into()),
+    })
+}
+
+/// Starts replaying a log of the loaded deployment from its genesis, exactly as the server does
+/// with --full-replay (the same Rust): every hash link, every signature, every proved rule.
+///   {checkpoints?: ["SEQ:HASH", …]} → {fingerprint}
+#[no_mangle]
+pub extern "C" fn zv_log_begin(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let (state, auth) = with_dep(|l| Ok((l.deployment.genesis()?, l.deployment.auth()?)))?;
+        let fp = format!("{:032x}", state.cfg.fingerprint);
+        let mut state = state;
+        state.settled_cap = Some(1024); // a replay keeps a bounded history, as the server can
+        let mut r = Replay::new(state, auth);
+        for c in v.get("checkpoints").and_then(|c| c.as_array()).into_iter().flatten() {
+            let c = c.as_str().ok_or("checkpoints are SEQ:HASH strings")?.trim();
+            let (a, b) = c.split_once(':').ok_or(format!("checkpoint {c} is not SEQ:HASH"))?;
+            r.expect(a.trim().parse().map_err(|_| format!("checkpoint {c}: bad sequence number"))?, b)?;
+        }
+        REPLAY.with(|p| *p.borrow_mut() = Some(Replaying { r, kinds: Default::default(), failed: None }));
+        Ok(json!({ "fingerprint": fp }))
+    })())
+}
+
+/// The next file's first line.   {line} → {seq}
+#[no_mangle]
+pub extern "C" fn zv_log_header(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let line = v.get("line").and_then(|x| x.as_str()).ok_or("missing line")?;
+        with_replay(|p| {
+            if let Some(e) = &p.failed {
+                return Err(e.clone());
+            }
+            p.r.header(line).inspect_err(|e| p.failed = Some(e.clone()))?;
+            Ok(json!({ "seq": p.r.seq }))
+        })
+    })())
+}
+
+/// The next event lines, in order.   {lines: [...]} → {seq, head}
+#[no_mangle]
+pub extern "C" fn zv_log_lines(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let lines = v.get("lines").and_then(|x| x.as_array()).ok_or("missing lines")?;
+        with_replay(|p| {
+            if let Some(e) = &p.failed {
+                return Err(e.clone());
+            }
+            for l in lines {
+                let text = l.as_str().ok_or("lines are strings")?;
+                match p.r.line(text) {
+                    Ok(e) => *p.kinds.entry(kind(&e)).or_default() += 1,
+                    Err(e) => {
+                        p.failed = Some(e.clone());
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(json!({ "seq": p.r.seq, "head": p.r.head }))
+        })
+    })())
+}
+
+/// Ends the replay and describes the state the log leads to.
+///   {} → {seq, checkpoint, checkpointsMatched, events, now, supply, accounts, queued, held, frozen, settled}
+#[no_mangle]
+pub extern "C" fn zv_log_end(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let _ = input(ptr, len)?;
+        let p = REPLAY.with(|r| r.borrow_mut().take()).ok_or("no log replay started (zv_log_begin)")?;
+        if let Some(e) = p.failed {
+            return Err(e);
+        }
+        p.r.finish()?;
+        let st = &p.r.state;
+        let s = |n: N| n.to_string();
+        let held: Vec<Value> = st.queue.iter_before(N::MAX)
+            .filter(|e| st.advice_hold(e.id) > st.now)
+            .take(1000)
+            .map(|e| json!({ "id": s(e.id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount), "heldUntil": s(st.advice_hold(e.id)) }))
+            .collect();
+        Ok(json!({
+            "seq": p.r.seq, "checkpoint": p.r.checkpoint(), "checkpointsMatched": p.r.matched,
+            "events": p.kinds, "now": s(st.now), "supply": s(st.supply),
+            "accounts": st.accounts.len(), "queued": st.queue.len(), "held": held,
+            "frozen": st.frozen.iter().map(|&k| s(k)).collect::<Vec<_>>(),
+            "settled": st.settled_total,
+        }))
+    })())
+}
+
+/// Where a replay is (after a failure too: the last event that verified).   {} → {seq, head, error?}
+#[no_mangle]
+pub extern "C" fn zv_log_status(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let _ = input(ptr, len)?;
+        with_replay(|p| Ok(json!({ "seq": p.r.seq, "head": p.r.head, "error": p.failed })))
+    })())
+}
+
+/// One log line on its own: its hash must be the hash of its event after its `prev`. (Whether it
+/// belongs in a given log, and whether the rules allow it there, takes the log: zv_log_*.)
+///   {line} → {seq, prev, hash, event}
+#[no_mangle]
+pub extern "C" fn zv_check_line(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let text = v.get("line").and_then(|x| x.as_str()).ok_or("missing line")?;
+        let raw: Value = serde_json::from_str(text).map_err(|e| format!("not a log line: {e}"))?;
+        let seq = raw.get("seq").and_then(|x| x.as_u64()).filter(|&s| s > 0).ok_or("a log line needs seq ≥ 1")?;
+        let prev = raw.get("prev").and_then(|x| x.as_str()).ok_or("a log line needs prev")?;
+        let (ev, hash) = zeptoverse::chain::check_line(text, seq - 1, prev)?;
+        Ok(json!({ "seq": seq, "prev": prev, "hash": hash, "event": event_to_json(&ev) }))
     })())
 }
