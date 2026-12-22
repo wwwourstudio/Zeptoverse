@@ -75,8 +75,8 @@ released, and checks the balances. Its header says what it needs.
 - The Lean traces check who can move money, where it goes and that it moves once. They don't check
   this service's own hold lengths, which differ from Lean's and aren't proved. The contract has no
   holds: only this service keeps the operator key from releasing early.
-- Not run on a public test network yet. The published contract addresses in `chain.rs` are unchecked
-  until then, and the test dollar on the local chain is ours, not USDC.
+- Not run on a public test network yet. `examples/testnet.rs` has passed on a private local copy of
+  Base Sepolia, with the published escrow and Circle's test USDC. The tests use our own test dollar.
 - One confirmation counts as final. Each step waits up to 60 seconds, one order at a time.
 - The hold rules follow Zeptoverse's idea, but this code is tested against the Lean machine, not proved.
 - Someone who steals the service's own key can pay the shop early or refund early. They can't send
