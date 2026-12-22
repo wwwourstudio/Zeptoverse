@@ -3,7 +3,7 @@ name = "zeptoverse"
 version = "0.1.0"
 edition = "2021"
 description = "Zeptoverse: the formally verified money state machine, as a service"
-license = "MIT"
+license = "Apache-2.0"
 rust-version = "1.89"   # File::try_lock (one writer per log)
 
 [lib]

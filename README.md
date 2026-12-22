@@ -798,3 +798,7 @@ After editing Zeptoverse, run `sha256sum Zeptoverse.lean > Zeptoverse.sha256`.
 epoch; it now names one transfer. A log that holds old-style `advise` events refuses to replay
 (the server says which line). Nothing else in the log format changed, so a log with no `advise`
 events replays as before.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
