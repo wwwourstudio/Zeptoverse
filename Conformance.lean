@@ -40,7 +40,7 @@ def main (args : List String) : IO Unit := do
   let count := (args.getD 0 "200").toNat!
   let len := (args.getD 1 "200").toNat!
   let out ← IO.FS.Handle.mk (args.getD 2 "vectors.jsonl") .write
-  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"advisorKey\":{demoCfg.advisorKey},\"maxAdvice\":{demoCfg.maxAdvice},\"maxAccounts\":{demoCfg.maxAccounts},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
+  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"advisorKey\":{demoCfg.advisorKey},\"maxAdvice\":{demoCfg.maxAdvice},\"maxAccounts\":{demoCfg.maxAccounts},\"groups\":{jl (demoCfg.groups.map fun g => jl [jn g.1, jn g.2])},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
   for i in [0:count] do
     let mut r : UInt64 := UInt64.ofNat (i * 7919 + 31337)
     let mut s := g0

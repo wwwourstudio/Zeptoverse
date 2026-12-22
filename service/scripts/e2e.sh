@@ -403,6 +403,39 @@ expect "a deployment without maxAccounts (cap 0) opens nothing" 422 "$($ZV open 
 grep -q "does not open" body.json && ok "…saying so" || bad "wrong reason: $(cat body.json)"
 stop
 
+echo "— velocity groups: a hold counts the payer's group, not everyone"
+PK_gina=$($ZV keygen gina)
+gdep() { cat > "$1" <<J
+{ "salt": "$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')",
+  "accounts": [ {"id": 111, "key": "$PK_olga", "balance": "1000000000"}, {"id": 222, "key": "$PK_oscar", "balance": "1000000000"},
+                {"id": 333, "key": "$PK_gina", "balance": "1000"} ],
+  "approvers": [ {"id": 1, "key": "$PK_ap1"}, {"id": 2, "key": "$PK_ap2"} ],
+  "clock": {"id": 9000, "key": "$PK_clock"}, "maxQueued": 3, "windowLen": 500, "freezeLen": 300, "groups": $2 }
+J
+}
+gstart() { "$SRV" --deployment "$1" --log "$1.log" --listen "127.0.0.1:$PORT" >/dev/null 2>srv.err & SPID=$!
+           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; kill -0 $SPID 2>/dev/null || return 1; sleep 0.1; done; return 1; }
+gid() { python3 -c "import json; print(json.load(open('body.json'))['id'])"; }
+gdep g1.json '[[222]]'
+gstart g1.json || bad "server with groups did not start: $(cat srv.err)"
+expect "Olga (group 0) queues 900M" 200 "$($ZV pay --deployment g1.json --key olga.key --payer 111 --payee 222 --amount 900000000 --nonce 1)"
+expect "Gina (group 0 too) pays Oscar 10" 200 "$($ZV pay --deployment g1.json --key gina.key --payer 333 --payee 222 --amount 10 --nonce 1)"
+expect "…and waits: her group just queued 900M" 422 "$($ZV settle --id "$(gid)")"
+expect "Oscar (group 1) pays Gina 10" 200 "$($ZV pay --deployment g1.json --key oscar.key --payer 222 --payee 333 --amount 10 --nonce 1)"
+expect "…and it settles at once: group 0's flow doesn't slow group 1" 200 "$($ZV settle --id "$(gid)")"
+expect "a transfer signed for the same deployment without groups is refused (groups are in the fingerprint)" 422 \
+  "$(gdep g0.json '[]'; $ZV pay --deployment g0.json --key oscar.key --payer 222 --payee 333 --amount 10 --nonce 2)"
+stop
+gstart g0.json || bad "server without groups did not start: $(cat srv.err)"
+expect "without groups (as before): Olga queues 900M" 200 "$($ZV pay --deployment g0.json --key olga.key --payer 111 --payee 222 --amount 900000000 --nonce 1)"
+expect "Oscar pays Gina 10" 200 "$($ZV pay --deployment g0.json --key oscar.key --payer 222 --payee 333 --amount 10 --nonce 1)"
+expect "…and waits: everyone is one group" 422 "$($ZV settle --id "$(gid)")"
+stop
+for bad_groups in '[[1]]' '[[222],[222]]' '[[]]'; do
+  gdep gbad.json "$bad_groups"
+  if gstart gbad.json; then bad "a deployment with groups $bad_groups started"; stop; else ok "groups $bad_groups are refused at startup: $(head -1 srv.err | sed 's/^.*invalid configuration: //; s/^[^:]*: [^:]*: //' | cut -c1-80)"; fi
+done
+
 echo "— standby replica: copies the leader's log over post-quantum HTTPS, re-checking everything"
 LP=$((PORT+20)); SP=$((PORT+21)); S3=$((PORT+22)); FKP=$((PORT+23)); CLP=$((PORT+24))
 LURL="https://localhost:$LP"; SURL="http://127.0.0.1:$SP"

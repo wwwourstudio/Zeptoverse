@@ -5,7 +5,7 @@ use zeptoverse::risk;
 
 fn cfg() -> Config {
     Config { salt: 1, accounts: vec![1, 2, 3], approvers: vec![10, 11], clock_key: 99, max_queued: 3,
-             window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 0 }
+             window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], fingerprint: 0 }
 }
 
 #[test]
@@ -18,7 +18,7 @@ fn timings() {
     for i in 0..1_000_000u128 { st.settled.push_back((e(i, if i % 1000 == 0 { 1 } else { 3 }), 1_000_000 - i)); }
     println!("building 1M settled by push: {:?}", t.elapsed());
     st.now = 1_000_001;
-    st.queue.insert(e(2_000_000, 1));
+    st.queue.insert(e(2_000_000, 1), 0);
     let addr = Default::default();
     let t = Instant::now();
     let n = 1000;
@@ -44,7 +44,7 @@ fn engine_scale() {
     for &n in &[1_000u128, 10_000, 100_000] {
         let accounts: Vec<N> = (0..n).collect();
         let cfg = Config { salt: 1, accounts: accounts.clone(), approvers: vec![n + 1, n + 2], clock_key: n + 9, max_queued: 3,
-                           window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 7 };
+                           window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], fingerprint: 7 };
         let bal = NatMap(accounts.iter().map(|&k| (k, 1_000_000_000_000)).collect());
         let mut st: State<DemoSig> = State::genesis(cfg.clone(), bal).unwrap();
         let a = DemoAuth;

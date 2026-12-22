@@ -112,6 +112,8 @@ fn rust_matches_lean_on_every_step() {
         max_advice: n(&h["maxAdvice"]),
         // Traces from before opening have no maxAccounts: 0, opening off, same hash as before.
         max_accounts: h.get("maxAccounts").map_or(0, n),
+        // Traces from before groups have none: one group for everyone, same hash as before.
+        groups: h.get("groups").map_or(vec![], |g| g.as_array().unwrap().iter().map(|x| (n(&x[0]), n(&x[1]))).collect()),
         fingerprint: 0,
     };
     cfg.validate().unwrap();

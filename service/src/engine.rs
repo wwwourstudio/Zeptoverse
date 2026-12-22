@@ -53,6 +53,11 @@ pub struct Config {
     /// Most accounts the ledger may hold (genesis ones included); 0 = opening accounts is off.
     #[serde(default)]
     pub max_accounts: N,
+    /// Velocity groups: (account, group), sorted by account, each account once. Velocity is
+    /// counted per group; every key not listed (accounts opened later included) is group 0.
+    /// Empty: one group for everyone, the hold and fingerprint from before groups existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<(N, N)>,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -61,6 +66,9 @@ pub struct Config {
 pub enum ConfigError {
     DuplicateAccounts,
     FewerThanTwoApprovers,
+    /// `groups` must be sorted by account with each account once (Lean takes the first match,
+    /// which for such a list is the only one).
+    GroupsNotSortedOrRepeated,
 }
 
 impl Config {
@@ -77,7 +85,18 @@ impl Config {
         if self.max_accounts != 0 {
             v.push(self.max_accounts);
         }
+        if !self.groups.is_empty() {
+            v.push(self.groups.len() as N);
+            for g in &self.groups {
+                v.extend([g.0, g.1]);
+            }
+        }
         v
+    }
+
+    /// Lean's `groupOf`: the group listed for `k`, else 0. O(log n): `groups` is sorted.
+    pub fn group_of(&self, k: N) -> N {
+        self.groups.binary_search_by_key(&k, |g| g.0).map_or(0, |i| self.groups[i].1)
     }
 
     /// Lean's `Config` can't be built without `accounts_nodup` and `approvers_ok`; neither can this.
@@ -90,6 +109,9 @@ impl Config {
         }
         if !valid_approvers(&self.approvers) {
             return Err(ConfigError::FewerThanTwoApprovers);
+        }
+        if !self.groups.windows(2).all(|w| w[0].0 < w[1].0) {
+            return Err(ConfigError::GroupsNotSortedOrRepeated);
         }
         Ok(())
     }
@@ -165,6 +187,13 @@ impl Wide {
     fn is_zero(&self) -> bool {
         self.hi == 0 && self.lo == 0
     }
+    /// `self - o`, for `o ≤ self` (a part of a sum taken from the sum).
+    fn minus(mut self, o: Wide) -> Wide {
+        let (l, b) = self.lo.overflowing_sub(o.lo);
+        self.lo = l;
+        self.hi = self.hi - o.hi - b as u128;
+        self
+    }
     /// The sum, or `None` past u128.
     pub fn exact(self) -> Option<N> {
         (self.hi == 0).then_some(self.lo)
@@ -196,11 +225,18 @@ pub struct Queue<S> {
     by_payer: BTreeMap<N, BTreeSet<N>>,
     payer_sum: BTreeMap<N, Wide>,
     total: Wide,
+    /// Sums per listed group (never group 0: that's `total` minus these, so a state from before
+    /// groups existed reads correctly).
+    #[serde(default)]
+    group_sum: BTreeMap<N, Wide>,
+    #[serde(default)]
+    grouped: Wide,
 }
 
 impl<S> Default for Queue<S> {
     fn default() -> Self {
-        Queue { by_id: BTreeMap::new(), by_payer: BTreeMap::new(), payer_sum: BTreeMap::new(), total: Wide::default() }
+        Queue { by_id: BTreeMap::new(), by_payer: BTreeMap::new(), payer_sum: BTreeMap::new(), total: Wide::default(),
+                group_sum: BTreeMap::new(), grouped: Wide::default() }
     }
 }
 
@@ -238,17 +274,32 @@ impl<S> Queue<S> {
     pub fn total(&self) -> Wide {
         self.total
     }
+    /// What group `g`'s keys have queued.
+    pub fn group_total(&self, g: N) -> Wide {
+        if g == 0 { self.total.minus(self.grouped) } else { self.group_sum.get(&g).copied().unwrap_or_default() }
+    }
     pub fn oldest_of(&self, p: N) -> Option<N> {
         self.by_payer.get(&p).and_then(|s| s.first().copied())
     }
-    pub fn insert(&mut self, e: Entry<S>) {
+    /// Queues `e`, whose payer is in group `g`.
+    pub fn insert(&mut self, e: Entry<S>, g: N) {
+        if g != 0 {
+            wide_add(&mut self.group_sum, g, e.amount);
+            self.grouped.add(e.amount);
+        }
         self.by_payer.entry(e.payer).or_default().insert(e.id);
         wide_add(&mut self.payer_sum, e.payer, e.amount);
         self.total.add(e.amount);
         self.by_id.insert(e.id, e);
     }
-    pub fn remove(&mut self, id: N) -> Option<Entry<S>> {
+    /// Removes transfer `id`; `group` gives a payer's group.
+    pub fn remove(&mut self, id: N, group: impl Fn(N) -> N) -> Option<Entry<S>> {
         let e = self.by_id.remove(&id)?;
+        let g = group(e.payer);
+        if g != 0 {
+            wide_sub(&mut self.group_sum, g, e.amount);
+            self.grouped.sub(e.amount);
+        }
         if let Some(s) = self.by_payer.get_mut(&e.payer) {
             s.remove(&id);
             if s.is_empty() {
@@ -268,6 +319,11 @@ pub struct Recent {
     items: VecDeque<(N, N, N)>,
     by_payer: BTreeMap<N, Wide>,
     total: Wide,
+    /// Sums per listed group, as in `Queue`.
+    #[serde(default)]
+    group_sum: BTreeMap<N, Wide>,
+    #[serde(default)]
+    grouped: Wide,
 }
 
 impl Recent {
@@ -280,18 +336,30 @@ impl Recent {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-    fn push(&mut self, r: (N, N, N)) {
+    fn group_total(&self, g: N) -> Wide {
+        if g == 0 { self.total.minus(self.grouped) } else { self.group_sum.get(&g).copied().unwrap_or_default() }
+    }
+    fn push(&mut self, r: (N, N, N), g: N) {
+        if g != 0 {
+            wide_add(&mut self.group_sum, g, r.1);
+            self.grouped.add(r.1);
+        }
         wide_add(&mut self.by_payer, r.0, r.1);
         self.total.add(r.1);
         self.items.push_front(r);
     }
     /// Keeps entries with `t < settledAt + w` (Lean's filter); they form a prefix.
-    fn prune(&mut self, t: N, w: N) {
+    fn prune(&mut self, t: N, w: N, group: impl Fn(N) -> N) {
         while let Some(&r) = self.items.back() {
             if lt_sum(t, r.2, w) {
                 break;
             }
             self.items.pop_back();
+            let g = group(r.0);
+            if g != 0 {
+                wide_sub(&mut self.group_sum, g, r.1);
+                self.grouped.sub(r.1);
+            }
             wide_sub(&mut self.by_payer, r.0, r.1);
             self.total.sub(r.1);
         }
@@ -443,10 +511,19 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     pub fn is_account(&self, k: N) -> bool {
         self.account_set.contains(&k)
     }
+    /// Lean's `recentGroup`: what group `g`'s keys moved out within the window.
+    pub fn recent_group(&self, g: N) -> N {
+        if self.cfg.window_len == 0 { 0 } else { self.recent.group_total(g).sat() }
+    }
+    /// Lean's `queuedGroup`.
+    pub fn queued_group(&self, g: N) -> N {
+        self.queue.group_total(g).sat()
+    }
     pub fn hold_of(&self, p: N, amt: N) -> N {
         let mine = self.recent_out(p).saturating_add(self.queued_by(p)).saturating_add(amt);
-        let all = self.recent_all().saturating_add(self.queued_all()).saturating_add(amt);
-        hold_for(mine).max(hold_for(all))
+        let g = self.cfg.group_of(p);
+        let grp = self.recent_group(g).saturating_add(self.queued_group(g)).saturating_add(amt);
+        hold_for(mine).max(hold_for(grp))
     }
     pub fn is_frozen(&self, k: N) -> bool {
         self.frozen.contains(&k) || self.temp_frozen.iter().any(|t| t.0 == k && self.now < t.1)
@@ -558,7 +635,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 };
                 self.next_id += 1;
                 self.last_nonce.set(payer, nonce);
-                self.queue.insert(entry);
+                let g = self.cfg.group_of(payer);
+                self.queue.insert(entry, g);
                 true
             }
             Event::Cancel { id, sig } => {
@@ -566,7 +644,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 if !a.verify(e.payer, &cancel_msg(&self.cfg, *id), sig) {
                     return false;
                 }
-                self.queue.remove(*id);
+                self.queue.remove(*id, |k| self.cfg.group_of(k));
                 self.advice.remove(id);
                 self.cancelled.push_front(*id);
                 true
@@ -580,9 +658,10 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 self.bal.set(e.payer, pb - e.amount);
                 let qb = self.bal.get(e.payee);
                 self.bal.set(e.payee, qb + e.amount);
-                self.queue.remove(*id);
+                let cfg = &self.cfg;
+                self.queue.remove(*id, |k| cfg.group_of(k));
                 self.advice.remove(id);
-                self.recent.push((e.payer, e.amount, self.now));
+                self.recent.push((e.payer, e.amount, self.now), cfg.group_of(e.payer));
                 self.settled.push_front((e, self.now));
                 self.settled_total += 1;
                 if let Some(cap) = self.settled_cap {
@@ -653,7 +732,8 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
                 }
                 self.now = t;
                 let w = self.cfg.window_len;
-                self.recent.prune(t, w);
+                let cfg = &self.cfg;
+                self.recent.prune(t, w, |k| cfg.group_of(k));
                 self.temp_frozen.retain(|x| t < x.1);
                 true
             }

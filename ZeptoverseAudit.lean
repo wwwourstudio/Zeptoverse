@@ -136,6 +136,16 @@ example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (k : Nat) (sig : S) (a
 -- 10. the hold counts recent outflow
 example : ∀ {S : Type} (s : State S) (p amt : Nat),
     holdFor (recentOut s p + queuedBy s p + amt) ≤ holdOf s p amt := @hold_counts_recent
+-- 18. the hold counts the payer's whole group
+example : ∀ {S : Type} (s : State S) (p amt : Nat),
+    holdFor (recentGroup s (groupOf s.cfg p) + queuedGroup s (groupOf s.cfg p) + amt) ≤ holdOf s p amt :=
+  @hold_counts_group
+-- 19. with no groups, the hold is exactly the global one
+example : ∀ {S : Type} (s : State S) (p amt : Nat), s.cfg.groups = [] →
+    holdOf s p amt = max (holdFor (recentOut s p + queuedBy s p + amt)) (holdFor (recentAll s + queuedAll s + amt)) :=
+  @hold_without_groups_is_global
+-- the group term is literally the group's: unlisted keys are group 0
+example : ∀ (c : Config) (k : Nat), (∀ g ∈ c.groups, g.1 ≠ k) → groupOf c k = 0 := groupOf_unlisted
 -- messages are bound to the configuration
 example : ∀ (c c' : Config) (p q a n : Nat), payMsg c p q a n = payMsg c' p q a n → configHash c = configHash c' :=
   pay_binds_config
@@ -343,10 +353,29 @@ def auditTests : List (String × Bool) :=
       let s := go [pay alice bob 1000 1, freezeBy [1] mallory 0, at' 10]
       let s2 := run demoAuth s [openBy 333 1]
       s2.queue.length == s.queue.length && s2.now == s.now && s2.bal alice == s.bal alice &&
-      isFrozen s2 mallory && s2.nextId == s.nextId)]
+      isFrozen s2 mallory && s2.nextId == s.nextId),
+   -- Round 9: velocity groups (bob and carol are group 5; everyone else, opened accounts too, group 0)
+   ("9.A a busy group doesn't slow another: group 0's flood leaves group 5's small transfer unheld",
+      let s := go [pay alice bob 1000 1, at' 10, .settle 0, pay mallory alice 900000000 1, pay bob carol 10 1,
+                   pay alice carol 10 2]
+      s.queue.any (fun e => e.payer == bob && e.hold == 0) &&
+      s.queue.any (fun e => e.payer == alice && decide (holdFor 900000000 ≤ e.hold))),
+   ("9.B splitting across one group's keys still waits for the group's total",
+      let s := go [pay alice bob 300000000 1, pay mallory carol 300000000 1, at' 200, .settle 0, .settle 1,
+                   pay bob alice 300000000 1, pay carol alice 300000000 1]
+      decide (holdFor 300000000 < holdFor 600000000) &&
+      s.queue.any (fun e => e.payer == carol && decide (holdFor 600000000 ≤ e.hold))),
+   ("9.C an opened account is in group 0: its flow counts with group 0's, never group 5's",
+      let s := go [openBy 333 1, pay alice 333 900000000 1, at' 100, .settle 0, pay 333 mallory 900000000 1]
+      groupOf demoCfg 333 == 0 && groupOf demoCfg carol == 5 && groupOf demoCfg alice == 0 &&
+      s.queue.any (fun e => e.payer == 333 && decide (holdFor 1800000000 ≤ e.hold))),
+   ("9.D groups are in the fingerprint: regrouping voids every signature; no groups hashes as before",
+      configHash ungroupedCfg != configHash demoCfg &&
+      configHash ungroupedCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50, 6] &&
+      (go [.submit alice bob 100 1 (sign alice (payMsg ungroupedCfg alice bob 100 1))]).queue.isEmpty)]
 end ZeptoverseAudit
 
-def declarationFloor : Nat := 410
+def declarationFloor : Nat := 420
 
 #eval show CommandElabM Unit from do
   let env ← getEnv
