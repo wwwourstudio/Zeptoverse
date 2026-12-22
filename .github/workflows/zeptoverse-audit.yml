@@ -90,12 +90,17 @@ jobs:
         run: cargo run --release --locked --example demo
 
   checkout:
+    needs: proofs
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: checkout
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: vectors
+          path: .
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: clippy
@@ -115,8 +120,8 @@ jobs:
           git submodule update -q --init --depth 1 lib/solady lib/spend-permissions
           git -C lib/spend-permissions submodule update -q --init --depth 1 lib/openzeppelin-contracts
           node "$GITHUB_WORKSPACE/checkout/contracts/build.mjs" /tmp/escrow --check
-      - name: Rules, red army (20,000 checkout attackers, expect 0 break-ins) and the real escrow contract
-        run: cargo test --release --locked --all-features -- --nocapture
+      - name: Rules, red army (20,000 checkout attackers, expect 0 break-ins), and all 300 Lean traces on the real escrow contract
+        run: ZV_VECTORS=../vectors.jsonl cargo test --release --locked --all-features -- --nocapture
       - name: Demo
         run: cargo run --release --locked --example demo
 

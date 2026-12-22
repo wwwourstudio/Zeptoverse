@@ -59,6 +59,11 @@ released, and checks the balances. Its header says what it needs.
   hold, release, cancel, reclaim, a late confirmation, and attacks with a stranger's key, a stolen
   operator key, changed terms and forged signatures. One runs 400 random steps on the contract and
   on the model, and compares every answer and balance.
+- `tests/traces.rs`: the proved Lean machine's traces, replayed as purchases through this service, on
+  the model and on Coinbase's contract. All 300 (60,000 steps) pass: 1,630 payments went into escrow,
+  871 were released and 532 refunded, and after each the money was where Lean says. 7,069 forged or
+  unfunded payments that Lean refused were tried anyway and refused too. CI exports the traces from
+  Lean on every push. Eight things broken on purpose were all caught.
 - `tests/attacks.rs`: 20,000 rounds over 14 strategies (`CHECKOUT_ATTACKS` sets the count). After
   each one, every cent is accounted for and nothing has reached the attacker.
 - Ten checks broken on purpose (passkeys, fee cap, who may capture, quoted terms, hold end, both
@@ -67,11 +72,13 @@ released, and checks the balances. Its header says what it needs.
 
 ## Limits
 
-- Not run on a public test network yet. The published contract addresses in `chain.rs` are unchecked
-  until then, and the test dollar on the local chain is ours, not USDC.
+- The Lean traces check who can move money, where it goes and that it moves once. They don't check
+  this service's own hold lengths, which differ from Lean's and aren't proved. The contract has no
+  holds: only this service keeps the operator key from releasing early.
+- Not run on a public test network yet. `examples/testnet.rs` has passed on a private local copy of
+  Base Sepolia, with the published escrow and Circle's test USDC. The tests use our own test dollar.
 - One confirmation counts as final. Each step waits up to 60 seconds, one order at a time.
-- The hold rules follow Zeptoverse's, but this code is not covered by the Lean proofs, and the Lean
-  traces have not been run against it.
+- The hold rules follow Zeptoverse's idea, but this code is tested against the Lean machine, not proved.
 - Someone who steals the service's own key can pay the shop early or refund early. They can't send
   money anywhere else: the buyer's signed terms fix the shop, the fee cap and the expiry.
 - Deposits are numbers the operator enters. Nothing checks they exist, and paying refunds out of

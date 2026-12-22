@@ -28,6 +28,10 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 name = "chain"
 required-features = ["chain"]
 
+[[test]]
+name = "traces"
+required-features = ["chain"]
+
 [[example]]
 name = "testnet"
 required-features = ["chain"]
