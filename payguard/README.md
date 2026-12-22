@@ -17,7 +17,10 @@ record, and the next payment goes to a scammer.
 - Refusing cancels it and flags the account, so no supplier can be paid there.
 - A supplier can change its own account with a signature from its registered key. That change is
   trusted without a hold: the start of a shared directory of verified accounts.
-- Approvers are added or removed only with an existing approver's passkey.
+- Setup steps that could open a back door also need an approver's passkey: adding or removing an
+  approver, marking an account as "paid before", and registering a supplier's signing key. Each
+  approval names exactly that change (the supplier, the account or key, and a counter), so it can't
+  be reused for another one.
 - Every step goes into a hash-chained receipt log; editing, removing or reordering an entry is found.
 
 ## Try it
@@ -32,17 +35,18 @@ cargo run --release --example demo
 cargo test --release
 ```
 
-- `tests/guard.rs`: 17 tests, one per rule above.
+- `tests/guard.rs`: 20 tests, one per rule above.
 - `tests/attacks.rs`: a red army of scammers. Each round changes a supplier's bank details and then
-  tries one of 12 ways to get the payment released without the real approver: their own passkey,
+  tries one of 14 ways to get the payment released without the real approver: their own passkey,
   replaying another payment's approval, an approval for a different amount, after the deadline, an
   unregistered approver slot, no user verification, a passkey for another site, adding their own
   approver, a forged supplier signature, waiting out the deadline, a refusal used as an approval,
-  and a look-alike supplier. `PAYGUARD_ATTACKS` sets the number of rounds (default 20,000). Expect 0
+  a look-alike supplier, marking the scam account as "paid before", and registering their own key
+  as the supplier's. `PAYGUARD_ATTACKS` sets the number of rounds (default 20,000). Expect 0
   break-ins. A second test checks the honest owner's confirmation always pays.
 
 Breaking a rule on purpose (no deadline check, a timeout that releases, no passkey check, flags
-ignored) makes these tests fail.
+ignored, an unguarded "paid before" or supplier-key step) makes these tests fail.
 
 ## Limits
 
@@ -51,7 +55,7 @@ This is a library with a demo, not a product yet:
 - No connector to a real accounting or payment system; `sync` takes the supplier list as data.
 - No phone app; the passkey check is real (the same WebAuthn code as Zeptoverse), the alert is not.
 - State lives in memory; nothing is saved to disk.
-- Account ownership isn't checked against a bank; suppliers' keys are registered by hand.
+- Account ownership isn't checked against a bank; an approver registers each supplier's key.
 - Look-alike names use simple rules (folded look-alike letters, company suffixes, edit distance ≤ 2),
   not a trained model.
 - The rules are tested, not yet proved in Lean.

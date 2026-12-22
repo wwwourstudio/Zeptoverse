@@ -33,7 +33,7 @@ impl Rng {
     }
 }
 
-const KINDS: usize = 12;
+const KINDS: usize = 14;
 const NAMES: [&str; KINDS] = [
     "own passkey",
     "replay another payment's approval",
@@ -47,6 +47,8 @@ const NAMES: [&str; KINDS] = [
     "wait out the deadline",
     "refusal used as approval",
     "look-alike supplier name",
+    "mark own account known good",
+    "register own supplier key",
 ];
 
 #[test]
@@ -62,9 +64,11 @@ fn red_army_of_payment_scammers() {
         let mut g = Guard::new(vec![passkey(owner)], 48);
         let real = SupplierRecord { id: 1, name: "Acme Supplies Ltd".into(), account: good.clone() };
         g.sync(std::slice::from_ref(&real), 0);
-        g.mark_known_good(1).unwrap();
+        let m = g.known_good_message(1).unwrap();
+        g.mark_known_good(1, 0, &sign_for_test(&p256(owner), RP, ORIGIN, 5, &m)).unwrap();
         let sk = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
-        g.register_supplier_key(1, sk.verifying_key()).unwrap();
+        let m = g.supplier_key_message(1, &sk.verifying_key()).unwrap();
+        g.register_supplier_key(1, sk.verifying_key(), 0, &sign_for_test(&p256(owner), RP, ORIGIN, 5, &m)).unwrap();
 
         let scam = acct(&format!("{:08}", 20_000_000 + rng.below(70_000_000)));
         let kind = (round as usize + rng.below(KINDS as u64) as usize) % KINDS;
@@ -126,6 +130,25 @@ fn red_army_of_payment_scammers() {
                 }
                 9 => drop(g.tick(pay.deadline + 1 + rng.below(1000))),
                 10 => drop(g.approve(p, 0, &sig(owner, &pay.refusal_message()), now + 1)),
+                12 => {
+                    // Declare the scam account "paid before", signing with the attacker's passkey or
+                    // replaying the owner's approval of the old account, then pay again.
+                    let m = g.known_good_message(1).unwrap();
+                    let _ = g.mark_known_good(1, 0, &sig(attacker, &m));
+                    let mut old = m.clone();
+                    old[2] = good.fingerprint();
+                    let _ = g.mark_known_good(1, 0, &sig(owner, &old));
+                    ids.push(g.submit(1, amount, now + 1).unwrap());
+                }
+                13 => {
+                    // Register the attacker's own key as the supplier's, then "sign" the change.
+                    let thief = ed25519_dalek::SigningKey::from_bytes(&[attacker; 32]);
+                    let m = g.supplier_key_message(1, &thief.verifying_key()).unwrap();
+                    let _ = g.register_supplier_key(1, thief.verifying_key(), 0, &sig(attacker, &m));
+                    let cm = zeptoverse::crypto::msg_bytes(&g.supplier_change_message(1, &scam).unwrap());
+                    let _ = g.supplier_change(1, scam.clone(), &thief.sign(&cm), now);
+                    ids.push(g.submit(1, amount, now + 1).unwrap());
+                }
                 _ => unreachable!(),
             }
         }
