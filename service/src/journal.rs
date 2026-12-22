@@ -89,37 +89,48 @@ pub fn lines_after(path: &str, after: u64, upto: u64, limit: usize) -> Result<Ve
     if want > upto || limit == 0 {
         return Ok(Vec::new());
     }
-    let file = segments(path)?.into_iter().find(|(a, b, _)| *a <= want && want <= *b).map(|s| s.2).unwrap_or_else(|| path.to_string());
-    let f = match File::open(&file) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()), // renamed by a rotation just now
-        Err(e) => return Err(format!("{file}: {e}")),
+    // The file holding `want`, then every later one: a page runs on across a segment's end.
+    let segs = segments(path)?;
+    let mut files: Vec<String> = match segs.iter().position(|(a, b, _)| *a <= want && want <= *b) {
+        Some(i) => segs[i..].iter().map(|s| s.2.clone()).collect(),
+        None => Vec::new(),
     };
-    let mut r = BufReader::new(f);
-    let mut out = Vec::new();
-    let mut buf = Vec::new();
-    let mut header = true;
-    loop {
-        buf.clear();
-        // A line is never longer than an event (64 KiB request limit) plus its chain fields.
-        if (&mut r).take(1 << 20).read_until(b'\n', &mut buf).map_err(|e| format!("{file}: {e}"))? == 0 || !buf.ends_with(b"\n") {
-            break;
+    files.push(path.to_string());
+    let mut out: Vec<String> = Vec::new();
+    for file in files {
+        let f = match File::open(&file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break, // renamed by a rotation just now
+            Err(e) => return Err(format!("{file}: {e}")),
+        };
+        let mut r = BufReader::new(f);
+        let mut buf = Vec::new();
+        let mut header = true;
+        loop {
+            buf.clear();
+            // A line is never longer than an event (64 KiB request limit) plus its chain fields.
+            if (&mut r).take(1 << 20).read_until(b'\n', &mut buf).map_err(|e| format!("{file}: {e}"))? == 0 || !buf.ends_with(b"\n") {
+                break;
+            }
+            if std::mem::take(&mut header) {
+                continue;
+            }
+            let Some(seq) = line_seq(&buf) else { return Err(format!("{file}: a line without a sequence number — the log was altered")) };
+            let next = want + out.len() as u64;
+            if seq < next {
+                continue;
+            }
+            if seq != next {
+                // `want` isn't on this machine any more (archived), or the files skip events: stop
+                // at what follows on without a gap.
+                return Ok(out);
+            }
+            if seq > upto || out.len() >= limit {
+                return Ok(out);
+            }
+            buf.pop();
+            out.push(String::from_utf8(std::mem::take(&mut buf)).map_err(|_| format!("{file}: not UTF-8 — the log was altered"))?);
         }
-        if std::mem::take(&mut header) {
-            continue;
-        }
-        let Some(seq) = line_seq(&buf) else { return Err(format!("{file}: a line without a sequence number — the log was altered")) };
-        if seq < want {
-            continue;
-        }
-        if out.is_empty() && seq != want {
-            return Ok(Vec::new()); // `want` isn't on this machine any more (archived)
-        }
-        if seq > upto || out.len() >= limit {
-            break;
-        }
-        buf.pop();
-        out.push(String::from_utf8(std::mem::take(&mut buf)).map_err(|_| format!("{file}: not UTF-8 — the log was altered"))?);
     }
     Ok(out)
 }
