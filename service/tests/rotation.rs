@@ -311,7 +311,7 @@ fn checkpoints_before_and_after_a_rotation() {
     let after: Checkpoint = j.checkpoint().parse().unwrap();
     drop(j);
     let all = [before.clone(), at.clone(), after.clone()];
-    let wrong = |c: &Checkpoint| Checkpoint { seq: c.seq, hash: "ab".repeat(32) };
+    let wrong = |c: &Checkpoint| Checkpoint { seq: c.seq, hash: "ab".repeat(32), state: None };
     // Full replay checks every checkpoint, in any segment.
     assert!(reopen(&d, None, &all).is_ok());
     for c in &all {
@@ -328,7 +328,7 @@ fn checkpoints_before_and_after_a_rotation() {
     }
     assert!(reopen(&d, Some(&base_snap(&d)), &[wrong(&before)]).is_ok());
     // A checkpoint past the end means the log was cut short, rotated or not.
-    let future = Checkpoint { seq: 40, hash: after.hash.clone() };
+    let future = Checkpoint { seq: 40, hash: after.hash.clone(), state: None };
     for sp in [None, Some(snap(&d))] {
         let e = reopen(&d, sp.as_deref(), std::slice::from_ref(&future)).err().unwrap();
         assert!(e.contains("cut short"), "{e}");

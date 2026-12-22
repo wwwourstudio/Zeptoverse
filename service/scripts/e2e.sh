@@ -16,7 +16,7 @@ field() { python3 -c "import json,sys; d=json.load(open('state.json')); print($1
 state() { curl -sS "$URL/v1/state" > state.json; }
 bal() { state; field "[a['balance'] for a in d['accounts'] if a['id']=='$1'][0]"; }
 start() { "$SRV" --deployment deployment.json --log zeptoverse.log --listen "127.0.0.1:$PORT" >/dev/null 2>srv.err & SPID=$!
-          for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; sleep 0.1; done; cat srv.err; return 1; }
+          for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && return 0; sleep 0.1; done; cat srv.err; return 1; }
 stop()  { kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; }
 
 for k in alice bob mallory carol ap1 ap2 ap3 clock advisor; do eval "PK_$k=$($ZV keygen $k)"; done
@@ -197,7 +197,7 @@ sleep 0.5
 grep -q "must be https://" err.txt && ok "an alert URL over plain http is refused at start" || bad "plain http alert URL accepted: $(cat err.txt)"
 "$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --alert-cmd "cat >> alerts.jsonl" \
   --alert-url "https://localhost:$HPORT/hook" --alert-ntfy "https://localhost:$HPORT/secret-topic-123" --alert-ca ca.crt >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 curl -sN --max-time 4 "$URL/v1/alerts?account=333" > sse.txt & SSE=$!
 sleep 0.3
 heldv() { python3 -c "import json; print(json.load(open('body.json')).get('held', False))"; }
@@ -244,7 +244,7 @@ state; cp state.json before.json; stop
 : > hook.jsonl; cp adv.log pq.log   # Dave's history, so the advisor holds the drain below
 "$SRV" --deployment adv.json --log pq.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --pq-only \
   --alert-url "https://localhost:$HPORT/hook" --alert-url "https://localhost:$((HPORT+1))/hook" --alert-ca ca.crt >/dev/null 2>pq.err & PQPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 post "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 444 --amount 880000 --nonce 13)" >/dev/null
 [ "$(heldv)" = "True" ] || bad "--pq-only run: the drain was not held: $(cat body.json)"
 sleep 2
@@ -254,7 +254,7 @@ grep -q '"id\\":\\"' hook.jsonl && ok "--pq-only: the alert reaches a receiver t
   || bad "--pq-only reached a classical receiver: $(cat old/hook.jsonl 2>/dev/null) / $(tail -3 pq.err)"
 kill $PQPID 2>/dev/null; wait $PQPID 2>/dev/null; kill $HOOK $OLD 2>/dev/null
 "$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 state; python3 -c "
 import json; a=json.load(open('before.json')); b=json.load(open('state.json')); a.pop('logHead',None); b.pop('logHead',None); raise SystemExit(a!=b)" && ok "advice is in the log: restart replays it exactly, without re-running the model" || bad "advisor state differs after restart"
 [ "$(bal 333)" = "890900" ] && ok "Dave lost nothing to the thief (900,000 − 9,100 to Bob)" || bad "Dave balance $(bal 333)"
@@ -266,7 +266,7 @@ tail -2 adv.log | python3 -c "import sys,json; t=[json.loads(l)['event']['t'] fo
 kill -9 $SPID; wait $SPID 2>/dev/null
 head -n -1 adv.log > a2.log && mv a2.log adv.log   # as if the advice never reached the disk
 "$SRV" --deployment adv.json --log adv.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 expect "after a crash that lost the advice, the restart assesses the transfer again: settling is refused" 422 "$($ZV settle --id $T3)"
 grep -q "on start" srv.err && ok "…and says so in its log" || bad "no startup message: $(cat srv.err)"
 expect "the owner cancels it" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $T3)"
@@ -275,7 +275,7 @@ stop
 if kill -0 $P2 2>/dev/null; then kill $P2; bad "server ran with a wrong advisor key"; else ok "a wrong advisor key is refused at start"; fi
 echo "— snapshots: restart without re-checking every signature"
 "$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 4 >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 for n in 1 2 3 4 5 6; do post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $((900 + n)))" >/dev/null
   I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); post "$($ZV settle --id $I)" >/dev/null; done
 sleep 0.5; state; cp state.json before.json; stop
@@ -283,7 +283,7 @@ sleep 0.5; state; cp state.json before.json; stop
 same() { state; python3 -c "
 import json; a=json.load(open('before.json')); b=json.load(open('state.json')); [d.pop(k,None) for d in (a,b) for k in ('logHead',)]; raise SystemExit(a!=b)"; }
 "$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 4 >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 grep -q "started from the snapshot" srv.err && same && ok "restart from the snapshot reaches the identical state" || bad "snapshot restart: $(cat srv.err)"
 stop
 python3 - <<'P'
@@ -291,11 +291,11 @@ m, b = open('snap.log.snap').read().split('\n', 1)
 open('snap.log.snap', 'w').write(m + '\n' + b.replace('"supply":"', '"supply":"9', 1) if '"supply":"' in b else m + '\n' + b.replace('"supply":', '"supply":9', 1))
 P
 "$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 0 >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 grep -q "ignoring snapshot" srv.err && same && ok "a tampered snapshot is ignored and the full replay is identical ($(grep -o 'ignoring snapshot ([^)]*' srv.err | cut -c19-))" || bad "tampered snapshot: $(cat srv.err)"
 stop
 "$SRV" --deployment deployment.json --log snap.log --listen "127.0.0.1:$PORT" --snapshot-every 4 >/dev/null 2>/dev/null & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 for n in 950 951; do post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $n)" >/dev/null
   I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); post "$($ZV settle --id $I)" >/dev/null; done
 sleep 0.5; stop   # a fresh, valid snapshot at 16
@@ -305,13 +305,15 @@ if kill -0 $P2 2>/dev/null; then kill $P2; bad "log cut behind its snapshot stil
 
 echo "— log rotation: sealed segments, archived once the snapshots are backed up"
 rstart() { "$SRV" --deployment deployment.json --log rot.log --listen "127.0.0.1:$PORT" --rotate-every 4 --snapshot-every 0 "$@" >/dev/null 2>srv.err & SPID=$!
-           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; sleep 0.1; done; return 1; }
+           for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && return 0; sleep 0.1; done; return 1; }
 rrefused() { "$SRV" --deployment deployment.json --log rot.log --listen "127.0.0.1:$PORT" "$@" >/dev/null 2>err.txt & P2=$!; sleep 1
              if kill -0 $P2 2>/dev/null; then kill $P2; wait $P2 2>/dev/null; return 1; fi; return 0; }
 rstart || bad "server with --rotate-every did not start"
 for n in 1 2 3 4 5 6 7; do post "$($ZV pay --key mallory.key --payer 666 --payee 777 --amount 10 --nonce $((1000 + n)))" >/dev/null
   I=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); post "$($ZV settle --id $I)" >/dev/null; done
-state; cp state.json before.json; RCP=$(curl -sS "$URL/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["checkpoint"])'); stop
+state; cp state.json before.json; RCP=$(curl -sS "$URL/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["checkpoint"])')
+SCP=$(curl -sS "$URL/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["stateCheckpoint"])'); stop
+[ "${SCP%%:*}" = 12 ] && ok "/health's stateCheckpoint is the state at the newest snapshot on disk (12:…:…)" || bad "stateCheckpoint: $SCP"
 [ "$(ls rot.log.seg.* 2>/dev/null | wc -l)" = 3 ] && ok "14 events, rotating every 4: three sealed segments ($(ls rot.log.seg.* | sed 's/.*seg\.0*\([0-9]*\)-0*\([0-9]*\)/\1-\2/' | tr '\n' ' '))" || bad "segments: $(ls rot.log*)"
 [ "$(head -1 rot.log.base.snap | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])')" = 12 ] && ok "LOG.base.snap holds the state where the active log begins (12)" || bad "no base snapshot at 12"
 rstart --checkpoint "$RCP"; grep -q "started from the snapshot at 12" srv.err && same && ok "restart from the rotation's snapshot: identical state, checkpoint holds" || bad "rotated restart: $(cat srv.err)"
@@ -320,10 +322,16 @@ state; cp state.json before.json; stop
 rstart --full-replay; same && ok "--full-replay re-checks every sealed segment and the log: identical state" || bad "full replay over segments: $(cat srv.err)"
 stop
 mkdir -p archive && mv rot.log.seg.* archive/
-rstart; same && ok "sealed segments archived away: starts from the snapshot, identical state" || bad "after archiving: $(cat srv.err)"
+rrefused && grep -q "can't be checked" err.txt && grep -q -- "--trust-snapshot" err.txt \
+  && ok "segments archived and no state checkpoint: refused, saying what it needs" || bad "unchecked snapshot start: $(cat err.txt)"
+rstart --checkpoint "$SCP"; same && grep -q '"snapshotCheck":"passed: matches the state checkpoint for event 12"' <(curl -sS "$URL/health") \
+  && ok "sealed segments archived away: starts from the snapshot its state checkpoint pins, identical state" || bad "after archiving: $(cat srv.err)"
+stop
+rstart --trust-snapshot; curl -sS "$URL/health" | grep -q '"trustSnapshot":true' && same \
+  && ok "…or with --trust-snapshot, shown in /health" || bad "trust snapshot: $(cat srv.err)"
 stop
 cp rot.log.snap snap.bak; echo '{"zeptoverse_snapshot":1}' > rot.log.snap
-rstart; grep -q "ignoring snapshot" srv.err && same && ok "a damaged LOG.snap falls back to LOG.base.snap" || bad "base snapshot fallback: $(cat srv.err)"
+rstart --checkpoint "$SCP"; grep -q "ignoring snapshot" srv.err && same && ok "a damaged LOG.snap falls back to LOG.base.snap" || bad "base snapshot fallback: $(cat srv.err)"
 stop
 mv rot.log.snap snap.bad; mv rot.log.base.snap base.bak
 rrefused && ok "segments archived and no snapshot: refused ($(grep -o 'restore the archived[^;]*' err.txt | head -1))" || bad "started with neither segments nor snapshot"
@@ -345,7 +353,7 @@ cat > open.json <<J
   "maxQueued": 3, "windowLen": 500, "freezeLen": 300, "maxAccounts": 4 }
 J
 ostart() { "$SRV" --deployment open.json --log open.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key --snapshot-every 3 "$@" >/dev/null 2>srv.err & SPID=$!
-           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; sleep 0.1; done; cat srv.err; return 1; }
+           for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && return 0; sleep 0.1; done; cat srv.err; return 1; }
 ostart || bad "server with maxAccounts did not start"
 NID=$($ZV account-id --key newbie.key); WID=$($ZV account-id --key wal.key --wallet)
 python3 -c "import sys; sys.exit(0 if int('$NID') >> 127 == 1 and int('$WID') >> 127 == 1 else 1)" && ok "account ids derive from keys, top bit set ($NID)" || bad "account id $NID"
@@ -398,7 +406,7 @@ grep -q "started from the snapshot" srv.err && same && ok "restart from the snap
 expect "…and their keys still sign" 200 "$($ZV pay --deployment open.json --key wal.key --wallet --payer $WID --payee 222 --amount 50 --nonce 3)"
 stop
 "$SRV" --deployment deployment.json --log cap0.log --listen "127.0.0.1:$PORT" >/dev/null 2>srv.err & SPID=$!
-for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
 expect "a deployment without maxAccounts (cap 0) opens nothing" 422 "$($ZV open --key newbie.key --approver-key ap1.key --approver 1)"
 grep -q "does not open" body.json && ok "…saying so" || bad "wrong reason: $(cat body.json)"
 stop
@@ -414,7 +422,7 @@ gdep() { cat > "$1" <<J
 J
 }
 gstart() { "$SRV" --deployment "$1" --log "$1.log" --listen "127.0.0.1:$PORT" >/dev/null 2>srv.err & SPID=$!
-           for _ in $(seq 50); do curl -s "$URL/health" >/dev/null && return 0; kill -0 $SPID 2>/dev/null || return 1; sleep 0.1; done; return 1; }
+           for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && return 0; kill -0 $SPID 2>/dev/null || return 1; sleep 0.1; done; return 1; }
 gid() { python3 -c "import json; print(json.load(open('body.json'))['id'])"; }
 gdep g1.json '[[222]]'
 gstart g1.json || bad "server with groups did not start: $(cat srv.err)"
@@ -440,7 +448,7 @@ echo "— standby replica: copies the leader's log over post-quantum HTTPS, re-c
 LP=$((PORT+20)); SP=$((PORT+21)); S3=$((PORT+22)); FKP=$((PORT+23)); CLP=$((PORT+24))
 LURL="https://localhost:$LP"; SURL="http://127.0.0.1:$SP"
 openssl rand -hex 32 > rtok; openssl rand -hex 32 > atok; openssl rand -hex 32 > wrongtok
-up() { for _ in $(seq 100); do curl -s --cacert ca.crt "$1/health" >/dev/null && return 0; sleep 0.1; done; return 1; }
+up() { for _ in $(seq 100); do curl -s --cacert ca.crt "$1/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && return 0; sleep 0.1; done; return 1; }
 hf() { curl -sS --cacert ca.crt "$1/health" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('$2'))"; }
 caught() { for _ in $(seq ${3:-100}); do [ "$(hf "$1" seq)" = "$(hf "$2" seq)" ] && return 0; sleep 0.1; done; return 1; }
 on() { local u=$URL; URL=$1; shift; "$@"; URL=$u; }   # run a helper against another server
@@ -464,7 +472,7 @@ C=$(curl -sS -o lg.txt -w '%{http_code}' -H "authorization: Bearer $(cat rtok)" 
 [ "$C" = 404 ] && ok "a server without --replication-token doesn't serve its log at all" || bad "log served without the flag: $C"
 # The standby: its own empty log; copies over post-quantum-only TLS, checked against our private CA.
 sstart() { "$SRV" --deployment deployment.json --log "$1" --listen "127.0.0.1:$2" --follow "$3" --follow-token "${4:-rtok}" --follow-ca ca.crt \
-  --pq-only --admin-token atok --replication-token rtok --snapshot-every 4 >/dev/null 2>"$1.err" & }
+  --pq-only --admin-token atok --replication-token rtok --snapshot-every 4 ${5:+--checkpoint "$5"} >/dev/null 2>"$1.err" & }
 sstart sb.log $SP "$LURL"; SBPID=$!
 up "$SURL" || bad "standby did not start: $(cat sb.log.err)"
 caught "$SURL" "$LURL" && ok "the standby caught up from nothing: 10 events, from the leader's sealed segment and its live log, over X25519MLKEM768 only" \
@@ -493,7 +501,8 @@ T0=$(date +%s%N); rpay; rpay
 caught "$SURL" "$LURL" 50 && ok "new events reach the standby while it waits (long poll): $(( ($(date +%s%N) - T0) / 1000000 )) ms for 4 events, each fsync'd there" || bad "standby didn't follow live: $(hf "$SURL" seq) vs $(hf "$LURL" seq)"
 [ -s sb.log.snap ] && ok "the standby keeps its own snapshots (at $(head -1 sb.log.snap | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])'))" || bad "no standby snapshot"
 cp lead.log cpy.log; cp lead.log.base.snap cpy.log.base.snap   # no segments: they could be archived
-sstart cpy.log $S3 "$LURL"; WPID=$!; up "http://127.0.0.1:$S3"
+LSCP=$(hf "$LURL" stateCheckpoint)   # the leader's state at its newest snapshot, as an operator would keep it
+sstart cpy.log $S3 "$LURL" rtok "$LSCP"; WPID=$!; up "http://127.0.0.1:$S3"
 caught "http://127.0.0.1:$S3" "$LURL" && grep -q "started from the snapshot at 12" cpy.log.err \
   && ok "a standby started from a copy of the leader's LOG.base.snap and LOG (segments not needed) catches up" || bad "copy start: $(cat cpy.log.err)"
 kill $WPID; wait $WPID 2>/dev/null

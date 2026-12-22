@@ -731,7 +731,7 @@ export class Client {
   /**
    * Live alerts from the server's risk advisor (GET /v1/alerts): `onAlert(alert)` runs when it
    * holds a transfer (`type: 'hold'`, with `heldUntil` and `reasons`) and when money goes to an
-   * address the payer has never paid (`type: 'notice'`, not held). Pass `account` to
+   * address the payer has never paid (`type: 'notice'`, held for the server's --notice-hold). Pass `account` to
    * hear only about one payer. `onLagged(n)` runs if this reader fell behind and `n` alerts were
    * skipped. Returns a function that stops listening. Pair it with
    * `Zeptoverse.alarm(alert, {onCancel})` to put a DON'T TRUST warning in front of the person.

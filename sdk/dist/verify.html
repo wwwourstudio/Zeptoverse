@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-inA/ITO33bHGSy+kzmmAugX8d0sNo1RgXHwnHY9nM8E=' 'wasm-unsafe-eval'; style-src 'sha256-H7DUyvhqPX3T3a2z4DMm/XV7Z5EWWqMEs5YeV9lpMTo='; img-src data:; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-OuYTrFBXxIKTYFDDti+VBua6RLtqfhyBWfxMO/RtMNg=' 'wasm-unsafe-eval'; style-src 'sha256-H7DUyvhqPX3T3a2z4DMm/XV7Z5EWWqMEs5YeV9lpMTo='; img-src data:; form-action 'none'; base-uri 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Zeptoverse — verify a log, offline</title>
 <style>:root { --ink: #16181d; --mute: #5d6371; --line: #dde0e6; --card: #fff; --bg: #f4f5f7; --ok: #136c3a; --ok-bg: #e7f5ec; --bad: #a3162b; --bad-bg: #fbe9ec; --accent: #2944c2; }
@@ -822,7 +822,7 @@ export class Client {
   /**
    * Live alerts from the server's risk advisor (GET /v1/alerts): `onAlert(alert)` runs when it
    * holds a transfer (`type: 'hold'`, with `heldUntil` and `reasons`) and when money goes to an
-   * address the payer has never paid (`type: 'notice'`, not held). Pass `account` to
+   * address the payer has never paid (`type: 'notice'`, held for the server's --notice-hold). Pass `account` to
    * hear only about one payer. `onLagged(n)` runs if this reader fell behind and `n` alerts were
    * skipped. Returns a function that stops listening. Pair it with
    * `Zeptoverse.alarm(alert, {onCancel})` to put a DON'T TRUST warning in front of the person.

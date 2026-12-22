@@ -93,10 +93,12 @@ fn lines_after_reads_across_segments_and_the_active_log() {
     leader(&d, 30, &[10, 20]);
     for after in 0..30 {
         let got = lines_after(&log(&d), after, 30, 1000).unwrap();
-        // From the file holding after + 1 to its end: a sealed segment stops at its last event.
-        let end = if after < 10 { 10 } else if after < 20 { 20 } else { 30 };
-        assert_eq!(seqs(&got), (after + 1..=end).collect::<Vec<_>>(), "after {after}");
+        // From after + 1 on, across sealed segments into the active log. A page that stopped at a
+        // segment's end left a standby whose newest event closes a segment asking for it forever.
+        assert_eq!(seqs(&got), (after + 1..=30).collect::<Vec<_>>(), "after {after}");
     }
+    assert_eq!(seqs(&lines_after(&log(&d), 9, 30, 3).unwrap()), vec![10, 11, 12], "a page crosses a segment's end");
+    assert_eq!(seqs(&lines_after(&log(&d), 19, 30, 2).unwrap()), vec![20, 21], "…and the last segment's end");
     assert_eq!(seqs(&lines_after(&log(&d), 3, 30, 4).unwrap()), vec![4, 5, 6, 7], "limit");
     assert_eq!(seqs(&lines_after(&log(&d), 21, 25, 1000).unwrap()), vec![22, 23, 24, 25], "never past what's durable");
     assert!(lines_after(&log(&d), 30, 30, 1000).unwrap().is_empty());

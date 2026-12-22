@@ -241,6 +241,11 @@ Three layers of evidence:
   `checkpoint` (`SEQ:HASH`); store it somewhere the server can't write. Start with
   `--checkpoint SEQ:HASH`, and a log that no longer reaches it, or differs at it, refuses to
   start.
+- **Edited state.** `/health` also reports `stateCheckpoint` (`SEQ:HASH:STATEHASH`): the state hash
+  at the newest state on disk (the start, or the last snapshot). `--checkpoint SEQ:HASH:STATEHASH`
+  pins the state there too, so a snapshot whose balances were edited (with its own hash
+  recomputed) is refused. The state hash covers everything but the settled transfers a server
+  keeps in memory, so it doesn't depend on `--keep-settled`.
 
 ### Quickstart
 
@@ -286,7 +291,11 @@ velocity adds it as the totals grow.
 The hold rules are fixed in the proved code, so pick units that make them mean something:
 - **Holds run from 0 up to a cap of 102 ticks.**
 - **Size tiers start at 1,000,000 minor units** and double 16 times, up to about 65.5 billion.
-- **A tick is whatever the clock signs.**
+- **A tick is whatever the clock signs.** Start the server with `--tick-unit seconds` (or
+  `minutes`): it then refuses a tick more than 2 units ahead of its own clock. Without it, one
+  wrong tick (2^128-1, or milliseconds instead of seconds) is permanent: time only moves forward,
+  so no held transfer could ever settle and every correct tick after it is refused. Replaying a log
+  and copying one as a standby don't apply the check. The server warns at start if it's missing.
   - If ticks are seconds, the longest hold is under 2 minutes.
   - If ticks are minutes, it's about 1.7 hours, which gives an owner or the approvers real time to
     cancel or freeze.
@@ -432,7 +441,14 @@ What changed:
   its state must conserve money and keep everyone solvent; only events after it are re-applied
   with signature checks. A snapshot that fails a check is ignored (full replay). A log shorter
   than its snapshot is refused: that's a rollback. `--full-replay` ignores snapshots.
-  A snapshot is trusted like the machine it's on.
+  A snapshot skips signature checks for what it covers, so a start from one is checked before
+  the server accepts anything. With a `--checkpoint SEQ:HASH:STATEHASH` for exactly the snapshot's
+  event, its state must match that hash. Otherwise the server replays the log from genesis
+  (read-only, every signature and rule) and compares the state there; meanwhile events, balance
+  reads and promotion get 503 and `/health` says `"snapshotCheck": "checking"` (`ok: false`). A
+  mismatch exits without having accepted an event. If the early segments are archived and no
+  state checkpoint was given, it refuses to start and says what it needs; `--trust-snapshot`
+  starts anyway, and `/health` shows `trustSnapshot: true`.
 - **Bounded memory.** `--keep-settled N` (1,000,000 by default) keeps the newest settled
   transfers in memory; the log keeps all of them. On start the files replayed are read into
   memory whole: from a snapshot, just the active log (so `--rotate-every` bounds it); on a full
@@ -503,8 +519,12 @@ zeptoverse --advisor-key advisor.key --alert-ntfy https://ntfy.sh/your-long-rand
   money recently left to barely-known payees (slow drips).
 - A held transfer raises a `hold` alert: a line of JSON on the `--alert-cmd` command's stdin
   (push it to a phone), and an event on `GET /v1/alerts` (server-sent events). It says
-  **DON'T TRUST THIS TRANSFER**, why, and that the owner should cancel it if it wasn't them.
-  Money to an address the payer has never paid raises a `notice` the same way, without a hold.
+  **DON'T TRUST THIS TRANSFER**, why, how long is left to cancel (`cancelBy`, `ticksLeft`, and
+  in minutes with `--tick-unit`), and that the owner should cancel it if it wasn't them.
+  Money to an address the payer has never paid raises a `notice` the same way, and is held too
+  (signed advice in the same log write, for `--notice-hold` ticks, default `maxAdvice`), so the
+  warning arrives before the money can move. Without an advisor there are no alerts and no such
+  holds; the server says so at start.
 - In the browser: `zv.watch({ account, onAlert })` and `Zeptoverse.alarm(alert, { onCancel })`,
   a full-screen warning whose "Cancel it" button signs the cancel with the owner's own key.
 - Advice is an ordinary event in the log, so a restart replays it exactly and never re-runs the model.
@@ -527,7 +547,7 @@ v2 added a "payee jump" feature (the amount against the most ever sent to that p
 of brand-new users, the patient warm-up attack, and a bigger net. It still does **not** catch a
 careful thief whose payment looks like a normal one (about 1–2%); nothing that only looks at
 transfers can. For those the owner has to see it: every payment to an address the payer has
-never paid raises a `notice` alert (not held), and holds, freezes and two approvers still apply.
+never paid raises a `notice` alert and is held until it can be acted on, and holds, freezes and two approvers still apply.
 
 ### Backups
 

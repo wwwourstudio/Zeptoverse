@@ -20,6 +20,28 @@ use zeptoverse::{
     wire::event_from_json,
 };
 
+/// What one unit of the deployment's clock is, for `--tick-unit`.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum TickUnit {
+    Seconds,
+    Minutes,
+}
+
+impl TickUnit {
+    fn seconds(self) -> u64 {
+        match self {
+            TickUnit::Seconds => 1,
+            TickUnit::Minutes => 60,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            TickUnit::Seconds => "seconds",
+            TickUnit::Minutes => "minutes",
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(version, about = "Zeptoverse: the formally verified money state machine, as a service")]
 struct Args {
@@ -32,8 +54,15 @@ struct Args {
     /// Address to listen on
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: String,
+    /// What the clock's ticks count (Unix time in seconds, or in minutes). With it, a tick sent to
+    /// this server more than 2 units ahead of this machine's clock is refused: one tick of 2^128-1,
+    /// or one in milliseconds, would otherwise stop every hold from ever ending and block every
+    /// correct tick after it. Replaying a log and copying one as a standby don't apply the check.
+    #[arg(long, value_enum)]
+    tick_unit: Option<TickUnit>,
     /// SEQ:HASH the log must still contain (repeatable). Keep the latest from /health somewhere
-    /// the server can't write; a log cut short or rewritten then refuses to start.
+    /// the server can't write; a log cut short or rewritten then refuses to start. SEQ:HASH:STATEHASH
+    /// (/health's `stateCheckpoint`) also pins the state there, so an edited snapshot is refused.
     #[arg(long = "checkpoint")]
     checkpoints: Vec<Checkpoint>,
     /// Web origin allowed to call this server from a browser (repeatable), e.g.
@@ -49,6 +78,10 @@ struct Args {
     /// set for about 1% false alarms on its training data).
     #[arg(long)]
     advise_at: Option<f64>,
+    /// How long (ticks) the advisor holds a payment to a payee its payer has never paid, so its
+    /// "new payee" warning arrives before it can settle. Default: the deployment's maxAdvice.
+    #[arg(long)]
+    notice_hold: Option<u128>,
     /// Shell command run for each alert, with the alert JSON on its stdin (e.g. a script that
     /// pushes it to the owner's phone). Alerts also stream at GET /v1/alerts.
     #[arg(long)]
@@ -84,6 +117,10 @@ struct Args {
     /// for events after it. 0 turns snapshots off.
     #[arg(long, default_value_t = 100_000)]
     snapshot_every: u64,
+    /// Start from a snapshot even when it can't be checked: the log's early segments are archived
+    /// and no `--checkpoint SEQ:HASH:STATEHASH` for the snapshot's event was given. Shown in /health.
+    #[arg(long)]
+    trust_snapshot: bool,
     /// Ignore any snapshot and re-check every event since genesis.
     #[arg(long)]
     full_replay: bool,
@@ -129,6 +166,10 @@ struct Advisor {
     /// of processes or connections. Past the bound, that destination's alerts are dropped and counted.
     sinks: Vec<(&'static str, std::sync::mpsc::SyncSender<String>)>,
     dropped: std::sync::atomic::AtomicU64,
+    /// Ticks a new-payee warning holds its transfer (--notice-hold).
+    notice_hold: N,
+    /// Seconds per tick, if known (--tick-unit), to say "about N minutes" in alerts.
+    tick_secs: Option<u64>,
 }
 
 /// Largest number of approvals one event may carry (approver sets are small).
@@ -149,10 +190,21 @@ struct Node {
 /// What the advisor decided about one new transfer.
 enum Verdict {
     /// Held: the advice event (already applied to the state, not yet journaled) and the alert.
+    /// Every alert comes with a hold, so it can be acted on before the transfer settles.
     Hold(Box<Event<Sig>>, Value),
-    /// Not held, but the owner should hear about it.
-    Notice(Value),
     Fine,
+}
+
+/// "N ticks left to cancel", and in minutes or seconds when the tick length is known.
+fn time_left(left: N, tick_secs: Option<u64>) -> String {
+    let ticks = format!("{left} tick{} left to cancel", if left == 1 { "" } else { "s" });
+    match tick_secs {
+        Some(t) => {
+            let secs = left.saturating_mul(N::from(t));
+            if secs >= 120 { format!("{ticks} (about {} minutes)", secs / 60) } else { format!("{ticks} (about {secs} seconds)") }
+        }
+        None => ticks,
+    }
 }
 
 /// Runs the advisor on newly queued transfer `id`. The model is advisory: whatever it says, the
@@ -161,32 +213,42 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
     let Some(e) = state.queue.get(id).cloned() else { return Verdict::Fine };
     let Some(ctx) = zeptoverse::risk::context(state, &adv.addr, id, &adv.history.of(e.payer)) else { return Verdict::Fine };
     let f = zeptoverse::risk::features(&ctx);
-    if !zeptoverse::risk::should_advise(&f, adv.threshold) {
-        // Not held, but money to an address this payer has never paid is worth a heads-up: a
-        // patient thief who warms an address up slowly looks normal to any model, not to the owner.
-        if !ctx.history.is_empty() && !zeptoverse::risk::paid_before(&ctx) {
-            return Verdict::Notice(json!({
-                "type": "notice", "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
-                "now": s(state.now), "settlesAt": s(e.submitted_at.saturating_add(e.hold)),
-                "message": format!("New payee: transfer {id} of {} goes to an address you've never paid. If you didn't make it, cancel it now.", e.amount),
-            }));
-        }
+    let (kind, extra) = if zeptoverse::risk::should_advise(&f, adv.threshold) {
+        ("hold", state.cfg.max_advice)
+    } else if !ctx.history.is_empty() && !zeptoverse::risk::paid_before(&ctx) {
+        // Not risky by score, but money to an address this payer has never paid is worth a
+        // warning (a patient thief who warms an address up slowly looks normal to any model, not
+        // to the owner), and a warning is only worth something if it can arrive before the
+        // money moves: so it is held too, for --notice-hold ticks.
+        ("notice", adv.notice_hold)
+    } else {
         return Verdict::Fine;
-    }
-    let extra = state.cfg.max_advice;
+    };
     let ev = Event::Advise { id, extra, sig: zeptoverse::crypto::sign(&adv.key, &zeptoverse::engine::advise_msg(&state.cfg, id, extra)) };
     if !state.apply(auth, &ev) {
         eprintln!("zeptoverse: advisor: advice for transfer {id} refused ({})", state.explain(auth, &ev));
         return Verdict::Fine;
     }
+    let held = state.advice_hold(id);
+    let settles = e.submitted_at.saturating_add(e.hold);
+    let cancel_by = held.max(settles);
+    let left = time_left(cancel_by.saturating_sub(state.now), adv.tick_secs);
+    let message = if kind == "hold" {
+        format!("DON'T TRUST THIS TRANSFER until you've checked it. Transfer {id} of {} is held until time {cancel_by}: {left}. \
+                 If you didn't make it, cancel it now.", e.amount)
+    } else {
+        format!("New payee: transfer {id} of {} goes to an address you've never paid. It is held until time {cancel_by}: {left}. \
+                 If you didn't make it, cancel it now.", e.amount)
+    };
     // No score in the alert: the stream is public, and scores would teach a thief the boundary.
-    let alert = json!({
-        "type": "hold", "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
-        "heldUntil": s(state.advice_hold(id)), "now": s(state.now),
-        "reasons": zeptoverse::risk::reasons(&ctx, &f),
-        "message": format!("DON'T TRUST THIS TRANSFER until you've checked it. Transfer {id} of {} is held until time {}. If you didn't make it, cancel it now.",
-                           e.amount, state.advice_hold(id)),
+    let mut alert = json!({
+        "type": kind, "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
+        "heldUntil": s(held), "settlesAt": s(settles), "cancelBy": s(cancel_by),
+        "ticksLeft": s(cancel_by.saturating_sub(state.now)), "now": s(state.now), "message": message,
     });
+    if kind == "hold" {
+        alert["reasons"] = json!(zeptoverse::risk::reasons(&ctx, &f));
+    }
     Verdict::Hold(Box::new(ev), alert)
 }
 
@@ -490,6 +552,12 @@ struct Shared {
     started: std::time::Instant,
     settings: Arc<Value>,
     last_copy: Arc<Mutex<Option<(u64, std::time::Instant)>>>,
+    /// SEQ:HASH:STATEHASH of the newest state known to be on disk (start, or the last snapshot).
+    state_cp: Arc<Mutex<String>>,
+    /// The background replay that checks a snapshot the server started from.
+    snap_check: Arc<Mutex<Option<String>>>,
+    tick_unit: Option<TickUnit>,
+    trust_snapshot: bool,
 }
 
 #[derive(Default, Clone)]
@@ -511,10 +579,23 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
+    if let Some(r) = while_checking(&node) {
+        return r;
+    }
     let ev: Event<Sig> = match serde_json::from_str::<Value>(&body).map_err(|e| e.to_string()).and_then(|v| event_from_json(&v)) {
         Ok(e) => e,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("malformed event: {e}")),
     };
+    if let (Event::Tick { time, .. }, Some(unit)) = (&ev, node.tick_unit) {
+        // Only for ticks sent here: what is already in a log replays as it is.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / unit.seconds();
+        if *time > N::from(now) + 2 {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "applied": false,
+                "reason": format!("tick {time} is more than 2 {} ahead of this machine's clock ({now}); \
+                                   a tick this far ahead would stop holds from ending (is the clock in the wrong unit?)", unit.name()) })))
+                .into_response();
+        }
+    }
     if let Event::Freeze { approvals, .. } | Event::Release { approvals, .. } = &ev {
         if approvals.len() > MAX_APPROVALS {
             return err(StatusCode::BAD_REQUEST, "too many approvals");
@@ -567,7 +648,6 @@ async fn post_event(AxState(node): AxState<Shared>, body: String) -> Response {
                             batch.push(*a);
                             alert = Some(al);
                         }
-                        Verdict::Notice(al) => alert = Some(al),
                         Verdict::Fine => {}
                     },
                     Event::Settle { .. } => {
@@ -631,10 +711,12 @@ fn after_stage(app: &Shared, journal: &mut Journal, state: &State<Sig>, before: 
 
 fn write_snap(app: &Shared, snap: Option<Snap>) {
     if let Some((sq, hd, st)) = snap {
-        let (path, busy) = (app.snap_path.clone(), app.snap_busy.clone());
+        let (path, busy, cp) = (app.snap_path.clone(), app.snap_busy.clone(), app.state_cp.clone());
         std::thread::spawn(move || {
-            if let Err(e) = zeptoverse::journal::Snapshot::write(&path, sq, &hd, &st) {
-                eprintln!("zeptoverse: snapshot at {sq} failed ({e}); the log is unaffected");
+            match zeptoverse::journal::Snapshot::write(&path, sq, &hd, &st) {
+                Err(e) => eprintln!("zeptoverse: snapshot at {sq} failed ({e}); the log is unaffected"),
+                Ok(()) => *cp.lock().unwrap_or_else(|_| fatal("state checkpoint")) =
+                    format!("{sq}:{hd}:{}", zeptoverse::journal::state_hash(&st)),
             }
             busy.store(false, std::sync::atomic::Ordering::Release);
         });
@@ -656,6 +738,8 @@ fn rotate_log(app: &Shared, journal: &mut Journal, state: &State<Sig>, seq: u64)
     match r {
         Ok(file) => {
             *app.commit.file.lock().unwrap_or_else(|_| fatal("log file")) = file;
+            *app.state_cp.lock().unwrap_or_else(|_| fatal("state checkpoint")) =
+                format!("{seq}:{}:{}", journal.head(), zeptoverse::journal::state_hash(state));
             eprintln!("zeptoverse: rotated the log at event {seq}");
         }
         Err(e) => {
@@ -704,6 +788,9 @@ fn entry_json(st: &State<Sig>, e: &zeptoverse::engine::Entry<Sig>) -> Value {
 const PAGE_MAX: usize = 1000;
 
 async fn get_state(AxState(node): AxState<Shared>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    if let Some(r) = while_checking(&node) {
+        return r;
+    }
     let num = |k: &str| q.get(k).map(|v| v.parse::<N>());
     let from = match num("from") { Some(Ok(v)) => v, None => 0, Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "from must be an account id") };
     let before = match num("queueBefore") { Some(Ok(v)) => Some(v), None => None, Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "queueBefore must be a transfer id") };
@@ -744,6 +831,9 @@ async fn get_state(AxState(node): AxState<Shared>, axum::extract::Query(q): axum
 }
 
 async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> Response {
+    if let Some(r) = while_checking(&node) {
+        return r;
+    }
     let Ok(k) = id.parse::<N>() else { return err(StatusCode::BAD_REQUEST, "bad account id") };
     let n = lock(&node);
     let st = &n.state;
@@ -793,7 +883,17 @@ async fn health(AxState(node): AxState<Shared>) -> Json<Value> {
     // What is on disk, so a checkpoint taken from here always survives a crash.
     let (seq, head) = node.commit.durable();
     let fp = node.cfg.fingerprint;
-    let mut v = json!({ "ok": true, "seq": seq, "checkpoint": format!("{seq}:{head}"), "fingerprint": format!("{fp:032x}"), "role": "leader" });
+    let mut v = json!({ "ok": true, "seq": seq, "checkpoint": format!("{seq}:{head}"), "fingerprint": format!("{fp:032x}"), "role": "leader",
+                        "stateCheckpoint": node.state_cp.lock().unwrap_or_else(|_| fatal("state checkpoint")).clone() });
+    if let Some(c) = node.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")).clone() {
+        if c == "checking" {
+            v["ok"] = json!(false);
+        }
+        v["snapshotCheck"] = json!(c);
+    }
+    if node.trust_snapshot {
+        v["trustSnapshot"] = json!(true);
+    }
     let standby = lock(&node).standby.clone();
     if let Some(leader) = standby {
         let f = node.follow.lock().unwrap_or_else(|_| fatal("follow status")).clone();
@@ -900,6 +1000,9 @@ fn hold_newest(n: &mut Node) -> Option<(Event<Sig>, Value)> {
 /// Turns this standby into the leader: no copied event lands after this, and client events are
 /// accepted from now on. The caller must have fenced the old leader (see the README).
 fn promote(app: &Shared) -> Result<Value, String> {
+    if app.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")).as_deref() == Some("checking") {
+        return Err("checking the snapshot this server started from; promote once /health no longer says checking".into());
+    }
     let (seq, leader, alert) = {
         let mut n = lock(app);
         let Some(leader) = n.standby.take() else { return Err("this server is already the leader".into()) };
@@ -936,6 +1039,9 @@ fn promote(app: &Shared) -> Result<Value, String> {
 
 /// POST /v1/promote, with the admin token.
 async fn post_promote(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap) -> Response {
+    if let Some(r) = while_checking(&app) {
+        return r;
+    }
     let Some(tok) = &app.admin_token else {
         return err(StatusCode::NOT_FOUND, "promotion over HTTP is off (start with --admin-token); SIGUSR1 to the process promotes");
     };
@@ -997,6 +1103,9 @@ const ADMIN_LIST: usize = 100;
 /// GET /v1/admin/status: everything the console shows, behind the admin token. Work under the
 /// node lock is bounded (counts, and at most ADMIN_LIST entries); files are read outside it.
 async fn admin_status(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap) -> Response {
+    if let Some(r) = while_checking(&app) {
+        return r;
+    }
     let Some(tok) = &app.admin_token else {
         return err(StatusCode::NOT_FOUND, "the admin console is off (start with --admin-token)");
     };
@@ -1128,6 +1237,10 @@ fn apply_copied(app: &Shared, line: &str) -> Result<Option<(u64, Option<Snap>)>,
 /// it, fsync, repeat. A network problem is retried; anything that doesn't verify stops copying
 /// for good (this server keeps serving what it verified, and /health says why).
 fn follow(app: Shared, leader: String, agent: ureq::Agent, token: String) {
+    // Copy nothing onto a snapshot that hasn't been checked yet.
+    while app.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")).as_deref() == Some("checking") {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let set = |f: &dyn Fn(&mut FollowStatus)| f(&mut app.follow.lock().unwrap_or_else(|_| fatal("follow status")));
     let still = || lock(&app).standby.is_some();
     let stop = |why: String| {
@@ -1271,11 +1384,23 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .expose_headers([header::HeaderName::from_static(zeptoverse::pqtls::KX_HEADER)])
 }
 
+/// How a start from a snapshot was (or will be) checked against the log.
+enum SnapFrom {
+    /// No snapshot: every event was replayed.
+    None,
+    /// A `--checkpoint SEQ:HASH:STATEHASH` for exactly the snapshot's event matched it.
+    Pinned(u64),
+    /// Replay from genesis to this event before accepting anything; the state hash must match.
+    Check(u64, String),
+    /// `--trust-snapshot`: it couldn't be checked (the reason).
+    Trusted(u64, String),
+}
+
 /// Replays the log from the newest snapshot that passes its checks: LOG.snap, or LOG.base.snap
 /// (the state where the active log begins, kept by rotation) if LOG.snap is missing, fails its
 /// checks or is older; with neither, from genesis over every sealed segment. Once chosen, the
 /// snapshot must fit the log: a log cut short behind it is refused, never replayed around.
-fn open_log(a: &Args, d: &Deployment) -> Result<(State<Sig>, Arc<Ed25519Auth>, Journal), String> {
+fn open_log(a: &Args, d: &Deployment) -> Result<(State<Sig>, Arc<Ed25519Auth>, Journal, SnapFrom), String> {
     use zeptoverse::journal::Snapshot;
     let mut state = d.genesis()?;
     state.settled_cap = (a.keep_settled > 0).then_some(a.keep_settled);
@@ -1296,20 +1421,83 @@ fn open_log(a: &Args, d: &Deployment) -> Result<(State<Sig>, Arc<Ed25519Auth>, J
         }
     }
     let from = snap.as_ref().map_or(0, |s| s.seq);
+    let how = match &snap {
+        None => SnapFrom::None,
+        Some(_) if from == 0 => SnapFrom::None,
+        // open_from compares it with the snapshot's state and refuses to start on a mismatch.
+        Some(_) if a.checkpoints.iter().any(|c| c.seq == from && c.state.is_some()) => SnapFrom::Pinned(from),
+        Some(sn) => match zeptoverse::journal::genesis_missing(&a.log, state.cfg.fingerprint)? {
+            None => SnapFrom::Check(from, zeptoverse::journal::state_hash(&sn.state)),
+            Some(why) if a.trust_snapshot => SnapFrom::Trusted(from, why),
+            Some(why) => return Err(format!(
+                "the snapshot at event {from} can't be checked against the log: {why}. Either give \
+                 --checkpoint {from}:HASH:STATEHASH for that event (from /health's stateCheckpoint on a server you trust), \
+                 restore the archived segments, or start with --trust-snapshot")),
+        },
+    };
     let journal = Journal::open_from(&a.log, &mut state, &auth, &a.checkpoints, snap)?;
     if from > 0 {
         eprintln!("zeptoverse: started from the snapshot at {from}; signatures re-checked for the {} events after it", journal.seq - from);
     }
-    Ok((state, auth, journal))
+    match &how {
+        SnapFrom::Pinned(at) => eprintln!("zeptoverse: the snapshot at event {at} matches the state checkpoint given for it"),
+        SnapFrom::Check(at, _) => eprintln!("zeptoverse: checking the snapshot at event {at} by replaying from genesis; \
+                                             events and balance reads wait (503) until it's done"),
+        SnapFrom::Trusted(at, why) => eprintln!("zeptoverse: WARNING: --trust-snapshot: the snapshot at event {at} is NOT checked ({why})"),
+        SnapFrom::None => {}
+    }
+    Ok((state, auth, journal, how))
+}
+
+/// A snapshot skips signature checks for what it covers, so it is trusted like the disk it's on.
+/// This replays the log from genesis (read-only, every signature and rule) up to the snapshot's
+/// event while the server refuses events and balance reads (503), then opens it, or exits if
+/// the state there differs: an edited snapshot never decides anything.
+fn check_snapshot(app: Shared, d: Deployment, checkpoints: Vec<zeptoverse::journal::Checkpoint>, at: u64, want: String) {
+    use zeptoverse::journal::{replay_to, Replayed};
+    let t = std::time::Instant::now();
+    let r = d.genesis().and_then(|g| d.auth().map(|a| (g, a))).and_then(|(g, a)| replay_to(&app.log_path, g, a, at, &checkpoints));
+    // Test hook: hold the check open so a test can see that nothing is accepted meanwhile.
+    if let Some(ms) = std::env::var("ZEPTOVERSE_TEST_SLOW_SNAPSHOT_CHECK_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let set = |m: &str| *app.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")) = Some(m.to_string());
+    match r {
+        Ok(Replayed::At(got)) if got == want => {
+            eprintln!("zeptoverse: the snapshot at event {at} matches a replay from genesis ({} ms); accepting events", t.elapsed().as_millis());
+            set("passed");
+        }
+        Ok(Replayed::At(got)) => {
+            eprintln!("zeptoverse: FATAL: the snapshot at event {at} does not match the log: replaying every event since genesis \
+                       gives state hash {got}, the snapshot has {want}. The snapshot (or this machine's disk) was altered. \
+                       Move {}.snap aside and restart; the log is the truth. No event was accepted.", app.log_path);
+            std::process::exit(78);
+        }
+        Ok(Replayed::Archived(why)) => {
+            eprintln!("zeptoverse: FATAL: the snapshot at event {at} could not be checked: {why}");
+            std::process::exit(78);
+        }
+        Err(e) => {
+            eprintln!("zeptoverse: FATAL: the snapshot at event {at} could not be checked against the log: {e}. No event was accepted.");
+            std::process::exit(78);
+        }
+    }
+}
+
+/// While the snapshot is being checked, events and balance reads wait.
+fn while_checking(app: &Shared) -> Option<Response> {
+    let c = app.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check"));
+    (c.as_deref() == Some("checking")).then(|| err(StatusCode::SERVICE_UNAVAILABLE,
+        "checking: the server started from a snapshot and is replaying the log from genesis to check it; try again shortly"))
 }
 
 #[tokio::main]
 async fn main() {
     let a = Args::parse();
-    let run = || -> Result<Node, String> {
+    let run = || -> Result<(Node, Deployment, SnapFrom), String> {
         let text = std::fs::read_to_string(&a.deployment).map_err(|e| format!("{}: {e}", a.deployment))?;
         let d: Deployment = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", a.deployment))?;
-        let (state, auth, journal) = open_log(&a, &d)?;
+        let (state, auth, journal, snap_from) = open_log(&a, &d)?;
         let advisor = match &a.advisor_key {
             None => None,
             Some(path) => {
@@ -1347,8 +1535,13 @@ async fn main() {
                 }
                 let sinks: Vec<_> = sinks.into_iter().map(spawn_sink).collect();
                 let history = zeptoverse::risk::History::from_state(&state);
+                let max = state.cfg.max_advice;
+                let notice_hold = a.notice_hold.unwrap_or(max);
+                if notice_hold == 0 || notice_hold > max {
+                    return Err(format!("--notice-hold must be between 1 and the deployment's maxAdvice ({max})"));
+                }
                 Some(Advisor { key, threshold, addr, history, alerts: tokio::sync::broadcast::channel(256).0, sinks,
-                               dropped: Default::default() })
+                               dropped: Default::default(), notice_hold, tick_secs: a.tick_unit.map(TickUnit::seconds) })
             }
         };
         let standby = match &a.follow {
@@ -1372,9 +1565,9 @@ async fn main() {
                 }
             }
         }
-        Ok(node)
+        Ok((node, d, snap_from))
     };
-    let node = match run() {
+    let (node, deployment, snap_from) = match run() {
         Ok(n) => n,
         Err(e) => {
             eprintln!("zeptoverse: {e}");
@@ -1414,7 +1607,34 @@ async fn main() {
             "replication": a.replication_token.is_some(), "corsOrigins": a.cors_origins,
             "logFile": std::path::Path::new(&a.log).file_name().map(|f| f.to_string_lossy().to_string()),
         })),
-        last_copy: Default::default() };
+        last_copy: Default::default(),
+        state_cp: Arc::new(Mutex::new(String::new())), snap_check: Default::default(), tick_unit: a.tick_unit,
+        trust_snapshot: a.trust_snapshot };
+    if a.advisor_key.is_none() {
+        eprintln!("zeptoverse: no advisor (--advisor-key): no alerts are raised and no transfer is held for review; \
+                   a payment, even to a new payee, settles as soon as the rules allow");
+    }
+    if a.tick_unit.is_none() {
+        eprintln!("zeptoverse: WARNING: no --tick-unit: any tick the clock key signs is accepted, so one wrong value (2^128-1, or \
+                   milliseconds) stops every hold from ending for good. Start with --tick-unit seconds (or minutes)");
+    }
+    {
+        let n = lock(&shared);
+        *shared.state_cp.lock().unwrap_or_else(|_| fatal("state checkpoint")) =
+            format!("{}:{}", n.journal.checkpoint(), zeptoverse::journal::state_hash(&n.state));
+    }
+    match snap_from {
+        SnapFrom::Check(at, want) => {
+            *shared.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")) = Some("checking".into());
+            let (app, cps) = (shared.clone(), a.checkpoints.clone());
+            std::thread::spawn(move || check_snapshot(app, deployment, cps, at, want));
+        }
+        SnapFrom::Pinned(at) => *shared.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")) =
+            Some(format!("passed: matches the state checkpoint for event {at}")),
+        SnapFrom::Trusted(at, why) => *shared.snap_check.lock().unwrap_or_else(|_| fatal("snapshot check")) =
+            Some(format!("trusted, not checked (--trust-snapshot): event {at}; {why}")),
+        SnapFrom::None => {}
+    }
     if let (Some(leader), Some((agent, tok))) = (standby, follow_with) {
         let app = shared.clone();
         std::thread::spawn(move || follow(app, leader, agent, tok));
