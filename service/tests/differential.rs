@@ -55,7 +55,7 @@ fn indexed_engine_equals_reference() {
         macro_rules! cfg {
             ($m:ident) => {
                 $m::Config { salt: seed as N, accounts: vec![1, 2, 3, 4], approvers: vec![10, 11, 12], clock_key: 9, max_queued: 3,
-                             window_len: window, freeze_len: r.pick(&[0u128, 5, 300]), advisor_key: 8, max_advice: 50, max_accounts: 0, fingerprint: 77 }
+                             window_len: window, freeze_len: r.pick(&[0u128, 5, 300]), advisor_key: 8, max_advice: 50, max_accounts: 0, groups: vec![], fingerprint: 77 }
             };
         }
         let cap = r.pick(&[0u128, 4, 6, 9]);
@@ -66,6 +66,10 @@ fn indexed_engine_equals_reference() {
         let mut cn = cfg!(naive);
         cn.freeze_len = fl;
         cn.max_accounts = cap;
+        // Velocity groups (sorted, each account once), some naming ids opened later (20, 21).
+        let groups = [vec![], vec![(2, 5), (3, 5)], vec![(1, 1), (3, 2), (20, 2)], vec![(2, 7), (4, 7), (21, 9)], vec![(4, 3)]][(seed % 5) as usize].clone();
+        cf.groups = groups.clone();
+        cn.groups = groups;
         let mut a: fast::State<Sig> = fast::State::genesis(cf.clone(), fast::NatMap(bal.iter().copied().collect())).unwrap();
         let mut b: naive::State<Sig> = naive::State::genesis(cn.clone(), naive::NatMap(bal.iter().copied().collect())).unwrap();
         for _ in 0..4000 {
@@ -126,6 +130,9 @@ fn indexed_engine_equals_reference() {
             assert_eq!(x, y, "seed {seed} step {steps}: accepted differs on {ef:?}");
             assert_eq!(export!(a), export!(b), "seed {seed} step {steps}: state differs after {ef:?}");
             assert_eq!((a.queued_all(), a.recent_all()), (b.queued_all(), b.recent_all()));
+            for g in [0, 1, 2, 3, 5, 7, 9] {
+                assert_eq!((a.queued_group(g), a.recent_group(g)), (b.queued_group(g), b.recent_group(g)), "group {g}");
+            }
             steps += 1;
             accepted += x as u64;
             if x {
@@ -147,9 +154,9 @@ fn indexed_engine_equals_reference() {
 fn recent_total_past_u128() {
     let big = N::MAX / 4;
     let c = fast::Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                           window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 5 };
+                           window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], fingerprint: 5 };
     let n = naive::Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                            window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, fingerprint: 5 };
+                            window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], fingerprint: 5 };
     let bal = [(1u128, big), (2, big)];
     let mut a: fast::State<Sig> = fast::State::genesis(c.clone(), fast::NatMap(bal.into_iter().collect())).unwrap();
     let mut b: naive::State<Sig> = naive::State::genesis(n, naive::NatMap(bal.into_iter().collect())).unwrap();

@@ -76,15 +76,18 @@ structure Config where
   advisorKey : Nat                 -- the risk advisor (a model's signing key): it can only delay
   maxAdvice : Nat                  -- the longest delay one piece of advice can impose (0 = no advisor)
   maxAccounts : Nat                -- the most accounts there may ever be (0 = no opening after genesis)
+  groups : List (Nat × Nat)        -- (account, group): velocity is counted per group; unlisted ids are group 0
 
 /-- Fingerprint of the whole configuration; every signed message carries it. A deployment with no
-advisor (`maxAdvice = 0`) hashes exactly as before advice existed, and one that can't open accounts
-(`maxAccounts = 0`) exactly as before opening existed. -/
+advisor (`maxAdvice = 0`) hashes exactly as before advice existed, one that can't open accounts
+(`maxAccounts = 0`) exactly as before opening existed, and one with no groups exactly as before
+groups existed. -/
 def configHash (c : Config) : Nat :=
   hashList ([c.salt, c.accounts.length] ++ c.accounts ++ [c.approvers.length] ++ c.approvers ++
             [c.clockKey, c.maxQueued, c.windowLen, c.freezeLen] ++
             (if c.maxAdvice = 0 then [] else [c.advisorKey, c.maxAdvice]) ++
-            (if c.maxAccounts = 0 then [] else [c.maxAccounts]))
+            (if c.maxAccounts = 0 then [] else [c.maxAccounts]) ++
+            (if c.groups.isEmpty then [] else c.groups.length :: c.groups.flatMap fun g => [g.1, g.2]))
 
 /-- **A valid configuration can always release:** if every approver signs, two different ones did. -/
 theorem config_can_release (c : Config) : twoApprove c.approvers c.approvers = true := by
@@ -171,11 +174,25 @@ def recentOut {S : Type} (s : State S) (p : Nat) : Nat :=
 def recentAll {S : Type} (s : State S) : Nat :=
   ((s.recent.filter fun x => decide (s.now < x.2.2 + s.cfg.windowLen)).map (·.2.1)).sum
 
+/-- The velocity group of key `k`: the first one the configuration lists for it, else group 0.
+Every key not listed, including every account opened later, shares group 0. -/
+def groupOf (c : Config) (k : Nat) : Nat := ((c.groups.find? (·.1 == k)).map (·.2)).getD 0
+
+/-- What group `g`'s keys moved out within the velocity window. -/
+def recentGroup {S : Type} (s : State S) (g : Nat) : Nat :=
+  ((s.recent.filter fun x => groupOf s.cfg x.1 == g && decide (s.now < x.2.2 + s.cfg.windowLen)).map (·.2.1)).sum
+
+/-- What group `g`'s keys have queued. -/
+def queuedGroup {S : Type} (s : State S) (g : Nat) : Nat :=
+  ((s.queue.filter fun e => groupOf s.cfg e.payer == g).map (·.amount)).sum
+
 /-- The hold, computed by Zeptoverse: what this payer moved recently + has queued + this transfer,
-or the same for everyone together, whichever is larger. Splitting over time or across keys
-doesn't shorten it, and the sender has no input into it. -/
+or the same for the payer's whole group, whichever is larger. Splitting over time or across the
+group's keys doesn't shorten it, and the sender has no input into it. With no groups configured,
+every key is in group 0 and the group term is everyone's (`hold_without_groups_is_global`). -/
 def holdOf {S : Type} (s : State S) (p amt : Nat) : Nat :=
-  max (holdFor (recentOut s p + queuedBy s p + amt)) (holdFor (recentAll s + queuedAll s + amt))
+  max (holdFor (recentOut s p + queuedBy s p + amt))
+      (holdFor (recentGroup s (groupOf s.cfg p) + queuedGroup s (groupOf s.cfg p) + amt))
 
 def isFrozen {S : Type} (s : State S) (k : Nat) : Bool :=
   s.frozen.contains k || s.tempFrozen.any fun t => t.1 == k && decide (s.now < t.2)
@@ -1128,6 +1145,30 @@ shorten the wait: the hold covers recent outflow + queued + this transfer. -/
 theorem hold_counts_recent (s : State S) (p amt : Nat) :
     holdFor (recentOut s p + queuedBy s p + amt) ≤ holdOf s p amt := Nat.le_max_left _ _
 
+/-- **18. The hold counts the payer's whole group.** Splitting a sum across keys of one group
+doesn't shorten the wait: the hold covers the group's recent outflow + queued + this transfer. -/
+theorem hold_counts_group (s : State S) (p amt : Nat) :
+    holdFor (recentGroup s (groupOf s.cfg p) + queuedGroup s (groupOf s.cfg p) + amt) ≤ holdOf s p amt :=
+  Nat.le_max_right _ _
+
+/-- A key the configuration doesn't list is in group 0. -/
+theorem groupOf_unlisted (c : Config) (k : Nat) (h : ∀ g ∈ c.groups, g.1 ≠ k) : groupOf c k = 0 := by
+  have : c.groups.find? (·.1 == k) = none := by
+    rw [List.find?_eq_none]; intro g hg; simpa using h g hg
+  simp [groupOf, this]
+
+/-- **19. With no groups, the hold is exactly the global one:** a deployment that configures no
+groups keeps the rule it had before groups existed (and its fingerprint, see `configHash`). -/
+theorem hold_without_groups_is_global (s : State S) (p amt : Nat) (h : s.cfg.groups = []) :
+    holdOf s p amt = max (holdFor (recentOut s p + queuedBy s p + amt))
+                         (holdFor (recentAll s + queuedAll s + amt)) := by
+  have hg : ∀ k, groupOf s.cfg k = 0 := fun k => groupOf_unlisted _ _ (by simp [h])
+  have hq : s.queue.filter (fun e => groupOf s.cfg e.payer == 0) = s.queue :=
+    List.filter_eq_self.2 (fun e _ => by simp [hg])
+  have hq' : queuedGroup s 0 = queuedAll s := by unfold queuedGroup queuedAll; rw [hq]
+  have hr : recentGroup s 0 = recentAll s := by simp [recentGroup, recentAll, hg]
+  simp only [holdOf, hg, hq', hr]
+
 /-- **11. Advice only delays.** An `advise` event moves no money, queues and cancels nothing,
 freezes nobody and leaves time alone: the only thing it can do is hold one transfer back. -/
 theorem advice_only_delays (s : State S) (i d : Nat) (sig : S) :
@@ -1423,16 +1464,19 @@ def clock : Nat := 9000
 
 def advisor : Nat := 8000
 
-def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6⟩
+def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [(bob, 5), (carol, 5)]⟩
 
 /-- The same deployment with a different salt: a different fingerprint. -/
-def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6⟩
+def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [(bob, 5), (carol, 5)]⟩
+
+/-- The demo deployment with no velocity groups: one group 0 for everyone, as before groups. -/
+def ungroupedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, []⟩
 
 /-- The demo deployment with opening switched off (`maxAccounts = 0`). -/
-def closedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 0⟩
+def closedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 0, []⟩
 
 /-- The demo deployment without an advisor (`maxAdvice = 0`): the advisor id is then an ordinary key. -/
-def noAdvisorCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 0, 6⟩
+def noAdvisorCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 0, 6, [(bob, 5), (carol, 5)]⟩
 
 def bal0 : Nat → Nat := fun k => if k = alice ∨ k = mallory then 1000000000 else 0
 
@@ -1671,7 +1715,26 @@ def attackTests : List (String × Bool) :=
       let s := go [pay alice bob 1000 1, freezeBy [1] mallory 0, at' 10]
       let s2 := run demoAuth s [openBy 333 1]
       s2.queue.length == s.queue.length && s2.now == s.now && s2.bal alice == s.bal alice &&
-      isFrozen s2 mallory && s2.nextId == s.nextId)]
+      isFrozen s2 mallory && s2.nextId == s.nextId),
+   -- Round 9: velocity groups (bob and carol are group 5; everyone else, opened accounts too, group 0)
+   ("9.A a busy group doesn't slow another: group 0's flood leaves group 5's small transfer unheld",
+      let s := go [pay alice bob 1000 1, at' 10, .settle 0, pay mallory alice 900000000 1, pay bob carol 10 1,
+                   pay alice carol 10 2]
+      s.queue.any (fun e => e.payer == bob && e.hold == 0) &&
+      s.queue.any (fun e => e.payer == alice && decide (holdFor 900000000 ≤ e.hold))),
+   ("9.B splitting across one group's keys still waits for the group's total",
+      let s := go [pay alice bob 300000000 1, pay mallory carol 300000000 1, at' 200, .settle 0, .settle 1,
+                   pay bob alice 300000000 1, pay carol alice 300000000 1]
+      decide (holdFor 300000000 < holdFor 600000000) &&
+      s.queue.any (fun e => e.payer == carol && decide (holdFor 600000000 ≤ e.hold))),
+   ("9.C an opened account is in group 0: its flow counts with group 0's, never group 5's",
+      let s := go [openBy 333 1, pay alice 333 900000000 1, at' 100, .settle 0, pay 333 mallory 900000000 1]
+      groupOf demoCfg 333 == 0 && groupOf demoCfg carol == 5 && groupOf demoCfg alice == 0 &&
+      s.queue.any (fun e => e.payer == 333 && decide (holdFor 1800000000 ≤ e.hold))),
+   ("9.D groups are in the fingerprint: regrouping voids every signature; no groups hashes as before",
+      configHash ungroupedCfg != configHash demoCfg &&
+      configHash ungroupedCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50, 6] &&
+      (go [.submit alice bob 100 1 (sign alice (payMsg ungroupedCfg alice bob 100 1))]).queue.isEmpty)]
 
 def attackTestsOK : Bool := attackTests.all (·.2)
 
@@ -1739,7 +1802,7 @@ open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let failing := attackTests.filter (!·.2)
   if failing.isEmpty && stormsOK 300 200 then
-    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from eight red-team rounds fails; 300 random storms × 200 events, no violation."
+    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from nine red-team rounds fails; 300 random storms × 200 events, no violation."
   else
     throwError m!"🚨 ATTACK TESTS FAILED — everything fails:\n{failing.map (·.1)}"
 

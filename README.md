@@ -20,7 +20,8 @@ about 9 seconds.
 - a salt, the accounts and the approvers;
 - the clock key;
 - the queue limit, the velocity window and the length of a temporary freeze;
-- the account limit `maxAccounts`: the most accounts there can ever be. 0 (the default) means opening is off.
+- the account limit `maxAccounts`: the most accounts there can ever be. 0 (the default) means opening is off;
+- optional velocity groups: which accounts count their velocity together (see below).
 
 Genesis is rejected if the accounts aren't distinct or there are fewer than two different
 approvers. Every signed message carries the configuration's fingerprint, so a signature made
@@ -44,8 +45,16 @@ The hold is computed by Zeptoverse; the sender has no input into it. It counts t
 - what the payer has queued now;
 - this transfer.
 
-The same is computed for everyone together, and the larger result applies. So splitting a large
-sum into pieces, across keys, or over time doesn't shorten the wait.
+The same is computed for the payer's velocity group together, and the larger result applies. So
+splitting a large sum into pieces, across a group's keys, or over time doesn't shorten the wait.
+
+**Velocity groups.** A deployment can list groups of accounts, for example all of one owner's or
+one desk's keys. Every account not listed, including every account opened later, is in group 0.
+With no groups (the default), everyone is in group 0, which is the global hold, with the same
+fingerprint as before groups existed (`hold_without_groups_is_global`). With groups, a busy group
+no longer slows the others: its flow lengthens only its own members' holds. Put keys that one
+person or system controls in the same group: splitting a sum across keys in *different* groups is
+not slowed.
 
 ## The guarantees
 
@@ -72,6 +81,8 @@ that list, which stays the genesis total).
 | 15 | **Opening moves no money.** An `open` changes no existing balance, the total, the queue, settled history, freezes or time; the new account holds exactly 0. | `opening_moves_no_money` |
 | 16 | **Only the owner plus an approver open an account, within the limit.** Any event that adds an account is an `open` signed by that account's own key and co-signed by a configured approver, for an id that was new, isn't an approver, clock or advisor, and fits under `maxAccounts`. | `open_needs_owner_and_approver_always` |
 | 17 | **Accounts are never removed.** | `accounts_never_removed_always` |
+| 18 | **The hold counts the payer's whole group.** Splitting across a group's keys doesn't shorten the wait. | `hold_counts_group` |
+| 19 | **With no groups, the hold is exactly the global one,** so a deployment that lists none keeps the rule it had. | `hold_without_groups_is_global` |
 | 2′ | **Off the account list, only an `open` touches a balance**, and it sets it to 0, so money parked under an unused id can't surface when that id is opened. | `off_list_only_open_resets` |
 | — | A valid configuration can always release, and every message is bound to its configuration. | `config_can_release`, `pay_binds_config` |
 
@@ -81,7 +92,7 @@ sequence (`inv_run`).
 
 ## Attack tests
 
-Eight red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 58
+Nine red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 62
 tests, plus 300 random storms of 200 signed and forged events (advice included). After every step
 of every storm:
 - money is conserved;
@@ -89,12 +100,12 @@ of every storm:
 - no frozen key loses money, and no transfer settles while held by advice;
 - no hold reaches past now + `maxAdvice`, and no advice exists for a transfer not yet submitted.
 
-`ZeptoverseAudit.lean` re-runs all 58 tests with its own copy, plus 200 storms on seeds the
+`ZeptoverseAudit.lean` re-runs all 62 tests with its own copy, plus 200 storms on seeds the
 build didn't use.
 
 Each fix was mutation-tested: removing any one of them makes at least one proof stop compiling,
 and all but one also fail an attack test. The exception is the payer's own velocity term, which
-the global term always dominates, so only its proof notices it. The fixes covered:
+the group term always dominates, so only its proof notices it. The fixes covered:
 - the clock signature;
 - funding;
 - FIFO;
@@ -134,7 +145,7 @@ entries. Two small proved validators outside Zeptoverse close them: `safePath` a
 **A real hash for the fingerprint.** `configHash` here is a toy mixer; use SHA3 or BLAKE3.
 
 **Design limits, by choice:**
-- **Global hold.** Anyone with funds can lengthen everyone's hold, up to the cap of 102 ticks. This is what stops splitting a transfer across keys.
+- **Group hold.** Anyone with funds can lengthen the holds of everyone in their velocity group (everyone, if the deployment lists no groups), up to the cap of 102 ticks. This is what stops splitting a transfer across keys, so keys one person controls belong in one group.
 - **Clock key plus payer key.** A thief holding both can skip the hold. That takes two independent keys, so keep them on separate hardware.
 - **Strictly rising nonces.** A transfer signed with a lower nonce than one already submitted is refused, and the payer re-signs it.
 - **Stale approvals after a temporary freeze.** A temporary freeze advances the approval epoch, so pending two-approver approvals must be signed again.
@@ -189,7 +200,7 @@ Three layers of evidence:
    limit, window pruning, the global hold), and every break was caught within the first few
    hundred steps.
    CI regenerates the traces from Lean on every push.
-2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 86 checks:
+2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 199 checks:
    - the happy path;
    - forged, lifted, altered, replayed and stale signatures;
    - a thief's tick;
@@ -200,6 +211,8 @@ Three layers of evidence:
    - a log cut short (rollback), a second server on the same log, and deployments that reuse a key;
    - GPU work paid only when its result checks out;
    - the risk advisor: capped, once per transfer, holding settling but not queueing;
+   - velocity groups: one group's flood holds its own members but not another group, the same
+     deployment without groups holds everyone, and bad groups are refused at startup;
    - the in-server neural advisor: a routine payment isn't held; a drain to an empty account is
      held before anyone can settle it; the thief's retry is held again; alerts arrive by command
      and live stream; restart replays the advice without re-running the model;
@@ -238,7 +251,8 @@ B=target/release
 for k in alice bob ap1 ap2 clock; do $B/zv keygen $k; done    # prints each public key
 # write deployment.json (see scripts/e2e.sh for a full example):
 #   salt (random), accounts [{id, key, balance}], approvers [{id, key}] (≥2),
-#   clock {id, key}, maxQueued, windowLen, freezeLen, optional maxAccounts
+#   clock {id, key}, maxQueued, windowLen, freezeLen, optional maxAccounts,
+#   optional groups [[222, 333], [444]] (each list one velocity group; everyone else is group 0)
 
 $B/zeptoverse --deployment deployment.json --log zeptoverse.log --listen 127.0.0.1:8080 &
 
@@ -404,7 +418,7 @@ Measured on a 2-core machine with a real disk (`service/scripts/load.sh`, `tests
 
 What changed:
 - **Indexed engine.** The queue, recent settles and the account list are indexed, with exact
-  running sums (256-bit, so they match Lean's unbounded numbers). Still Rust == Lean on 60,000
+  running sums per payer and per velocity group (256-bit, so they match Lean's unbounded numbers). Still Rust == Lean on 60,000
   steps, and equal to a plain-scan reference engine (`tests/naive/`) on 240,000 random steps with
   extreme windows and sums past u128 (`tests/differential.rs`).
 - **Group commit.** Events apply in order under the lock; whichever waiting request finds the disk
@@ -431,8 +445,8 @@ What changed:
 
 **Limits that remain:** one writer at a time (a standby copies it asynchronously and takes over
 only when told to); accounts are fixed at genesis; the
-global velocity hold means everyone's transfers wait longer when total flow is high, by design,
-which at very large scale costs honest users time.
+group velocity hold means a group's transfers wait longer when its total flow is high, by design;
+with no groups configured that group is everyone, which at very large scale costs honest users time.
 
 ## Dependencies and upgrades
 
@@ -706,7 +720,7 @@ should behave the same, but try it on real devices before launch.
     checks exactly that.
   - The module has **no imports**: it can't reach the network, the page or storage. The build
     refuses a module that has any.
-- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 760 KB, 540 KB of
+- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 780 KB, 550 KB of
   it the WebAssembly core, which now includes the engine so a browser can replay a log). It holds
   the WebAssembly core, the WGSL kernel, the GPU module and the SDK. Serve it compressed. The same
   build writes `sdk/dist/verify.html`, the SDK and the verify page in one file.
@@ -773,9 +787,9 @@ node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
 A clean build prints:
 
 ```
-✅ ATTACK TESTS: all 58 tests pass — every attack from eight red-team rounds fails; 300 random storms × 200 events, no violation.
-✅ ZEPTOVERSE MASTER GATE: all 431 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
-✅ ZEPTOVERSE AUDIT (external): 456 declarations verified; every guarantee pinned; 58 attack tests re-run; 200 fresh storms.
+✅ ATTACK TESTS: all 62 tests pass — every attack from nine red-team rounds fails; 300 random storms × 200 events, no violation.
+✅ ZEPTOVERSE MASTER GATE: all 443 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
+✅ ZEPTOVERSE AUDIT (external): 468 declarations verified; every guarantee pinned; 62 attack tests re-run; 200 fresh storms.
 ```
 
 After editing Zeptoverse, run `sha256sum Zeptoverse.lean > Zeptoverse.sha256`.

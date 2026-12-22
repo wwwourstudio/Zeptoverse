@@ -319,6 +319,11 @@ fn de_u128<'de, D: Deserializer<'de>>(d: D) -> Result<N, D::Error> {
     d.deserialize_any(V)
 }
 
+/// An account id inside `groups`: a number or a decimal string, like every other id.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Id(#[serde(deserialize_with = "de_u128")] pub N);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyedAccount {
     #[serde(deserialize_with = "de_u128")]
@@ -421,6 +426,12 @@ pub struct Deployment {
     /// Most accounts the ledger may hold, genesis ones included (0, the default: no opening).
     #[serde(default, deserialize_with = "de_u128", skip_serializing_if = "is_zero")]
     pub max_accounts: N,
+    /// Velocity groups: each list is one group (group 1, 2, … in order) of account ids, which may
+    /// include ids not opened yet. A transfer's hold counts what the payer's whole group moved and
+    /// queued, not everyone's; every account not listed is in group 0. None (the default): one
+    /// group for everyone, the hold and fingerprint from before groups existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Vec<Id>>,
 }
 
 fn is_zero(n: &N) -> bool {
@@ -451,6 +462,22 @@ impl Deployment {
         if self.advisor.is_some() != (self.max_advice > 0) {
             return Err("an advisor and a positive maxAdvice go together: set both, or neither".into());
         }
+        let special: Vec<N> = self.approvers.iter().map(|a| a.id).chain([self.clock.id])
+            .chain(self.advisor.iter().map(|a| a.id)).collect();
+        let mut grouped = std::collections::BTreeSet::new();
+        for (i, g) in self.groups.iter().enumerate() {
+            if g.is_empty() {
+                return Err(format!("group {} is empty", i + 1));
+            }
+            for &Id(k) in g {
+                if special.contains(&k) {
+                    return Err(format!("id {k} in group {} is an approver, the clock or the advisor: only accounts pay", i + 1));
+                }
+                if !grouped.insert(k) {
+                    return Err(format!("account {k} is in more than one group (or twice in one)"));
+                }
+            }
+        }
         for (role, id, k, eth, passkey) in all {
             let pk = public_key(id, k, eth, passkey)?;
             // A passkey's identity is its key alone: the same passkey can't hide behind two ids
@@ -478,6 +505,12 @@ impl Deployment {
             advisor_key: self.advisor.as_ref().map_or(0, |a| a.id),
             max_advice: self.max_advice,
             max_accounts: self.max_accounts,
+            groups: {
+                let mut v: Vec<(N, N)> = self.groups.iter().enumerate()
+                    .flat_map(|(i, g)| g.iter().map(move |k| (k.0, i as N + 1))).collect();
+                v.sort_unstable();
+                v
+            },
             fingerprint: 0,
         }
     }
@@ -505,6 +538,7 @@ impl Deployment {
     }
 
     pub fn config(&self) -> Result<Config, String> {
+        self.registry()?; // its errors name the id (groups included) before the engine's generic checks
         let mut c = self.config_unhashed();
         c.validate().map_err(|e| format!("invalid configuration: {e:?}"))?;
         c.fingerprint = self.fingerprint()?;

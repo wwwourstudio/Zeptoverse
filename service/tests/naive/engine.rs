@@ -54,6 +54,8 @@ pub struct Config {
     pub advisor_key: N,
     pub max_advice: N,
     pub max_accounts: N,
+    /// Lean's `groups`: (account, group), first match wins; unlisted keys are group 0.
+    pub groups: Vec<(N, N)>,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -78,7 +80,18 @@ impl Config {
         if self.max_accounts != 0 {
             v.push(self.max_accounts);
         }
+        if !self.groups.is_empty() {
+            v.push(self.groups.len() as N);
+            for g in &self.groups {
+                v.extend([g.0, g.1]);
+            }
+        }
         v
+    }
+
+    /// Lean's `groupOf`: the first group listed for `k`, else 0.
+    pub fn group_of(&self, k: N) -> N {
+        self.groups.iter().find(|g| g.0 == k).map_or(0, |g| g.1)
     }
 
     /// Lean's `Config` can't be built without `accounts_nodup` and `approvers_ok`; neither can this.
@@ -275,10 +288,21 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     pub fn recent_all(&self) -> N {
         sum(self.recent.iter().filter(|r| lt_sum(self.now, r.2, self.cfg.window_len)).map(|r| r.1))
     }
+    pub fn recent_group(&self, g: N) -> N {
+        sum(self
+            .recent
+            .iter()
+            .filter(|r| self.cfg.group_of(r.0) == g && lt_sum(self.now, r.2, self.cfg.window_len))
+            .map(|r| r.1))
+    }
+    pub fn queued_group(&self, g: N) -> N {
+        sum(self.queue.iter().filter(|e| self.cfg.group_of(e.payer) == g).map(|e| e.amount))
+    }
     pub fn hold_of(&self, p: N, amt: N) -> N {
         let mine = self.recent_out(p).saturating_add(self.queued_by(p)).saturating_add(amt);
-        let all = self.recent_all().saturating_add(self.queued_all()).saturating_add(amt);
-        hold_for(mine).max(hold_for(all))
+        let g = self.cfg.group_of(p);
+        let grp = self.recent_group(g).saturating_add(self.queued_group(g)).saturating_add(amt);
+        hold_for(mine).max(hold_for(grp))
     }
     pub fn is_frozen(&self, k: N) -> bool {
         self.frozen.contains(&k) || self.temp_frozen.iter().any(|t| t.0 == k && self.now < t.1)
