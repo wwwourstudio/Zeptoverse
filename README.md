@@ -800,6 +800,13 @@ named approver confirms that exact payment with a passkey. It uses Zeptoverse's 
 saves every decision to a hash-chained log that is replayed, signatures included, on restart. See
 [payguard/README.md](payguard/README.md) for the rules, the attack tests and the limits.
 
+## Protected checkout (`checkout/`)
+
+A prototype of the service that decides when a stablecoin payment held in escrow goes to the shop:
+at once for a familiar shop, or after a hold the buyer can cancel. It runs against a model escrow
+with test money, not a blockchain. See [checkout/README.md](checkout/README.md) for the rules, the
+attack tests and the limits.
+
 ## Build
 
 ```bash
