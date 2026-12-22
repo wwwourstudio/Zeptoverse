@@ -793,6 +793,12 @@ I broke the SDK on purpose, and exactly the two affected checks failed.
 - **Reads are trusted over TLS but not signed.** A state root would make them checkable; that's
   on the roadmap.
 
+## Supplier payment guard (`payguard/`)
+
+A prototype that holds the first payment to a changed or never-paid supplier bank account until a
+named approver confirms that exact payment with a passkey. It uses Zeptoverse's passkey checks. See
+[payguard/README.md](payguard/README.md) for the rules, the attack tests and the limits.
+
 ## Build
 
 ```bash

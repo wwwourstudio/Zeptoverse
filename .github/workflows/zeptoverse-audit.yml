@@ -70,6 +70,25 @@ jobs:
       - name: Known vulnerabilities (RustSec)
         run: cargo audit
 
+  payguard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: payguard
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: No unsafe Rust
+        run: grep -q '#!\[forbid(unsafe_code)\]' src/lib.rs && ! grep -rn '\bunsafe\b' src/
+      - name: Rules and red army (20,000 payment scammers, expect 0 break-ins)
+        run: cargo test --release --locked -- --nocapture
+      - name: Demo
+        run: cargo run --release --locked --example demo
+
   gpu:
     runs-on: ubuntu-latest
     steps:
