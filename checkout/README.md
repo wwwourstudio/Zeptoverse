@@ -2,8 +2,9 @@
 
 Decides when a buyer's stablecoin payment, held in escrow, goes to the shop or back to the buyer.
 
-**This is a prototype. It drives Coinbase's real escrow contract on a local test chain. It has not
-run on a public test network yet, and it refuses to connect to a network that holds real money.**
+**This is a prototype. It drives Coinbase's real escrow contract, tested on a local chain and run
+once on Base's public test network with test money. It refuses to connect to a network that holds
+real money.**
 
 ## Rules
 
@@ -70,13 +71,25 @@ released, and checks the balances. Its header says what it needs.
   expiry checks, familiarity, daily limit) each made a test fail.
 - Nine more in the chain adapter and the outage handling, the same way.
 
+## The public test run
+
+2026-12-22, Base Sepolia, with `examples/testnet.rs`, the escrow Coinbase published and Circle's test
+USDC. All four transactions succeeded and used about 0.0000032 test ETH in fees.
+
+| Step | Money moved | Transaction |
+|---|---|---|
+| Buyer pays | 1.000 into escrow | [0xfcff4a80](https://sepolia.basescan.org/tx/0xfcff4a8094d46e501626f4cdfafdf5817bb84517fcc109c31c5fc4aed8aeb6c3) |
+| Buyer cancels | 1.000 back to the buyer | [0x30382413](https://sepolia.basescan.org/tx/0x303824134b7d58e2f9f672e2d4d3ac691df14556a767d00a5b9780e9d6f4c899) |
+| Buyer pays again | 1.000 into escrow | [0xbe6d1b34](https://sepolia.basescan.org/tx/0xbe6d1b34911d0d2a26beafe19600308073c1ce0bcb38711117e81d7a64e45919) |
+| Buyer confirms delivery | 0.996 to the shop, 0.004 fee | [0xd7f5aab4](https://sepolia.basescan.org/tx/0xd7f5aab43850fe059ff0af46bcf11a44d855289b174dd4fc141a9e3ac9ca09b0) |
+
 ## Limits
 
 - The Lean traces check who can move money, where it goes and that it moves once. They don't check
   this service's own hold lengths, which differ from Lean's and aren't proved. The contract has no
   holds: only this service keeps the operator key from releasing early.
-- Not run on a public test network yet. `examples/testnet.rs` has passed on a private local copy of
-  Base Sepolia, with the published escrow and Circle's test USDC. The tests use our own test dollar.
+- One public run, two purchases. The attack tests and the Lean traces run on a local chain, on the
+  same contract compiled from source, with our own test dollar.
 - One confirmation counts as final. Each step waits up to 60 seconds, one order at a time.
 - The hold rules follow Zeptoverse's idea, but this code is tested against the Lean machine, not proved.
 - Someone who steals the service's own key can pay the shop early or refund early. They can't send
