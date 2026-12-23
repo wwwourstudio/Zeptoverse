@@ -191,3 +191,78 @@ impl Log {
         &self.head
     }
 }
+
+/// Replays a log one line at a time, as `Service::reopen` does: each line's hash must follow from
+/// the one before, and each step is checked against the rules and its signatures before it's
+/// applied. A standby runs every copied line through this before writing it.
+pub struct Replay {
+    head: String,
+    lines: u64,
+    service: Option<crate::Service>,
+}
+
+impl Default for Replay {
+    fn default() -> Replay {
+        Replay::new()
+    }
+}
+
+impl Replay {
+    pub fn new() -> Replay {
+        Replay { head: START.into(), lines: 0, service: None }
+    }
+
+    /// Checks and applies one line.
+    pub fn line(&mut self, raw: &str) -> Result<(), String> {
+        let (hash, body) = raw.split_once(' ').ok_or("not a log line")?;
+        if hash != line_hash(&self.head, body) {
+            return Err("doesn't follow from the line before (something was changed, removed or moved)".into());
+        }
+        match self.service.as_mut() {
+            None => {
+                let h: Head = serde_json::from_str(body).map_err(|e| e.to_string())?;
+                if h.checkout_log != VERSION {
+                    return Err(format!("log version {} isn't supported", h.checkout_log));
+                }
+                self.service = Some(crate::Service::new(h.config));
+            }
+            Some(s) => {
+                let ev: Event = serde_json::from_str(body).map_err(|e| e.to_string())?;
+                s.apply(&ev).map_err(|e| format!("refused: {e:?}"))?;
+            }
+        }
+        self.head = hash.to_string();
+        self.lines += 1;
+        Ok(())
+    }
+
+    /// The service as of the last line (in memory only).
+    pub fn service(&self) -> Option<&crate::Service> {
+        self.service.as_ref()
+    }
+
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+}
+
+#[cfg(feature = "net")]
+impl zeptoverse::logship::Verify for Replay {
+    fn verify(&mut self, line: &str) -> Result<(), String> {
+        self.line(line)
+    }
+}
+
+/// A standby copy of a leader's log at `path`: `step` copies new lines, each re-checked by
+/// `Replay` before it's written; `promote` then hands back the path, for `Service::reopen`. The
+/// leader's log is served by `zv-logship` (or `zeptoverse::logship::serve`).
+#[cfg(feature = "net")]
+pub fn standby(path: &str, leader: &str, token: String, pq_only: bool, ca: Option<&str>)
+    -> Result<zeptoverse::logship::Standby<Replay>, String> {
+    let client = zeptoverse::logship::LogClient::new(leader, token, pq_only, ca)?;
+    zeptoverse::logship::Standby::open(path, client, Replay::new())
+}

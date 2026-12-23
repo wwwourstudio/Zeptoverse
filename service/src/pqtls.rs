@@ -28,6 +28,7 @@ pub fn provider(pq_only: bool) -> Arc<CryptoProvider> {
     Arc::new(p)
 }
 
+#[cfg(feature = "native")]
 fn versions(pq_only: bool) -> &'static [&'static rustls::SupportedProtocolVersion] {
     // ML-KEM exists only in TLS 1.3.
     static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
@@ -47,6 +48,7 @@ pub fn kx_name(g: NamedGroup) -> &'static str {
     }
 }
 
+#[cfg(feature = "native")]
 /// Server config from PEM files: the certificate chain and its private key.
 pub fn server_config(cert_pem: &str, key_pem: &str, pq_only: bool) -> Result<Arc<rustls::ServerConfig>, String> {
     use rustls_pki_types::pem::PemObject;
@@ -69,6 +71,7 @@ pub fn server_config(cert_pem: &str, key_pem: &str, pq_only: bool) -> Result<Arc
     Ok(Arc::new(c))
 }
 
+#[cfg(feature = "native")]
 /// Serves `app` over TLS on `listener` until `shutdown` resolves. A failed handshake (including a
 /// client with no post-quantum group under `pq_only`) drops that connection only.
 pub async fn serve(

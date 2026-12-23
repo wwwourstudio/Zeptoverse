@@ -275,6 +275,8 @@ pub struct Service {
     seen: u64,
     /// Reopened, and hasn't yet been told what time it is now.
     waking: bool,
+    #[cfg(feature = "net")]
+    alerts: Option<std::sync::Arc<zeptoverse::alerts::Alerts>>,
 }
 
 impl Service {
@@ -293,7 +295,45 @@ impl Service {
             unsure: BTreeSet::new(),
             seen: 0,
             waking: false,
+            #[cfg(feature = "net")]
+            alerts: None,
         }
+    }
+
+    /// Sends an urgent phone or webhook alert for each order held, and for money that left the
+    /// escrow without an order. Only steps taken from now on raise alerts; reopening raises none.
+    #[cfg(feature = "net")]
+    pub fn set_alerts(&mut self, alerts: std::sync::Arc<zeptoverse::alerts::Alerts>) {
+        self.alerts = Some(alerts);
+    }
+
+    /// The alert for a step just written, if it calls for one.
+    #[cfg(feature = "net")]
+    fn alert(&self, ev: &Event) {
+        let Some(a) = &self.alerts else { return };
+        let (kind, title, message, detail) = match ev {
+            Event::Open { .. } => {
+                let Some(o) = self.orders.last() else { return };
+                let Status::Held { until, reason } = o.status else { return };
+                if o.instant {
+                    return;
+                }
+                let why = match reason {
+                    HoldReason::FirstOrder => "first order from this shop",
+                    HoldReason::Large => "large purchase",
+                    HoldReason::DailyLimit => "over the daily limit",
+                };
+                ("hold", "DON'T TRUST YET: order held".to_string(),
+                 format!("Order {} of {} to {} is held until {until} ({why}). If you didn't buy this, cancel it with your passkey before then.", o.id, o.amount, o.merchant),
+                 serde_json::json!({ "order": o.id, "amount": o.amount, "merchant": o.merchant.to_string(), "until": until, "reason": format!("{reason:?}") }))
+            }
+            Event::Unopened { why: Unopened::PaidOut, .. } => ("warning", "Money left the escrow without an order".to_string(),
+                "A payment left the escrow without an order this service opened. This service never does that: check the escrow and the operator key.".to_string(),
+                serde_json::json!({})),
+            _ => return,
+        };
+        let json = serde_json::json!({ "source": "checkout", "type": kind, "title": title, "message": message, "detail": detail }).to_string();
+        a.raise(zeptoverse::alerts::Alert { urgent: true, title, message, json });
     }
 
     /// A new service that keeps its log at `path`. Refuses if the file exists.
@@ -387,7 +427,11 @@ impl Service {
         if let Some(Err(e)) = self.store.as_mut().map(|l| l.write(&ev)) {
             self.failed = Some(e);
         }
-        self.ready()
+        self.ready()?;
+        // Alerts only for what is on disk (or, without a log, for what was accepted).
+        #[cfg(feature = "net")]
+        self.alert(&ev);
+        Ok(())
     }
 
     /// Checks a step and applies it to memory; a refused step changes nothing. Depends only on the

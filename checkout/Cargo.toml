@@ -8,6 +8,9 @@ rust-version = "1.89"
 publish = false
 
 [features]
+default = ["net"]
+# Phone and webhook alerts and a standby copy, over post-quantum HTTPS.
+net = ["zeptoverse/client"]
 # The adapter for Coinbase's escrow contract over JSON-RPC (local chain and Base Sepolia only).
 chain = ["dep:k256", "dep:sha3", "dep:ureq"]
 
@@ -23,6 +26,13 @@ serde_json = "1"
 ureq = { version = "3", optional = true }
 
 [dev-dependencies]
+# The leader side of a standby (serves the log over HTTPS), and test certificates.
+zeptoverse = { path = "../service", features = ["native"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+axum = "0.7"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "1"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 
 [[test]]

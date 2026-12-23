@@ -164,7 +164,7 @@ struct Advisor {
     /// One bounded queue and one thread per destination (the command, each URL, ntfy, Pushover):
     /// a slow or dead destination delays only itself, and a flood of alerts can't start a flood
     /// of processes or connections. Past the bound, that destination's alerts are dropped and counted.
-    sinks: Vec<(&'static str, std::sync::mpsc::SyncSender<String>)>,
+    sinks: zeptoverse::alerts::Alerts,
     dropped: std::sync::atomic::AtomicU64,
     /// Ticks a new-payee warning holds its transfer (--notice-hold).
     notice_hold: N,
@@ -256,101 +256,18 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
 fn raise(adv: &Advisor, alert: &Value) {
     let line = alert.to_string();
     let _ = adv.alerts.send(line.clone());
-    for (name, tx) in &adv.sinks {
-        if tx.try_send(line.clone()).is_err() {
-            let n = adv.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            eprintln!("zeptoverse: alerts to the {name} are behind; {n} alert(s) dropped there (still on GET /v1/alerts)");
-        }
-    }
-}
-
-/// One place alerts go besides GET /v1/alerts.
-enum Sink {
-    Cmd(String),
-    Json(ureq::Agent, String),
-    Ntfy(ureq::Agent, String),
-    Pushover(ureq::Agent, String, String),
-}
-
-impl Sink {
-    fn name(&self) -> &'static str {
-        match self { Sink::Cmd(_) => "alert command", Sink::Json(..) => "alert URL", Sink::Ntfy(..) => "ntfy topic", Sink::Pushover(..) => "Pushover" }
-    }
-}
-
-/// Starts the thread for one destination. Priority comes from the advisor's verdict: a held
-/// transfer is urgent, a heads-up is normal. No score ever leaves the server.
-fn spawn_sink(sink: Sink) -> (&'static str, std::sync::mpsc::SyncSender<String>) {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
-    let name = sink.name();
-    std::thread::spawn(move || {
-        for line in rx {
-            let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            let held = v["type"] == "hold";
-            let msg = v["message"].as_str().unwrap_or("Zeptoverse alert");
-            let title = if held { "DON'T TRUST: transfer held" } else { "Zeptoverse: new payee" };
-            match &sink {
-                Sink::Cmd(cmd) => run_alert_cmd(cmd, &line),
-                Sink::Json(agent, url) => deliver(url, || agent.post(url).header("content-type", "application/json").send(line.as_bytes())),
-                Sink::Ntfy(agent, url) => deliver(url, || agent.post(url)
-                    .header("Title", title)
-                    .header("Priority", if held { "urgent" } else { "default" })
-                    .header("Tags", if held { "rotating_light" } else { "information_source" })
-                    .send(msg.as_bytes())),
-                Sink::Pushover(agent, token, user) => {
-                    let url = "https://api.pushover.net/1/messages.json";
-                    deliver(url, || agent.post(url).send_form([
-                        ("token", token.as_str()), ("user", user.as_str()), ("title", title),
-                        ("message", msg), ("priority", if held { "1" } else { "0" }),
-                    ]))
-                }
-            }
-        }
+    // Priority comes from the advisor's verdict: a held transfer is urgent, a heads-up is normal.
+    // No score ever leaves the server.
+    let held = alert["type"] == "hold";
+    let behind = adv.sinks.raise(zeptoverse::alerts::Alert {
+        urgent: held,
+        title: (if held { "DON'T TRUST: transfer held" } else { "Zeptoverse: new payee" }).into(),
+        message: alert["message"].as_str().unwrap_or("Zeptoverse alert").into(),
+        json: line,
     });
-    (name, tx)
-}
-
-/// POSTs with up to 3 tries (1 s, then 2 s apart) on a network error or a 5xx. URLs are logged
-/// without their path, which may carry a secret (an ntfy topic, a webhook token).
-fn deliver(url: &str, send: impl Fn() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) {
-    let host = url.split('/').take(3).collect::<Vec<_>>().join("/");
-    for attempt in 0..3u32 {
-        match send() {
-            Ok(r) if r.status().is_success() => return,
-            Ok(r) if r.status().is_client_error() => {
-                eprintln!("zeptoverse: alert to {host}/… refused: HTTP {}", r.status());
-                return;
-            }
-            Ok(r) => eprintln!("zeptoverse: alert to {host}/…: HTTP {} (try {})", r.status(), attempt + 1),
-            Err(e) => eprintln!("zeptoverse: alert to {host}/… failed: {e} (try {})", attempt + 1),
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
-    }
-}
-
-fn run_alert_cmd(cmd: &str, line: &str) {
-    use std::io::Write;
-    match std::process::Command::new("sh").arg("-c").arg(cmd).stdin(std::process::Stdio::piped()).spawn() {
-        Ok(mut c) => {
-            if let Some(mut i) = c.stdin.take() {
-                let _ = i.write_all(line.as_bytes()).and_then(|_| i.write_all(b"\n"));
-            }
-            let start = std::time::Instant::now();
-            loop {
-                match c.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if start.elapsed() > std::time::Duration::from_secs(30) => {
-                        eprintln!("zeptoverse: alert command took over 30 s; stopped it");
-                        let _ = c.kill();
-                        let _ = c.wait();
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                    Err(_) => break,
-                }
-            }
-        }
-        Err(e) => eprintln!("zeptoverse: alert command failed: {e}"),
+    if behind > 0 {
+        adv.dropped.fetch_add(behind as u64, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("zeptoverse: (dropped alerts are still on GET /v1/alerts)");
     }
 }
 
@@ -1515,25 +1432,10 @@ async fn main() {
                 if !(0.0..=1.0).contains(&threshold) {
                     return Err("--advise-at must be between 0 and 1".into());
                 }
-                for u in a.alert_urls.iter().chain(&a.alert_ntfy) {
-                    zeptoverse::pqtls::check_url(u)?;
-                }
-                let pushover = match &a.alert_pushover {
-                    None => None,
-                    Some(p) => {
-                        let (t, u) = p.split_once(':').ok_or("--alert-pushover must be APP_TOKEN:USER_KEY")?;
-                        Some((t.to_string(), u.to_string()))
-                    }
-                };
-                let wants_http = !a.alert_urls.is_empty() || a.alert_ntfy.is_some() || pushover.is_some();
-                let http = if wants_http { Some(zeptoverse::pqtls::client(a.pq_only, a.alert_ca.as_deref())?) } else { None };
-                let mut sinks: Vec<Sink> = a.alert_cmd.iter().map(|c| Sink::Cmd(c.clone())).collect();
-                if let Some(agent) = &http {
-                    sinks.extend(a.alert_urls.iter().map(|u| Sink::Json(agent.clone(), u.clone())));
-                    sinks.extend(a.alert_ntfy.iter().map(|u| Sink::Ntfy(agent.clone(), u.clone())));
-                    sinks.extend(pushover.map(|(t, u)| Sink::Pushover(agent.clone(), t, u)));
-                }
-                let sinks: Vec<_> = sinks.into_iter().map(spawn_sink).collect();
+                let sinks = zeptoverse::alerts::Alerts::start("zeptoverse", &zeptoverse::alerts::AlertConfig {
+                    cmd: a.alert_cmd.clone(), urls: a.alert_urls.clone(), ntfy: a.alert_ntfy.clone(),
+                    pushover: a.alert_pushover.clone(), ca: a.alert_ca.clone(), pq_only: a.pq_only,
+                }).map_err(|e| e.replace("Pushover must be", "--alert-pushover must be"))?;
                 let history = zeptoverse::risk::History::from_state(&state);
                 let max = state.cfg.max_advice;
                 let notice_hold = a.notice_hold.unwrap_or(max);

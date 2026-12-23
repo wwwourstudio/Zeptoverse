@@ -19,11 +19,19 @@ name = "zv"
 path = "src/bin/zv.rs"
 required-features = ["native"]
 
+[[bin]]
+name = "zv-logship"
+path = "src/bin/zv-logship.rs"
+required-features = ["native"]
+
 # `native` (the default) is the server, the CLI, the log and GPU-job checks. Without it, the crate
 # is just the engine, the crypto and the wire format: what the browser SDK compiles to WebAssembly.
 [features]
 default = ["native"]
-native = ["dep:rand", "dep:axum", "dep:tokio", "dep:tokio-stream", "dep:clap", "dep:tower-http", "dep:ureq", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:hyper-util", "ed25519-dalek/rand_core"]
+native = ["client", "dep:rand", "dep:axum", "dep:tokio", "dep:tokio-stream", "dep:clap", "dep:tower-http", "dep:tokio-rustls", "dep:hyper-util", "ed25519-dalek/rand_core"]
+# Outgoing post-quantum HTTPS only (alerts, log copying for a standby), without the server: for
+# the products built on this crate (checkout, payguard).
+client = ["dep:ureq", "dep:rustls", "dep:rustls-pki-types"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

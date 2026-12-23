@@ -9,7 +9,11 @@ pub mod engine;
 pub mod gpujob;
 #[cfg(feature = "native")]
 pub mod journal;
-#[cfg(feature = "native")]
+#[cfg(feature = "client")]
+pub mod alerts;
+#[cfg(feature = "client")]
+pub mod logship;
+#[cfg(feature = "client")]
 pub mod pqtls;
 pub mod risk;
 pub mod webauthn;
