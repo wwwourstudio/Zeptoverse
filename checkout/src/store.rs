@@ -7,38 +7,20 @@ use crate::{Addr, CancelReason, Canceller, Config, PaymentId};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use zeptoverse::webauthn::{parse_public_key, Assertion, Passkey};
+use zeptoverse::approver::{ApproverSig, KeySpec};
 
-/// A passkey as written in the log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PasskeySpec {
-    key: String,
-    rp_id: String,
-    origins: Vec<String>,
-}
-impl From<&Passkey> for PasskeySpec {
-    fn from(p: &Passkey) -> PasskeySpec {
-        PasskeySpec { key: hex::encode(p.key.to_sec1_point(false).as_bytes()), rp_id: p.rp_id.clone(), origins: p.origins.clone() }
-    }
-}
-impl PasskeySpec {
-    pub(crate) fn passkey(&self) -> Result<Passkey, String> {
-        Ok(Passkey { key: parse_public_key(&self.key)?, rp_id: self.rp_id.clone(), origins: self.origins.clone() })
-    }
-}
-
-/// A passkey signature as written in the log (hex).
+/// A passkey or ML-DSA signature as written in the log (hex).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct Signed(String);
-impl From<&Assertion> for Signed {
-    fn from(a: &Assertion) -> Signed {
-        Signed(hex::encode(a.encode()))
+impl From<&ApproverSig> for Signed {
+    fn from(s: &ApproverSig) -> Signed {
+        Signed(s.to_hex())
     }
 }
 impl Signed {
-    pub(crate) fn assertion(&self) -> Option<Assertion> {
-        Assertion::decode(&hex::decode(&self.0).ok()?).ok()
+    pub(crate) fn approval(&self) -> Option<ApproverSig> {
+        ApproverSig::from_hex(&self.0).ok()
     }
 }
 
@@ -66,7 +48,8 @@ pub(crate) enum Unopened {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "ev")]
 pub(crate) enum Event {
-    Buyer { addr: Addr, passkey: PasskeySpec, guardian: Option<PasskeySpec> },
+    /// `passkey` holds the buyer's key, of either kind (its name is from before there were two).
+    Buyer { addr: Addr, passkey: KeySpec, guardian: Option<KeySpec> },
     Merchant { addr: Addr, deposit: u64 },
     Quote { buyer: Addr, merchant: Addr, amount: u64, now: u64 },
     Unopened { #[serde(with = "hex::serde")] salt: [u8; 32], why: Unopened },

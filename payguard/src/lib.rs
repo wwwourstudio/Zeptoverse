@@ -1,5 +1,6 @@
 //! payguard: hold the first payment to a changed or never-paid supplier bank account until a named
-//! approver confirms that exact payment with a passkey.
+//! approver confirms that exact payment with a passkey, or with an ML-DSA-65 (post-quantum) key.
+//! Wherever these docs say an approver's passkey, either will do.
 //!
 //! The rules, all enforced here and pinned by `tests/`:
 //!   - A payment is released at once only if its account is the supplier's confirmed account, it is
@@ -19,9 +20,9 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use zeptoverse::approver::{ApproverKey, AsApproval, AsApprover, KeySpec};
 use zeptoverse::crypto::msg_bytes;
 use zeptoverse::engine::N;
-use zeptoverse::webauthn::{self, Assertion, Passkey};
 
 pub mod store;
 
@@ -144,6 +145,7 @@ pub enum Error {
     NotHeld,
     PastDeadline,
     UnknownApprover,
+    /// The approver's signature (a passkey's, or an ML-DSA key's) isn't for exactly this.
     BadPasskey,
     BadSignature,
     NoSupplierKey,
@@ -205,7 +207,7 @@ mod opt_key {
 /// Everything a guard holds, for a snapshot.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct GuardState {
-    approvers: Vec<store::PasskeySpec>,
+    approvers: Vec<KeySpec>,
     admin_seq: u64,
     hold_ticks: u64,
     suppliers: BTreeMap<u64, Supplier>,
@@ -217,7 +219,7 @@ pub(crate) struct GuardState {
 impl Guard {
     pub(crate) fn to_state(&self) -> GuardState {
         GuardState {
-            approvers: self.approvers.iter().map(store::PasskeySpec::from).collect(),
+            approvers: self.approvers.iter().map(KeySpec::from).collect(),
             admin_seq: self.admin_seq,
             hold_ticks: self.hold_ticks,
             suppliers: self.suppliers.clone(),
@@ -228,9 +230,9 @@ impl Guard {
     }
 
     /// A guard from a snapshot, after checking what can be checked without the log: at least one
-    /// approver, every passkey readable, payments numbered in order, and an unbroken receipt chain.
+    /// approver, every key readable, payments numbered in order, and an unbroken receipt chain.
     pub(crate) fn from_state(s: GuardState) -> Result<Guard, String> {
-        let approvers = s.approvers.iter().map(|p| p.passkey()).collect::<Result<Vec<_>, _>>()?;
+        let approvers = s.approvers.iter().map(|p| p.key()).collect::<Result<Vec<_>, _>>()?;
         if approvers.is_empty() {
             return Err("no approvers".into());
         }
@@ -284,14 +286,17 @@ pub fn names_look_alike(a: &str, b: &str) -> bool {
     x == y || (x.len().min(y.len()) >= 6 && edit_distance(&x, &y) <= 2)
 }
 
-fn key_id(p: &Passkey) -> N {
-    let h = blake3::derive_key("payguard approver key v1", p.key.to_sec1_point(false).as_bytes());
+fn key_id(k: &ApproverKey) -> N {
+    let h = match k {
+        ApproverKey::Passkey(p) => blake3::derive_key("payguard approver key v1", p.key.to_sec1_point(false).as_bytes()),
+        ApproverKey::MlDsa65 { key, site } => blake3::derive_key("payguard ML-DSA approver key v1", &[&key[..], site.as_bytes()].concat()),
+    };
     N::from_be_bytes(h[..16].try_into().unwrap())
 }
 
 /// The guard for one company: its suppliers, payments, approvers and receipts.
 pub struct Guard {
-    approvers: Vec<Passkey>,
+    approvers: Vec<ApproverKey>,
     admin_seq: u64,
     hold_ticks: u64,
     suppliers: BTreeMap<u64, Supplier>,
@@ -303,7 +308,8 @@ pub struct Guard {
 impl Guard {
     /// `approvers`: the people who may confirm payments. `hold_ticks`: how long a held payment
     /// waits for an answer before it is cancelled.
-    pub fn new(approvers: Vec<Passkey>, hold_ticks: u64) -> Guard {
+    pub fn new(approvers: Vec<impl Into<ApproverKey>>, hold_ticks: u64) -> Guard {
+        let approvers: Vec<ApproverKey> = approvers.into_iter().map(Into::into).collect();
         assert!(!approvers.is_empty(), "at least one approver");
         Guard { approvers, admin_seq: 0, hold_ticks, suppliers: BTreeMap::new(), payments: Vec::new(), flagged: BTreeSet::new(), receipts: Vec::new() }
     }
@@ -373,7 +379,7 @@ impl Guard {
 
     /// Marks a supplier's current account as already proven (paid before payguard was installed),
     /// confirmed by an approver's passkey.
-    pub fn mark_known_good(&mut self, supplier: u64, approver: usize, sig: &Assertion) -> Result<(), Error> {
+    pub fn mark_known_good(&mut self, supplier: u64, approver: usize, sig: &impl AsApproval) -> Result<(), Error> {
         let msg = self.known_good_message(supplier)?;
         self.check_approver(approver, &msg, sig)?;
         let s = self.suppliers.get_mut(&supplier).ok_or(Error::UnknownSupplier)?;
@@ -425,9 +431,9 @@ impl Guard {
         self.payments.len()
     }
 
-    fn check_approver(&self, approver: usize, msg: &[N], sig: &Assertion) -> Result<(), Error> {
+    fn check_approver(&self, approver: usize, msg: &[N], sig: &impl AsApproval) -> Result<(), Error> {
         let pk = self.approvers.get(approver).ok_or(Error::UnknownApprover)?;
-        webauthn::check(pk, msg, sig).map_err(|_| Error::BadPasskey)
+        pk.check(msg, &sig.approval()).map_err(|_| Error::BadPasskey)
     }
 
     fn held(&self, id: u64, now: u64) -> Result<&Payment, Error> {
@@ -441,7 +447,7 @@ impl Guard {
 
     /// Releases a held payment: a registered approver's passkey over this payment's exact message,
     /// at or before its deadline. The payment's account becomes the supplier's confirmed account.
-    pub fn approve(&mut self, id: u64, approver: usize, sig: &Assertion, now: u64) -> Result<(), Error> {
+    pub fn approve(&mut self, id: u64, approver: usize, sig: &impl AsApproval, now: u64) -> Result<(), Error> {
         let p = self.held(id, now)?;
         if self.flagged.contains(&p.account) {
             return Err(Error::FlaggedAccount);
@@ -458,7 +464,7 @@ impl Guard {
     }
 
     /// Cancels a held payment and flags its account: no supplier can be paid there afterwards.
-    pub fn refuse(&mut self, id: u64, approver: usize, sig: &Assertion, now: u64) -> Result<(), Error> {
+    pub fn refuse(&mut self, id: u64, approver: usize, sig: &impl AsApproval, now: u64) -> Result<(), Error> {
         let p = self.held(id, now)?;
         self.check_approver(approver, &p.refusal_message(), sig)?;
         let p = &mut self.payments[id as usize];
@@ -501,7 +507,7 @@ impl Guard {
 
     /// Registers the key a supplier signs its own bank-detail changes with, confirmed by an
     /// approver's passkey. A key registered by anyone else could move the supplier's money.
-    pub fn register_supplier_key(&mut self, supplier: u64, key: VerifyingKey, approver: usize, sig: &Assertion) -> Result<(), Error> {
+    pub fn register_supplier_key(&mut self, supplier: u64, key: VerifyingKey, approver: usize, sig: &impl AsApproval) -> Result<(), Error> {
         let msg = self.supplier_key_message(supplier, &key)?;
         self.check_approver(approver, &msg, sig)?;
         let s = self.suppliers.get_mut(&supplier).ok_or(Error::UnknownSupplier)?;
@@ -532,8 +538,8 @@ impl Guard {
         Ok(e)
     }
 
-    pub fn add_approver_message(&self, new: &Passkey) -> Vec<N> {
-        vec![TAG_ADD_APPROVER, key_id(new), self.admin_seq as N]
+    pub fn add_approver_message(&self, new: &impl AsApprover) -> Vec<N> {
+        vec![TAG_ADD_APPROVER, key_id(&new.approver()), self.admin_seq as N]
     }
 
     pub fn remove_approver_message(&self, index: usize) -> Vec<N> {
@@ -541,7 +547,8 @@ impl Guard {
     }
 
     /// Adds an approver, confirmed by an existing approver's passkey.
-    pub fn add_approver(&mut self, new: Passkey, by: usize, sig: &Assertion) -> Result<usize, Error> {
+    pub fn add_approver(&mut self, new: impl Into<ApproverKey>, by: usize, sig: &impl AsApproval) -> Result<usize, Error> {
+        let new = new.into();
         self.check_approver(by, &self.add_approver_message(&new), sig)?;
         self.approvers.push(new);
         self.admin_seq += 1;
@@ -551,7 +558,7 @@ impl Guard {
     }
 
     /// Removes an approver, confirmed by an existing approver's passkey. The last one stays.
-    pub fn remove_approver(&mut self, index: usize, by: usize, sig: &Assertion) -> Result<(), Error> {
+    pub fn remove_approver(&mut self, index: usize, by: usize, sig: &impl AsApproval) -> Result<(), Error> {
         if index >= self.approvers.len() {
             return Err(Error::UnknownApprover);
         }

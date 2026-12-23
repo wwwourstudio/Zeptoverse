@@ -18,7 +18,8 @@ use escrow::{fee_of, Escrow, EscrowError, PaymentId, PaymentInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use store::{Event, How, Log, Unopened};
-use zeptoverse::webauthn::{self, Assertion, Passkey};
+use zeptoverse::approver::{ApproverKey, ApproverSig, AsApproval};
+use zeptoverse::webauthn::Passkey;
 
 /// An address on the chain.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -150,6 +151,7 @@ pub enum Error {
     NotHeld,
     PastDeadline,
     NoGuardian,
+    /// The signature (a passkey's, or an ML-DSA key's) isn't for exactly this.
     BadPasskey,
     Escrow(EscrowError),
     /// The log couldn't be written. The service does nothing more until it is reopened.
@@ -203,8 +205,8 @@ impl Order {
 }
 
 struct Buyer {
-    passkey: Passkey,
-    guardian: Option<Passkey>,
+    key: ApproverKey,
+    guardian: Option<ApproverKey>,
     familiar: BTreeSet<Addr>,
     day: u64,
     spent_today: u64,
@@ -444,9 +446,9 @@ impl Service {
                 if self.buyers.contains_key(addr) {
                     return Err(Error::AlreadyRegistered);
                 }
-                let passkey = passkey.passkey().map_err(|_| Error::BadPasskey)?;
-                let guardian = guardian.as_ref().map(|g| g.passkey()).transpose().map_err(|_| Error::BadPasskey)?;
-                self.buyers.insert(*addr, Buyer { passkey, guardian, familiar: BTreeSet::new(), day: 0, spent_today: 0 });
+                let key = passkey.key().map_err(|_| Error::BadPasskey)?;
+                let guardian = guardian.as_ref().map(|g| g.key()).transpose().map_err(|_| Error::BadPasskey)?;
+                self.buyers.insert(*addr, Buyer { key, guardian, familiar: BTreeSet::new(), day: 0, spent_today: 0 });
             }
             Event::Merchant { addr, deposit } => self.merchants.entry(*addr).or_default().deposit = *deposit,
             Event::Quote { buyer, merchant, amount, now } => self.apply_quote(*buyer, *merchant, *amount, *now)?,
@@ -472,11 +474,11 @@ impl Service {
                 }
                 let b = self.buyers.get(&o.buyer).ok_or(Error::UnknownBuyer)?;
                 let (key, reason) = match by {
-                    Canceller::Buyer => (&b.passkey, CancelReason::Buyer),
+                    Canceller::Buyer => (&b.key, CancelReason::Buyer),
                     Canceller::Guardian => (b.guardian.as_ref().ok_or(Error::NoGuardian)?, CancelReason::Guardian),
                 };
-                let sig = sig.assertion().ok_or(Error::BadPasskey)?;
-                webauthn::check(key, &o.cancel_message(), &sig).map_err(|_| Error::BadPasskey)?;
+                let sig = sig.approval().ok_or(Error::BadPasskey)?;
+                key.check(&o.cancel_message(), &sig).map_err(|_| Error::BadPasskey)?;
                 self.orders[*id as usize].status = Status::Cancelling(reason);
                 self.log(format!("order {id}: cancel accepted"));
             }
@@ -497,7 +499,7 @@ impl Service {
                     return Err(Error::NotHeld);
                 }
                 if let How::Confirmed(sig) = how {
-                    self.check_release(*id, &sig.assertion().ok_or(Error::BadPasskey)?)?;
+                    self.check_release(*id, &sig.approval().ok_or(Error::BadPasskey)?)?;
                 }
                 self.apply_released(*id, how);
             }
@@ -525,7 +527,12 @@ impl Service {
     /// Registers a buyer once. Replacing a passkey would let whoever calls this take over the
     /// account, so a second registration is refused.
     pub fn add_buyer(&mut self, addr: Addr, passkey: Passkey, guardian: Option<Passkey>) -> Result<(), Error> {
-        self.commit(Event::Buyer { addr, passkey: (&passkey).into(), guardian: guardian.as_ref().map(Into::into) })
+        self.add_buyer_keys(addr, passkey.into(), guardian.map(Into::into))
+    }
+
+    /// The same, for keys of either kind: a passkey, or an ML-DSA-65 (post-quantum) key.
+    pub fn add_buyer_keys(&mut self, addr: Addr, key: ApproverKey, guardian: Option<ApproverKey>) -> Result<(), Error> {
+        self.commit(Event::Buyer { addr, passkey: (&key).into(), guardian: guardian.as_ref().map(Into::into) })
     }
 
     /// A merchant, with the refund deposit it has posted (0 for none).
@@ -780,30 +787,32 @@ impl Service {
 
     /// The buyer, or their guardian, cancels a held order: the money goes back to the buyer. `Ok`
     /// means the cancel stands; the status says whether the refund is confirmed yet.
-    pub fn cancel<E: Escrow>(&mut self, esc: &mut E, id: u64, by: Canceller, sig: &Assertion, now: u64) -> Result<(), Error> {
+    pub fn cancel<E: Escrow>(&mut self, esc: &mut E, id: u64, by: Canceller, sig: &impl AsApproval, now: u64) -> Result<(), Error> {
+        let sig = sig.approval();
         // Accepted and on disk first, so neither a network failure nor a crash can turn a cancel
         // into a release.
         self.wake(now)?;
-        self.commit(Event::Cancel { id, by, sig: sig.into(), now })?;
+        self.commit(Event::Cancel { id, by, sig: (&sig).into(), now })?;
         let Status::Cancelling(reason) = self.orders[id as usize].status else { return Ok(()) };
         self.finish_cancel(esc, id, reason)
     }
 
-    fn check_release(&self, id: u64, sig: &Assertion) -> Result<(), Error> {
+    fn check_release(&self, id: u64, sig: &ApproverSig) -> Result<(), Error> {
         let o = self.held(id)?;
         let b = self.buyers.get(&o.buyer).ok_or(Error::UnknownBuyer)?;
-        webauthn::check(&b.passkey, &o.release_message(), sig).map_err(|_| Error::BadPasskey)
+        b.key.check(&o.release_message(), sig).map_err(|_| Error::BadPasskey)
     }
 
     /// The buyer confirms delivery: release a held order early. Only the buyer, never a guardian.
-    pub fn release_early<E: Escrow>(&mut self, esc: &mut E, id: u64, sig: &Assertion, now: u64) -> Result<(), Error> {
+    pub fn release_early<E: Escrow>(&mut self, esc: &mut E, id: u64, sig: &impl AsApproval, now: u64) -> Result<(), Error> {
+        let sig = sig.approval();
         self.wake(now)?;
-        self.check_release(id, sig)?;
+        self.check_release(id, &sig)?;
         // An earlier try may have gone through without an answer.
         if self.catch_up(esc, id, now)? {
             return if self.orders[id as usize].status == Status::Released { Ok(()) } else { Err(Error::NotHeld) };
         }
-        self.release(esc, id, How::Confirmed(sig.into()), now)
+        self.release(esc, id, How::Confirmed((&sig).into()), now)
     }
 
     /// Releases every hold that has ended without a cancel, and retries anything the escrow hasn't
