@@ -137,8 +137,8 @@ entries. Two small proved validators outside Zeptoverse close them: `safePath` a
 
 **Unforgeable signatures.** A signature that verifies for key `k` was made by `k`'s owner.
 - Zeptoverse asks the scheme exactly one question (`verify`).
-- The service implements Ed25519, Ethereum ECDSA (secp256k1, EIP-712) and passkeys (P-256), with keys
-  in passkeys, wallets or HSMs. None of these is quantum-safe. The transport is (see `--pq-only`),
+- The service implements Ed25519, Ethereum ECDSA (secp256k1, EIP-712), Bitcoin wallets (secp256k1,
+  BIP-322) and passkeys (P-256), with keys in passkeys, wallets or HSMs. None of these is quantum-safe. The transport is (see `--pq-only`),
   but the signatures aren't yet; ML-DSA keys are the planned fix.
 - The demo scheme in the tests is deliberately insecure (secret = public).
 
@@ -280,8 +280,9 @@ $B/zv account-id --key dana.key                     # prints the id the key open
 $B/zv open --key dana.key --approver-key ap1.key --approver 1 | post   # → {"account": "…", "applied": true}
 ```
 The id is `blake3 derive_key("zeptoverse account id v1", key bytes)`, first 16 bytes, top bit set,
-so it can't collide with the small ids a deployment hand-picks. A wallet uses `--wallet`; a
-passkey opens from the browser (below).
+so it can't collide with the small ids a deployment hand-picks. An Ethereum
+wallet uses `--wallet`, a Bitcoin wallet `--bitcoin p2wpkh` or `--bitcoin p2tr` (also for `keygen`,
+`pay`, `cancel` and `account-id`); a passkey opens from the browser (below).
 
 Amounts are in minor units. Transfers under 1,000,000 units carry no hold of their own;
 velocity adds it as the totals grow.
@@ -468,8 +469,8 @@ with no groups configured that group is everyone, which at very large scale cost
 
 See [UPGRADING.md](UPGRADING.md). In short: Rust is pinned (`rust-toolchain.toml`), crates are
 locked, CI runs `cargo deny` and `cargo audit`, Dependabot proposes updates, and crypto crates
-are pinned against outside references (RFC 8032, OpenSSL, ethers.js) in `tests/kat.rs` and
-`tests/eth.rs`. The December 2026 upgrade cleared four RustSec advisories and caught one API
+are pinned against outside references (RFC 8032, OpenSSL, ethers.js, the BIP-322 spec,
+bip322-js) in `tests/kat.rs` and `tests/eth.rs`. The December 2026 upgrade cleared four RustSec advisories and caught one API
 change that would otherwise have accepted malleated wallet signatures.
 
 ## Neural nets: advise, never decide
@@ -520,6 +521,8 @@ zeptoverse --advisor-key advisor.key --alert-ntfy https://ntfy.sh/your-long-rand
   both ends of one you've paid (address poisoning); size against your usual; share of the balance;
   bursts; a long-quiet account; a thin history; a payee that has never held money; and how much
   money recently left to barely-known payees (slow drips).
+- `GET /v1/alerts?recent=1` answers at once, without a stream: the newest `hold` for each payee since
+  the server started (up to 1,000). The MetaMask Snap ([`snap/`](snap/README.md)) reads it.
 - A held transfer raises a `hold` alert: a line of JSON on the `--alert-cmd` command's stdin
   (push it to a phone), and an event on `GET /v1/alerts` (server-sent events). It says
   **DON'T TRUST THIS TRANSFER**, why, how long is left to cancel (`cancelBy`, `ticksLeft`, and
@@ -659,6 +662,30 @@ the page, which removes the SDK's biggest risk.
   ethers.js in Chrome, not inside the MetaMask extension itself, so try it in MetaMask before
   launch.
 
+**Bitcoin wallets (Unisat, Xverse, Leather).** A `bc1q…` (P2WPKH) or `bc1p…` (P2TR) address can be
+listed the same way:
+```json
+{ "id": 555, "bitcoinAddress": "bc1q…", "balance": "5000000" }
+```
+```js
+const w = await Zeptoverse.BitcoinWallet.connect();     // or { wallet: 'leather', type: 'p2tr' }
+await zv.pay({ key: w, payer: 555, payee: 222, amount: 500 });
+```
+The wallet signs with BIP-322 "simple". It moves no bitcoin: it only proves who holds the address.
+- **What the person sees.** Wallets sign text, so the message is written out one field per line
+  (`Zeptoverse Transfer`, then the deployment, payer, payee, amount and nonce). It holds the same
+  fields as the EIP-712 form, so one message has exactly one text.
+- **Checked against** the BIP-322 spec's own vectors and signatures made by bip322-js, and the Lean
+  traces are replayed with real Bitcoin signatures.
+- **Refused:** the old `signmessage` format, a signature by the same key's other address type, a
+  changed field, high-s copies, loose encodings, and any sighash type but "everything".
+- **One key per address.** Addresses that need a script (multisig, P2WSH, P2SH, a tapscript spend),
+  old `1…` addresses and testnet are refused.
+- **Limits.** One wallet seed gives both a `bc1q…` and a `bc1p…` address (and Ethereum ones), and
+  nothing in the addresses shows they belong together: don't list two of one person's addresses as
+  two approvers. Tested through the three wallets' published interfaces, with bip322-js signing
+  behind them, not with the real extensions: try each before launch.
+
 **Opening accounts from the browser.** A new person makes a key (Ed25519, wallet or passkey),
 signs an open request, and any approver co-signs it, in their own browser if they like:
 ```js
@@ -767,14 +794,14 @@ should behave the same, but try it on real devices before launch.
 no wildcard and no cookies, because every event carries its own signature.
 
 **Tested in headless Chrome:** `./sdk/test/e2e.sh` puts the SDK on its own origin, talking to a
-live ledger on another origin through real CORS. It runs 84 checks:
+live ledger on another origin through real CORS. It runs 106 checks:
 - byte-identical signatures with the CLI;
 - pinning, HTTPS and CORS refusals;
 - pay, settle and automatic nonces;
 - wrong keys, altered and replayed events;
 - a two-approver freeze and release, stale approvals, clock-only ticks;
 - GPU jobs: a tampered result is not paid, an honest one is;
-- wallets (EIP-712) and passkeys (Chrome's real WebAuthn);
+- wallets (EIP-712 and BIP-322) and passkeys (Chrome's real WebAuthn);
 - the advisor's per-transfer hold, live alerts through `watch()`, and the DON'T TRUST alarm
   (its "Cancel it" signs with the owner's key; alert text is never parsed as HTML);
 - key redaction.
@@ -795,6 +822,13 @@ I broke the SDK on purpose, and exactly the two affected checks failed.
   suit servers and tools. Never store seeds in `localStorage`.
 - **Reads are trusted over TLS but not signed.** A state root would make them checkable; that's
   on the roadmap.
+
+## MetaMask Snap (`snap/`)
+
+Shows **DON'T TRUST this address** in MetaMask, with the reason, when a transaction goes to an address
+your ledger has held a transfer to. It reads the ledger over HTTPS, never sees keys, and never tells
+the ledger who you are paying. It warns but can't block, and isn't published yet. See
+[snap/README.md](snap/README.md) for the setup and the limits.
 
 ## Supplier payment guard (`payguard/`)
 
@@ -819,6 +853,7 @@ lake env lean --run Conformance.lean 300 200 vectors.jsonl   # traces for the se
 cd service && ZV_VECTORS=../vectors.jsonl cargo test --release -- --nocapture && ./scripts/e2e.sh
 node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
 ./sdk/test/e2e.sh                                                   # browser SDK
+./snap/test/run.sh                                                  # MetaMask Snap
 ```
 
 A clean build prints:
