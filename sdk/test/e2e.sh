@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 "$ROOT/sdk/build.sh"
 B="$ROOT/service/target/release"
 W=$(mktemp -d); cd "$W"
-LEDGER=${LEDGER:-18181}; NOCORS=${NOCORS:-18182}; WEB=${WEB:-18183}; ADV=${ADV:-18184}; PQ=${PQ:-18185}
+LEDGER=${LEDGER:-18181}; NOCORS=${NOCORS:-18182}; WEB=${WEB:-18183}; ADV=${ADV:-18184}; PQ=${PQ:-18185}; MLDSA=${MLDSA:-18186}
 # A TLS certificate for the post-quantum ledger. Chrome trusts exactly this key (by SPKI hash), nothing else.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout pq.key.pem -out pq.crt -days 2 \
   -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
@@ -53,15 +53,36 @@ print(json.dumps({"seeds": seeds, "fingerprint": fp, "cliEvent": cli, "newbieId"
                   "eth": {"dana": dana, "danaAddress": dana_addr, "ap4": ap4, "newWallet": new_pk},
                   "passkey": {"credentialId": passkey_cred, "rpId": "localhost"}}))
 P
+# A ledger that takes only ML-DSA signatures (pqSignaturesOnly), with ML-DSA keys in every role.
+for k in alice bob ap1 ap2 clock; do $B/zv keygen "q$k" --ml-dsa > "q$k.pub"; done
+python3 - "$B" "$MLDSA" <<'P'
+import json, subprocess, sys
+b, port = sys.argv[1:]
+zv = lambda *a: subprocess.check_output([f"{b}/zv", *a]).decode().strip()
+seeds = {k: open(f"q{k}.key").read().strip().removeprefix("mlDsa65:") for k in ["alice", "bob", "ap1", "ap2", "clock"]}
+key = lambda k: {"key": json.load(open(f"q{k}.pub"))}  # keygen prints {"mlDsa65": …}
+dep = {"salt": "65", "accounts": [{"id": 111, **key("alice"), "balance": "1000000"}, {"id": 222, **key("bob"), "balance": 0}],
+       "approvers": [{"id": 1, **key("ap1")}, {"id": 2, **key("ap2")}], "clock": {"id": 9000, **key("clock")},
+       "maxQueued": 3, "windowLen": 500, "freezeLen": 300, "maxAccounts": 5, "pqSignaturesOnly": True}
+json.dump(dep, open("web/pq-deployment.json", "w"))
+D = ["--deployment", "web/pq-deployment.json"]
+fx = {"seeds": seeds, "edSeed": open("newbie.key").read().strip(), "fingerprint": zv("fingerprint", *D), "ledger": f"http://127.0.0.1:{port}",
+      "cliEvent": json.loads(zv("pay", *D, "--key", "qalice.key", "--payer", "111", "--payee", "222", "--amount", "12345", "--nonce", "7")),
+      "edOpen": json.loads(zv("open", *D, "--key", "newbie.key", "--approver-key", "qap1.key", "--approver", "1"))}
+json.dump(fx, open("web/pq-fixtures.json", "w"))
+P
+cp "$ROOT/sdk/test/pq.html" web/
 "$B/zeptoverse" --deployment deployment.json --log a.log --listen 127.0.0.1:$LEDGER --cors-origin http://localhost:$WEB 2>srv.err & P1=$!
 "$B/zeptoverse" --deployment deployment.json --log b.log --listen 127.0.0.1:$NOCORS 2>/dev/null & P2=$!
 "$B/zeptoverse" --deployment deployment.json --log c.log --listen 127.0.0.1:$ADV --cors-origin http://localhost:$WEB --advisor-key advisor.key 2>/dev/null & P4=$!
 "$B/zeptoverse" --deployment deployment.json --log d.log --listen 127.0.0.1:$PQ --cors-origin http://localhost:$WEB \
   --tls-cert pq.crt --tls-key pq.key.pem --pq-only 2>pq.err & P5=$!
+"$B/zeptoverse" --deployment web/pq-deployment.json --log e.log --listen 127.0.0.1:$MLDSA --cors-origin http://localhost:$WEB 2>mldsa.err & P6=$!
 python3 -m http.server $WEB --bind 127.0.0.1 --directory web >/dev/null 2>&1 & P3=$!
-trap 'kill $P1 $P2 $P3 $P4 $P5 2>/dev/null' EXIT
+trap 'kill $P1 $P2 $P3 $P4 $P5 $P6 2>/dev/null' EXIT
 sleep 1
 ZV_KX_URL="https://localhost:$PQ/" ZV_PASSKEYS="$W/passkeys.json" node "$ROOT/sdk/test/run-page.mjs" "http://localhost:$WEB/test.html"
+ZV_PASSKEYS=none node "$ROOT/sdk/test/run-page.mjs" "http://localhost:$WEB/pq.html"
 
 # The offline verify page (sdk/dist/verify.html), opened from disk, on the logs the ledgers above
 # just wrote: genuine ones must verify to the ledger's own checkpoint; altered, cut or mismatched

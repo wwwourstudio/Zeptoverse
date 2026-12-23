@@ -89,11 +89,37 @@ fn with_dep<T>(f: impl FnOnce(&Loaded) -> Result<T, String>) -> Result<T, String
     })
 }
 
-fn seed_key(v: &Value) -> Result<SigningKey, String> {
+/// A key from `seed` (32 bytes, hex): ML-DSA-65 where the request says `kind: "mlDsa65"`, else
+/// Ed25519. The SDK's key objects say which they are, so one seed is never used as both.
+enum SeedKey {
+    Ed25519(Box<SigningKey>),
+    MlDsa65(zeptoverse::mldsa::SecretKey),
+}
+
+impl SeedKey {
+    fn public(&self) -> PublicKey {
+        match self {
+            SeedKey::Ed25519(k) => PublicKey::Ed25519(k.verifying_key()),
+            SeedKey::MlDsa65(k) => PublicKey::MlDsa65(Box::new(*k.public())),
+        }
+    }
+    fn sign(&self, msg: &[N]) -> Sig {
+        match self {
+            SeedKey::Ed25519(k) => sign(k, msg),
+            SeedKey::MlDsa65(k) => k.sign(msg),
+        }
+    }
+}
+
+fn seed_key(v: &Value) -> Result<SeedKey, String> {
     let s = v.get("seed").and_then(|x| x.as_str()).ok_or("missing seed")?;
     let b = hex::decode(s.trim()).map_err(|_| "seed must be hex")?;
     let a: [u8; 32] = b.try_into().map_err(|_| "seed must be 32 bytes")?;
-    Ok(SigningKey::from_bytes(&a))
+    match v.get("kind").and_then(|k| k.as_str()) {
+        None => Ok(SeedKey::Ed25519(Box::new(SigningKey::from_bytes(&a)))),
+        Some("mlDsa65") => Ok(SeedKey::MlDsa65(zeptoverse::mldsa::SecretKey::from_seed(&a))),
+        Some(k) => Err(format!("unknown key kind {k}")),
+    }
 }
 
 /* ---------- functions ---------- */
@@ -114,21 +140,26 @@ pub extern "C" fn zv_load_deployment(ptr: *const u8, len: usize) -> i32 {
         let advisor = (cfg.max_advice > 0).then(|| cfg.advisor_key.to_string());
         let max_advice = cfg.max_advice.to_string();
         let wallets: Vec<String> = auth.keys.iter().filter(|(_, k)| matches!(k, PublicKey::Eth(_))).map(|(id, _)| id.to_string()).collect();
+        let pq_only = cfg.pq_only;
         DEP.with(|d| *d.borrow_mut() = Some(Loaded { deployment, cfg, auth }));
-        Ok(json!({ "fingerprint": fp, "accounts": accounts, "approvers": approvers, "clock": clock, "advisor": advisor, "maxAdvice": max_advice, "wallets": wallets }))
+        Ok(json!({ "fingerprint": fp, "accounts": accounts, "approvers": approvers, "clock": clock, "advisor": advisor, "maxAdvice": max_advice, "wallets": wallets, "pqSignaturesOnly": pq_only }))
     })())
 }
 
-/// `{seed}` → `{publicKey}`.
+/// `{seed, kind?}` → `{publicKey}`: hex, as the deployment file has it.
 #[no_mangle]
 pub extern "C" fn zv_public_key(ptr: *const u8, len: usize) -> i32 {
     finish((|| {
         let k = seed_key(&input(ptr, len)?)?;
-        Ok(json!({ "publicKey": hex::encode(k.verifying_key().to_bytes()) }))
+        Ok(json!({ "publicKey": match k.public() {
+            PublicKey::MlDsa65(b) => hex::encode(&b[..]),
+            PublicKey::Ed25519(b) => hex::encode(b.as_bytes()),
+            _ => return Err("not a seed key".into()),
+        } }))
     })())
 }
 
-/// `{key: {key}|{ethAddress}|{passkey:{publicKey,rpId,origins}}}` → `{id}`: the account id that
+/// `{key: {key}|{key:{mlDsa65}}|{ethAddress}|{passkey:{publicKey,rpId,origins}}}` → `{id}`: the account id that
 /// key gets when it opens an account (the same derivation as the server's).
 #[no_mangle]
 pub extern "C" fn zv_account_id(ptr: *const u8, len: usize) -> i32 {
@@ -150,6 +181,9 @@ pub extern "C" fn zv_register_key(ptr: *const u8, len: usize) -> i32 {
         let k = PublicKey::from_json(v.get("key").ok_or("missing key")?)?;
         let id = zeptoverse::crypto::account_id(&k);
         with_dep(|l| {
+            if l.cfg.pq_only && !matches!(k, PublicKey::MlDsa65(_)) {
+                return Err("this deployment takes only post-quantum (ML-DSA) keys".into());
+            }
             match l.auth.get(id) {
                 Some(existing) if existing.identity() == k.identity() => {}
                 Some(_) => return Err(format!("id {id} already has a different key")),
@@ -166,7 +200,7 @@ pub extern "C" fn zv_register_key(ptr: *const u8, len: usize) -> i32 {
 }
 
 /// What a signer is about to sign: the exact message, and how to turn a signature into an event
-/// (or an approval). Built once, used by both Ed25519 keys and wallets, so both sign the same thing.
+/// (or an approval). Built once, used by every kind of key, so all sign the same thing.
 enum Shape {
     Submit { payer: N, payee: N, amount: N, nonce: N },
     Cancel { id: N },
@@ -178,13 +212,19 @@ enum Shape {
     OpenApproval { approver: N },
 }
 
+/// An account opened after genesis isn't in the deployment file. The SDK looks for these words,
+/// registers the key (which must derive exactly this id) and signs again.
+fn unknown(signer: N) -> String {
+    format!("id {signer} is not in the deployment (an opened account: register its key first)")
+}
+
 /// Checks that `signer` may sign this kind of request, and builds its message.
 /// Requests: {t:"submit", payer, payee, amount, nonce} · {t:"cancel", id} · {t:"tick", time} ·
 /// {t:"approve-freeze"|"approve-release", account, epoch}.
 fn plan(l: &Loaded, signer: N, req: &Value) -> Result<(Vec<N>, Shape), String> {
     let c = &l.cfg;
     if l.auth.get(signer).is_none() {
-        return Err(format!("id {signer} is not in the deployment (an opened account: register its key first)"));
+        return Err(unknown(signer));
     }
     let t = req.get("t").and_then(|x| x.as_str()).ok_or("request needs t")?;
     let parsed = |mut r: Value| {
@@ -255,8 +295,8 @@ fn assemble(shape: Shape, sig: Sig) -> Value {
     }
 }
 
-/// Sign with an Ed25519 seed, refusing unless the seed is the key the deployment lists for `signer`.
-///   {seed, signer, request} → event or approval
+/// Sign with a seed (Ed25519 or ML-DSA-65), refusing unless it makes the key the deployment lists
+/// for `signer`.   {seed, kind?, signer, request} → event or approval
 #[no_mangle]
 pub extern "C" fn zv_sign(ptr: *const u8, len: usize) -> i32 {
     finish((|| {
@@ -265,14 +305,14 @@ pub extern "C" fn zv_sign(ptr: *const u8, len: usize) -> i32 {
         let signer = num(&v, "signer")?;
         with_dep(|l| {
             match l.auth.get(signer) {
-                Some(PublicKey::Ed25519(pk)) if pk == key.verifying_key() => {}
+                Some(pk) if pk == key.public() => {}
                 Some(PublicKey::Eth(_)) => return Err(format!("id {signer} signs with an Ethereum wallet, not a seed")),
                 Some(PublicKey::Passkey(_)) => return Err(format!("id {signer} signs with a passkey, not a seed")),
                 Some(_) => return Err(format!("this key is not the one the deployment lists for id {signer}")),
-                None => return Err(format!("id {signer} is not in the deployment")),
+                None => return Err(unknown(signer)),
             }
             let (msg, shape) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
-            Ok(assemble(shape, sign(&key, &msg)))
+            Ok(assemble(shape, key.sign(&msg)))
         })
     })())
 }
@@ -285,8 +325,10 @@ pub extern "C" fn zv_typed_data(ptr: *const u8, len: usize) -> i32 {
         let v = input(ptr, len)?;
         let signer = num(&v, "signer")?;
         with_dep(|l| {
-            let Some(PublicKey::Eth(addr)) = l.auth.get(signer) else {
-                return Err(format!("id {signer} does not sign with an Ethereum wallet"));
+            let addr = match l.auth.get(signer) {
+                Some(PublicKey::Eth(a)) => a,
+                Some(_) => return Err(format!("id {signer} does not sign with an Ethereum wallet")),
+                None => return Err(unknown(signer)),
             };
             let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
             Ok(json!({ "typedData": eip712::typed_data(&msg).ok_or("no typed form")?, "address": format!("0x{}", eip712::checksum(&addr)) }))
@@ -302,8 +344,10 @@ pub extern "C" fn zv_passkey_challenge(ptr: *const u8, len: usize) -> i32 {
         let v = input(ptr, len)?;
         let signer = num(&v, "signer")?;
         with_dep(|l| {
-            let Some(PublicKey::Passkey(p)) = l.auth.get(signer) else {
-                return Err(format!("id {signer} does not sign with a passkey"));
+            let p = match l.auth.get(signer) {
+                Some(PublicKey::Passkey(p)) => p,
+                Some(_) => return Err(format!("id {signer} does not sign with a passkey")),
+                None => return Err(unknown(signer)),
             };
             let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
             Ok(json!({ "challenge": webauthn::challenge(&msg), "rpId": p.rp_id }))
@@ -360,6 +404,9 @@ pub extern "C" fn zv_verify(ptr: *const u8, len: usize) -> i32 {
         with_dep(|l| {
             let (a, c) = (&l.auth, &l.cfg);
             let ok = |pk: N, m: &[N], s: &Sig| a.verify(pk, m, s);
+            if !c.kinds_ok(a, &ev) {
+                return Ok(json!({ "valid": false, "note": "this deployment takes only post-quantum (ML-DSA) signatures" }));
+            }
             Ok(match &ev {
                 Event::Submit { payer, payee, amount, nonce, sig } => {
                     json!({ "valid": ok(*payer, &engine::pay_msg(c, *payer, *payee, *amount, *nonce), sig), "signer": payer.to_string() })

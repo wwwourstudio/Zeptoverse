@@ -23,6 +23,9 @@ updates:
   - package-ecosystem: npm
     directory: /sdk/test/eth
     schedule: { interval: monthly }
+  - package-ecosystem: npm
+    directory: /sdk/test/pq
+    schedule: { interval: monthly }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

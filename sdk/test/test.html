@@ -140,6 +140,12 @@ try {
   const owf = await zv.pay({ key: K.alice, payer: 111, payee: wid, amount: 500 }); await zv.settle(owf.id);
   const owp = await zv.pay({ key: newWallet, payer: wid, payee: 222, amount: 200 });
   ok('…and pays from it', owp.applied === true && (await zv.settle(owp.id)).applied === true);
+  // Connecting again forgets which keys were registered, as a page reload does.
+  const later = await Z.connect({ server: fx.ledger, deployment: 'deployment.json', pin: fx.fingerprint });
+  for (const [what, key, payer] of [['seed key', K.newbie, nid], ['wallet', newWallet, wid]]) {
+    const e = await later.signPay({ key, payer, payee: 222, amount: 1, nonce: 99 }).catch((x) => x);
+    ok(`after a reload, an opened account's ${what} still signs`, e.sig && later.verify(e).valid === true, e.message ?? '');
+  }
 
   const pid = await Z.accountId(fresh);
   const pop = await zv.open(await zv.approveOpen({ request: await zv.requestOpen({ key: fresh }), key: K.ap3, approver: 3 }));

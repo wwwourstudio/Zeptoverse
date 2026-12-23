@@ -104,6 +104,12 @@ impl Config {
         v
     }
 
+    /// Lean's `kindsOK`: with `pq_only` on, one signature that isn't post-quantum, even an extra
+    /// approval that wouldn't have counted, refuses the whole event.
+    pub fn kinds_ok<A: Auth>(&self, a: &A, ev: &Event<A::Sig>) -> bool {
+        !self.pq_only || ev.signatures().iter().all(|s| a.pq(s))
+    }
+
     /// Lean's `groupOf`: the group listed for `k`, else 0. O(log n): `groups` is sorted.
     pub fn group_of(&self, k: N) -> N {
         self.groups.binary_search_by_key(&k, |g| g.0).map_or(0, |i| self.groups[i].1)
@@ -639,13 +645,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     /// `step`, in place. Returns `true` iff the event was accepted (Lean's `step` returned a
     /// different state); a rejected event leaves the state exactly as it was.
     pub fn apply<A: Auth<Sig = S>>(&mut self, a: &A, ev: &Event<S>) -> bool {
-        self.kinds_ok(a, ev) && self.apply_event(a, ev)
-    }
-
-    /// Lean's `kindsOK`: with `pq_only` on, one signature that isn't post-quantum, even an extra
-    /// approval that wouldn't have counted, refuses the whole event.
-    pub fn kinds_ok<A: Auth<Sig = S>>(&self, a: &A, ev: &Event<S>) -> bool {
-        !self.cfg.pq_only || ev.signatures().iter().all(|s| a.pq(s))
+        self.cfg.kinds_ok(a, ev) && self.apply_event(a, ev)
     }
 
     /// Lean's `applyEvent`: what the event does once its signatures are of an accepted kind.
@@ -775,7 +775,7 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
 
     /// Why an event would be rejected (diagnostics only; `apply` is the authority).
     pub fn explain<A: Auth<Sig = S>>(&self, a: &A, ev: &Event<S>) -> &'static str {
-        if !self.kinds_ok(a, ev) {
+        if !self.cfg.kinds_ok(a, ev) {
             return "this deployment takes only post-quantum (ML-DSA) signatures";
         }
         match ev {

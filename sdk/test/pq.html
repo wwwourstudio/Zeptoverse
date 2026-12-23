@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Zeptoverse SDK test: ML-DSA keys</title>
+<script type="module">
+// ML-DSA keys against a live ledger with pqSignaturesOnly on. Runs in two halves with a reload in
+// between, so the key really comes back out of the browser's storage.
+await import('./zeptoverse.js');
+const fx = await (await fetch('pq-fixtures.json')).json();
+const Z = globalThis.Zeptoverse;
+const S = JSON.parse(sessionStorage.getItem('zv') ?? '{"lines":[],"pass":true}');
+window.__zvLines = S.lines;
+const ok = (name, cond, extra = '') => { S.lines.push(`${cond ? '✅' : '❌'} ${name}${extra ? ' — ' + extra : ''}`); S.pass &&= !!cond; };
+const throws = async (name, f, want) => { try { await f(); ok(name, false, 'did not throw'); } catch (e) { ok(name, !want || e.message.includes(want), e.message); } };
+// Asks run-page.mjs to change the passkey device: prf | no-prf | unverified (the finger doesn't match).
+const device = async (mode) => { window.__zvDevice = mode; while (window.__zvDevice) await new Promise((r) => setTimeout(r, 50)); };
+const records = () => new Promise((resolve, reject) => {
+  const r = indexedDB.open('zeptoverse-keys', 1);
+  r.onsuccess = () => { const q = r.result.transaction('keys').objectStore('keys').getAll(); q.onsuccess = () => { r.result.close(); resolve(q.result); }; q.onerror = reject; };
+  r.onerror = reject;
+});
+const put = (rec) => new Promise((resolve, reject) => {
+  const r = indexedDB.open('zeptoverse-keys', 1);
+  r.onsuccess = () => { const t = r.result.transaction('keys', 'readwrite'); t.objectStore('keys').put(rec); t.oncomplete = () => { r.result.close(); resolve(); }; t.onerror = reject; };
+});
+const hex = (b) => [...new Uint8Array(b.buffer ?? b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const K = Object.fromEntries(Object.entries(fx.seeds).map(([n, s]) => [n, Z.MlDsaKey.fromSeed(s)]));
+const connect = () => Z.connect({ server: fx.ledger, deployment: 'pq-deployment.json', pin: fx.fingerprint });
+try {
+  if (!S.half) {
+    const zv = await connect();
+    ok('connects, and says only post-quantum signatures are taken', zv.pqSignaturesOnly === true, zv.fingerprint);
+    const signed = await zv.signPay({ key: K.alice, payer: 111, payee: 222, amount: '12345', nonce: 7 });
+    ok('an ML-DSA signature is byte-identical to the zv CLI', JSON.stringify(signed) === JSON.stringify(fx.cliEvent), `${signed.sig.length / 2} bytes`);
+    ok('verify(): genuine', zv.verify(signed).valid === true);
+    ok('verify(): an altered amount fails', zv.verify({ ...signed, amount: '99999' }).valid === false);
+    await throws('refuses to sign as Alice with another key', () => zv.signPay({ key: K.bob, payer: 111, payee: 222, amount: 1, nonce: 1 }), 'not the one');
+
+    // A new account, its key locked with a passkey.
+    const mine = Z.MlDsaKey.generate();
+    const id = await zv.useAccount(mine);
+    ok('the account id is derived from the key', id === await Z.accountId(mine) && id.length > 30, id);
+    const saved = await mine.save({ name: 'main' });
+    ok('the key is saved, locked with a passkey', saved.protection === 'passkey' && !saved.warning, JSON.stringify(saved));
+    const [rec] = await records();
+    const stored = Object.values(rec).map((v) => (typeof v === 'string' ? v : hex(v))).join('|');
+    ok('the stored record holds the seed only encrypted', !stored.includes(mine.exportSeed()) && rec.sealed.byteLength === 48 && !rec.wrapKey);
+    await throws('saving never overwrites a key', () => Z.MlDsaKey.generate().save({ name: 'main' }), 'already saved');
+    ok('keys never leak into JSON or strings', !JSON.stringify({ mine }).includes(mine.exportSeed()) && !String(mine).includes(mine.exportSeed()));
+
+    const request = await zv.requestOpen({ key: mine });
+    const opened = await zv.open(await zv.approveOpen({ request, key: K.ap1, approver: 1 }));
+    ok('it opens an account', opened.applied === true, String(opened.reason ?? opened.account));
+    const f = await zv.pay({ key: K.alice, payer: 111, payee: id, amount: 5000 });
+    ok('…gets funded', f.applied && (await zv.settle(f.id)).applied && (await zv.account(id)).balance === '5000');
+    Object.assign(S, { half: 1, id });
+    sessionStorage.setItem('zv', JSON.stringify(S));
+    location.reload();
+    await new Promise(() => {});
+  }
+
+  const zv = await connect(), id = S.id;
+  ok('after a reload the key is listed', JSON.stringify((await Z.MlDsaKey.saved()).map((k) => [k.name, k.protection])) === '[["main","passkey"]]');
+  const mine = await Z.MlDsaKey.load('main');
+  ok('…and the passkey opens it', await Z.accountId(mine) === id);
+  const p = await zv.pay({ key: mine, payer: id, payee: 222, amount: 1200 });
+  ok('the new account pays with it', p.applied && (await zv.settle(p.id)).applied && (await zv.account(222)).balance === '1200' && (await zv.account(id)).balance === '3800');
+
+  // pqSignaturesOnly: no classical signer, neither here nor at the server.
+  const ed = Z.Key.fromSeed(fx.edSeed);
+  await throws('an Ed25519 key is refused before anything is sent', () => zv.requestOpen({ key: ed }), 'only post-quantum');
+  await throws('…a wallet too', () => zv.requestOpen({ key: { ethAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' } }), 'only post-quantum');
+  ok('verify() refuses its signature', zv.verify(fx.edOpen).valid === false, zv.verify(fx.edOpen).note);
+  const r = await zv.post(fx.edOpen);
+  ok('the server refuses an Ed25519 signer, though an approver co-signed', r.applied === false && r.reason.includes('only post-quantum'), r.reason);
+
+  // Storage altered, or the wrong person.
+  const [rec] = await records();
+  await put({ ...rec, publicKey: rec.publicKey.replace(/^../, (x) => (x === '00' ? '01' : '00')) });
+  await throws('a saved key whose record was altered does not open', () => Z.MlDsaKey.load('main'), 'altered');
+  await put(rec);
+  await device('unverified');
+  await throws('without the fingerprint, face or PIN it does not open', () => Z.MlDsaKey.load('main'), 'cancelled or timed out');
+
+  // A device that can't lock a key: say so, and don't quietly store it with less protection.
+  await device('no-prf');
+  const other = Z.MlDsaKey.generate();
+  await throws('where the passkey can\'t lock a key, save() refuses and says why', () => other.save({ name: 'other' }), 'can\'t lock a key with a passkey');
+  ok('…and nothing was stored', (await Z.MlDsaKey.saved()).length === 1);
+  const weak = await other.save({ name: 'other', withoutPasskey: true });
+  ok('…unless the page accepts that, and then it gets a warning to show', weak.protection === 'browser' && /Not locked by a passkey/.test(weak.warning), weak.warning);
+  const w = (await records()).find((x) => x.name === 'other');
+  ok('…the browser won\'t export the key it is encrypted under', w.wrapKey.extractable === false && !hex(w.sealed).includes(other.exportSeed()));
+  ok('…and it opens again', (await Z.MlDsaKey.load('other')).exportSeed() === other.exportSeed());
+  await Z.MlDsaKey.forget('other');
+  await throws('a forgotten key is gone', () => Z.MlDsaKey.load('other'), 'no saved key');
+} catch (e) { ok('unexpected error', false, e.stack); }
+window.__zv = { pass: S.pass, lines: S.lines };
+</script>
