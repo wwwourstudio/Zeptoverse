@@ -13,6 +13,10 @@ record, and the next payment goes to a scammer.
   holds the payment.
 - A held payment is released only when a named approver confirms that exact payment (amount,
   account, deadline) with a passkey: Face ID, a fingerprint or a PIN. Email replies don't count.
+- An approver can use an ML-DSA-65 (post-quantum) key instead: `ApproverKey::ml_dsa(&key, site)`, signing
+  with `ApproverSig::ml_dsa(&key, site, &message)`. A browser ties a passkey to one site. Nothing does
+  that for an ML-DSA key, so its signature names the site, and an approval from one install is worth
+  nothing at another. Below, "passkey" means either kind of approver key.
 - No answer by the deadline cancels the payment. Time never releases money.
 - Refusing cancels it and flags the account, so no supplier can be paid there.
 - A supplier can change its own account with a signature from its registered key. That change is
@@ -42,7 +46,7 @@ cargo run --release --example verify -- payguard.log
 ## The log file
 
 One JSON line per accepted command: `{"seq", "prev", "body", "hash"}`. Line 1 holds the approvers'
-passkeys and the hold time. Each hash covers the line's number, the previous line's hash and the
+keys and the hold time. Each hash covers the line's number, the previous line's hash and the
 command. Like the Zeptoverse journal: one writer at a time (a file lock), a torn last line from a
 crash is dropped on open, and a refused command is never written. `verify` reads the log without
 taking the lock or changing it, and reports the last line's hash: keep that somewhere else to spot
@@ -89,12 +93,16 @@ cargo test --release
   kind survives a restart; a refused command isn't written; an edited or removed line is found by
   its line number; a log rewritten with fresh hashes still fails its passkey checks; a torn last
   line is dropped; one writer at a time; `create` won't overwrite; `verify` changes nothing.
-- `tests/snapshot.rs`: 5 tests.
+- `tests/mldsa.rs`: 5 tests on ML-DSA approvers: they release and refuse; seven kinds of signature that
+  doesn't fit release nothing; an approver moves from a passkey to ML-DSA; the log and snapshot keep
+  the keys and re-check the signatures; a passkey is written to the log exactly as before.
+- `tests/snapshot.rs`: 6 tests.
   - A restart starts from the newest snapshot and matches a full replay.
   - An edited, truncated or garbage snapshot is not used.
   - A snapshot of another log is not used.
   - A log rewritten or cut short behind its snapshot is refused.
   - `kill -9` of a writer, 5 times mid-stream, loses no command that `apply` returned for.
+  - A log that was just closed can be reopened at once, even while other programs start.
 - `tests/net.rs`: 4 tests over post-quantum HTTPS.
   - A standby copies, survives its own restart and promotes into a working store, identical to the
     leader.
@@ -130,6 +138,8 @@ This is a library with a demo, not a product yet:
 - The standby is copied, not synchronous: a command the leader acknowledged in its last moments may
   not have reached the standby. Failover is by hand (stop the leader, then promote). The leader
   side re-reads the log file for each page, so a very long log is slow for a standby to catch up on.
+- ML-DSA approvals are made with the Rust library. There's no button for them in a browser yet. Suppliers'
+  own keys are still Ed25519.
 - Account ownership isn't checked against a bank; an approver registers each supplier's key.
 - Look-alike names use simple rules (folded look-alike letters, company suffixes, edit distance ≤ 2),
   not a trained model.

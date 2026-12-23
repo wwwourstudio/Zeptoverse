@@ -21,7 +21,8 @@ about 9 seconds.
 - the clock key;
 - the queue limit, the velocity window and the length of a temporary freeze;
 - the account limit `maxAccounts`: the most accounts there can ever be. 0 (the default) means opening is off;
-- optional velocity groups: which accounts count their velocity together (see below).
+- optional velocity groups: which accounts count their velocity together (see below);
+- `pqOnly`, off by default: only post-quantum signatures count (`pqSignaturesOnly` in the deployment file).
 
 Genesis is rejected if the accounts aren't distinct or there are fewer than two different
 approvers. Every signed message carries the configuration's fingerprint, so a signature made
@@ -83,6 +84,9 @@ that list, which stays the genesis total).
 | 17 | **Accounts are never removed.** | `accounts_never_removed_always` |
 | 18 | **The hold counts the payer's whole group.** Splitting across a group's keys doesn't shorten the wait. | `hold_counts_group` |
 | 19 | **With no groups, the hold is exactly the global one,** so a deployment that lists none keeps the rule it had. | `hold_without_groups_is_global` |
+| 20 | **With `pqOnly` on, a classical signature does nothing.** An event carrying even one signature that isn't post-quantum leaves the state exactly as it was, an extra approval that wouldn't have counted included. | `pq_only_refuses_classical_always`, `pq_only_applies_pq` |
+| 21 | **With it on, every transfer ever queued or settled carries a post-quantum signature of its payer.** | `pq_only_every_transfer` |
+| 22 | **With it off, nothing changed:** the kind of a signature makes no difference. | `pq_off_ignores_kind` |
 | 2′ | **Off the account list, only an `open` touches a balance**, and it sets it to 0, so money parked under an unused id can't surface when that id is opened. | `off_list_only_open_resets` |
 | — | A valid configuration can always release, and every message is bound to its configuration. | `config_can_release`, `pay_binds_config` |
 
@@ -92,15 +96,16 @@ sequence (`inv_run`).
 
 ## Attack tests
 
-Nine red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 62
-tests, plus 300 random storms of 200 signed and forged events (advice included). After every step
+Ten red-team rounds ran against Zeptoverse. Their attacks are replayed as event sequences: 68
+tests, plus 300 random storms of 200 signed and forged events (advice included), and 300 more with
+`pqOnly` on and some keys classical. After every step
 of every storm:
 - money is conserved;
 - every payer can cover their queue;
 - no frozen key loses money, and no transfer settles while held by advice;
 - no hold reaches past now + `maxAdvice`, and no advice exists for a transfer not yet submitted.
 
-`ZeptoverseAudit.lean` re-runs all 62 tests with its own copy, plus 200 storms on seeds the
+`ZeptoverseAudit.lean` re-runs all 68 tests with its own copy, plus 400 storms on seeds the
 build didn't use.
 
 Each fix was mutation-tested: removing any one of them makes at least one proof stop compiling,
@@ -129,6 +134,10 @@ swapped, an existing id, an approver, clock or advisor id, past `maxAccounts`, o
 deployment's signatures, a replayed open, and money parked under an unused id surfacing when it's
 opened. Each is refused, and an opened account then receives and pays like any other.
 
+Round 10 (6 tests, 10.A–10.F) attacks `pqOnly` with keys that are properly registered but classical:
+as a payer, an approver, the clock, the advisor and a new account's owner, and as an extra signature
+beside enough good ones. Nothing happens, and the same events with post-quantum keys work.
+
 Two older attacks targeted the web edge rather than money: path traversal and oversized proof
 entries. Two small proved validators outside Zeptoverse close them: `safePath` and
 `proofBytesOK`.
@@ -137,9 +146,11 @@ entries. Two small proved validators outside Zeptoverse close them: `safePath` a
 
 **Unforgeable signatures.** A signature that verifies for key `k` was made by `k`'s owner.
 - Zeptoverse asks the scheme exactly one question (`verify`).
-- The service implements Ed25519, Ethereum ECDSA (secp256k1, EIP-712) and passkeys (P-256), with keys
-  in passkeys, wallets or HSMs. None of these is quantum-safe. The transport is (see `--pq-only`),
-  but the signatures aren't yet; ML-DSA keys are the planned fix.
+- The service implements ML-DSA-65 (FIPS 204), Ed25519, Ethereum ECDSA (secp256k1, EIP-712) and
+  passkeys (P-256). Only ML-DSA is built to resist a quantum computer; `pqSignaturesOnly` refuses the
+  others. See [What is quantum-safe](#what-is-quantum-safe).
+- Which signatures are post-quantum is assumed too: in Lean it's a yes or no per signature, and in
+  Rust "it's ML-DSA".
 - The demo scheme in the tests is deliberately insecure (secret = public).
 
 **A real hash for the fingerprint.** `configHash` here is a toy mixer; use SHA3 or BLAKE3.
@@ -149,6 +160,61 @@ entries. Two small proved validators outside Zeptoverse close them: `safePath` a
 - **Clock key plus payer key.** A thief holding both can skip the hold. That takes two independent keys, so keep them on separate hardware.
 - **Strictly rising nonces.** A transfer signed with a lower nonce than one already submitted is refused, and the payer re-signs it.
 - **Stale approvals after a temporary freeze.** A temporary freeze advances the approval epoch, so pending two-approver approvals must be signed again.
+
+## What is quantum-safe
+
+A large quantum computer would break the signatures most of the world uses (Ed25519, secp256k1,
+P-256) and the usual key exchange. This is where each part stands.
+
+**Quantum-safe, as far as anyone knows:**
+- **The transport's secrecy**, with `--pq-only`: ML-KEM-768 together with X25519, so traffic recorded
+  today stays secret.
+- **Signatures made with ML-DSA-65 keys** (FIPS 204): payments, cancels, approvals, the clock, advice
+  and opening accounts, and approvals in payguard and checkout.
+- **A whole ledger that takes nothing else**, with `"pqSignaturesOnly": true` in the deployment. Only
+  ML-DSA keys may open accounts, pay, approve, act as the clock or advise; the server refuses to start
+  if the file lists any other kind. The rule itself is proved in Lean (guarantees 20–22).
+
+**Not quantum-safe:**
+- **Passkeys and wallets.** Phones, browsers and Ethereum wallets don't do post-quantum signatures
+  yet. With `pqSignaturesOnly` on, they can't be used at all.
+- **A ledger with that setting off** is as weak as its weakest key. Each account is only as safe as its
+  own key, and two classical approver keys are enough to freeze or release any account.
+- **Who the server is.** TLS certificates are still signed classically, so someone with a quantum
+  computer *at the time of the connection* could pose as the server. They still couldn't forge a
+  payment, and couldn't read traffic recorded earlier.
+- **Supplier keys in payguard** are Ed25519, and **checkout's escrow** is an Ethereum contract: the
+  wallets that pay it, and the service's own key, are classical.
+- **Ids and fingerprints are 128 bits.** In theory a quantum computer searches such a space in about
+  2^64 steps, one after another. That is far out of reach, but short of the usual 2^128 target.
+
+**What ML-DSA costs** (measured on one 4-core machine; `cargo test --release --test perf signature_kinds
+-- --ignored --nocapture`, and `scripts/load.sh`):
+
+| | Ed25519 | ML-DSA-65 | |
+|---|---|---|---|
+| Public key | 32 bytes | 1,952 bytes | 61× |
+| Signature | 64 bytes | 3,309 bytes | 52× |
+| One transfer sent to the server | 204 bytes | 6,696 bytes | 33× |
+| Log per transfer, paid and settled | 573 bytes | 7,065 bytes | 12× |
+| Signing | 0.03 ms | 0.63 ms | 21× |
+| Signing in the browser core | 0.18 ms | 7.0 ms | 39× |
+| Checking | 0.06 ms | 0.22 ms | 3.5× |
+| Accepted transfers a second, 16 clients | 12,090 | 7,082 | 0.59× |
+| Typical (slowest 1%) reply | 1.2 (3.5) ms | 2.1 (5.2) ms | |
+| Replaying 20,000 events, every signature | 0.57 s | 2.41 s | 4.2× |
+
+- A request may be up to 64 KB, or 256 KB where an approver's key is ML-DSA, because a freeze can
+  carry 32 approvals.
+- The server keeps the newest settled transfers in memory, signatures included. The default,
+  `--keep-settled 1000000`, would take about 3.3 GB if they were all ML-DSA: lower it.
+
+**The implementation** is RustCrypto's `ml-dsa` 0.1.3. It is pure Rust, so the server and the browser
+run the same code, and it supports the context string our signatures use (`zeptoverse v1`). aws-lc-rs,
+which we use for TLS, signs only with an empty context in the version we pin, and can't be built into
+the browser core. **`ml-dsa` hasn't been independently audited**, as its own README says. We check it
+against NIST's test vectors (making keys, signing, checking) and against a second implementation,
+noble-post-quantum (`tests/kat.rs`).
 
 ## Where it runs
 
@@ -169,7 +235,7 @@ money or break the guarantees.
   128-bit numbers. Where a sum could overflow, the comparison is done exactly, so the results
   match Lean's unbounded numbers.
 - **Real cryptography (`crypto.rs`).**
-  - Ed25519 signatures with strict verification.
+  - Ed25519 signatures with strict verification, and ML-DSA-65 (post-quantum).
   - Domain-separated messages.
   - A BLAKE3 fingerprint over the whole configuration *and every public key*. Swapping one key
     makes a different deployment, and every old signature dies.
@@ -184,7 +250,8 @@ money or break the guarantees.
   - If a write fails, the process exits rather than serve a state the disk doesn't have.
 - **HTTP (`bin/server.rs`).**
   - `POST /v1/events`, `GET /v1/state`, `GET /v1/accounts/{id}` and `GET /health`.
-  - Events are applied one at a time, in order; bodies are capped at 64 KB and approvals at 32.
+  - Events are applied one at a time, in order; bodies are capped at 64 KB (256 KB
+    where an approver has an ML-DSA key) and approvals at 32.
   - `GET /v1/state` is a summary plus one page: `?from=ACCOUNT&limit=N` (100 by default, 1,000
     at most) and `?queueBefore=ID`, with `nextAccountsFrom` / `nextQueueBefore` cursors.
   - Numbers travel as decimal strings, so 128-bit values survive JavaScript.
@@ -194,13 +261,13 @@ money or break the guarantees.
 Three layers of evidence:
 
 1. **Conformance.** `Conformance.lean` runs the proved machine on 300 random storms and exports
-   every event with the *entire state* after it, 60,000 steps in all.
+   every event with the *entire state* after it, 60,000 steps in all, and the same again with `pqOnly` on.
    `tests/conformance.rs` replays them in Rust and requires an identical state after every step,
    and the same accept/reject decision. I broke the Rust on purpose (FIFO, the temporary-freeze
    limit, window pruning, the global hold), and every break was caught within the first few
    hundred steps.
    CI regenerates the traces from Lean on every push.
-2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 199 checks:
+2. **End to end (`scripts/e2e.sh`).** Real keys, a live server and 235 checks:
    - the happy path;
    - forged, lifted, altered, replayed and stale signatures;
    - a thief's tick;
@@ -218,6 +285,8 @@ Three layers of evidence:
      and live stream; restart replays the advice without re-running the model;
    - a crash that loses a transfer's advice: the restart assesses it again before anyone can
      settle it; alerts carry no model score;
+   - ML-DSA keys in every role; a `pqSignaturesOnly` ledger refuses an Ed25519 key at startup, as a new
+     account, and beside good approvals;
    - `zv check-backup`: a wrong or damaged backup key is caught.
 3. **Hardening and fuzz tests (`tests/hardening.rs`, `tests/fuzz.rs`).**
    - Every hole the service audit found has a regression test.
@@ -257,6 +326,7 @@ for k in alice bob ap1 ap2 clock; do $B/zv keygen $k; done    # prints each publ
 # write deployment.json (see scripts/e2e.sh for a full example):
 #   salt (random), accounts [{id, key, balance}], approvers [{id, key}] (≥2),
 #   clock {id, key}, maxQueued, windowLen, freezeLen, optional maxAccounts,
+#   optional pqSignaturesOnly (true: only ML-DSA keys, made with `zv keygen NAME --ml-dsa`),
 #   optional groups [[222, 333], [444]] (each list one velocity group; everyone else is group 0)
 
 $B/zeptoverse --deployment deployment.json --log zeptoverse.log --listen 127.0.0.1:8080 &
@@ -282,6 +352,9 @@ $B/zv open --key dana.key --approver-key ap1.key --approver 1 | post   # → {"a
 The id is `blake3 derive_key("zeptoverse account id v1", key bytes)`, first 16 bytes, top bit set,
 so it can't collide with the small ids a deployment hand-picks. A wallet uses `--wallet`; a
 passkey opens from the browser (below).
+
+For a post-quantum key, `$B/zv keygen dana --ml-dsa` prints what goes in `deployment.json` as
+`"key"`: `{"mlDsa65": "…"}`. Every other command takes the key file as usual.
 
 Amounts are in minor units. Transfers under 1,000,000 units carry no hold of their own;
 velocity adds it as the totals grow.
@@ -407,8 +480,7 @@ The hold rules are fixed in the proved code, so pick units that make them mean s
   repository.
 - **Nonces must rise.** Submit a payer's transfers in nonce order: one that arrives after a
   higher nonce is refused, and is re-signed.
-- **Not yet built:** automatic failover and synchronous replication (see above); post-quantum
-  *signatures* (ML-DSA keys; today's keys are Ed25519, secp256k1 and P-256).
+- **Not yet built:** automatic failover and synchronous replication (see above).
 
 ## Scale and performance
 
@@ -427,7 +499,7 @@ Measured on a 2-core machine with a real disk (`service/scripts/load.sh`, `tests
 
 What changed:
 - **Indexed engine.** The queue, recent settles and the account list are indexed, with exact
-  running sums per payer and per velocity group (256-bit, so they match Lean's unbounded numbers). Still Rust == Lean on 60,000
+  running sums per payer and per velocity group (256-bit, so they match Lean's unbounded numbers). Still Rust == Lean on 120,000
   steps, and equal to a plain-scan reference engine (`tests/naive/`) on 240,000 random steps with
   extreme windows and sums past u128 (`tests/differential.rs`).
 - **Group commit.** Events apply in order under the lock; whichever waiting request finds the disk
@@ -659,7 +731,7 @@ the page, which removes the SDK's biggest risk.
   ethers.js in Chrome, not inside the MetaMask extension itself, so try it in MetaMask before
   launch.
 
-**Opening accounts from the browser.** A new person makes a key (Ed25519, wallet or passkey),
+**Opening accounts from the browser.** A new person makes a key (Ed25519, ML-DSA, wallet or passkey),
 signs an open request, and any approver co-signs it, in their own browser if they like:
 ```js
 const key = Zeptoverse.Key.generate();              // or await Wallet.connect(), or await Passkey.create(…)
@@ -670,7 +742,7 @@ await zv.open(ev);                                  // → { applied: true, acco
 await zv.pay({ key, payer: id, payee: 222, amount: 100 });   // pays with its own key once funded
 ```
 A page that already holds an opened account's key calls `zv.useAccount(key)` (signing does this
-for you on first use). Tested in Chrome: Ed25519, wallet and passkey accounts each open, receive and
+for you on first use). Tested in Chrome: Ed25519, ML-DSA, wallet and passkey accounts each open, receive and
 pay; opening twice, a mismatched id, a missing or non-approver co-signature and passing
 `maxAccounts` are all refused.
 
@@ -691,6 +763,31 @@ Zeptoverse.quantumBadge(zv);  // a small corner badge: green "post-quantum (ML-K
 - Tested in Chrome: a plain-http ledger is refused; the post-quantum ledger locks; a downgrade
   mid-session breaks the lock and stops the next transfer. Chrome's own security details match
   the badge.
+
+**Post-quantum keys (ML-DSA).** The only kind a `pqSignaturesOnly` ledger takes. Signing runs in the
+WebAssembly core:
+```js
+const key = Zeptoverse.MlDsaKey.generate();
+const how = await key.save({ name: 'main' });        // keeps it in this browser, locked with a new passkey
+if (how.warning) show(how.warning);                  // see below
+const again = await Zeptoverse.MlDsaKey.load('main');   // asks for Face ID, a fingerprint or a PIN
+await zv.pay({ key: again, payer: id, payee: 222, amount: 500 });
+zv.pqSignaturesOnly                                  // does this ledger refuse everything else?
+```
+- **How it's kept.** The key's 32-byte seed is stored in IndexedDB, encrypted with AES-256-GCM under a
+  key that comes out of the passkey (the WebAuthn PRF extension). Without the person's face,
+  fingerprint or PIN, what is stored is useless.
+- **Where that isn't available**, `save()` refuses and says so; nothing is stored. A page can pass
+  `withoutPasskey: true` to accept less: the seed is then encrypted under a key the browser won't
+  export, and `save()` returns a warning to show. That stops someone who copies only the encrypted
+  record. It doesn't stop any script that runs on the site, or someone who can open the browser profile.
+- **Weaker than a passkey in one way.** A passkey's own key never leaves secure hardware. This key is in
+  the page's memory once loaded, so a script injected into the page could use it.
+- **Back it up.** Clearing the site's data, or losing the passkey, loses the key for good. `exportSeed()`
+  gives the seed to keep somewhere safe.
+- **Tested in Chrome** with its virtual passkey device, with and without PRF: open an account, get
+  funded, reload the page, unlock and pay; an altered record or an unverified person doesn't open it.
+  Not tested: a real phone, or other browsers.
 
 **Passkeys (Face ID, fingerprint, PIN, on iPhone, Android and desktop).** Any account, approver,
 the clock or the advisor can be a passkey. The key lives in the device's secure hardware (Secure
@@ -743,7 +840,7 @@ should behave the same, but try it on real devices before launch.
     checks exactly that.
   - The module has **no imports**: it can't reach the network, the page or storage. The build
     refuses a module that has any.
-- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 780 KB, 550 KB of
+- **One file.** `sdk/build.sh` produces `sdk/dist/zeptoverse.js` (about 860 KB, 600 KB of
   it the WebAssembly core, which now includes the engine so a browser can replay a log). It holds
   the WebAssembly core, the WGSL kernel, the GPU module and the SDK. Serve it compressed. The same
   build writes `sdk/dist/verify.html`, the SDK and the verify page in one file.
@@ -767,7 +864,7 @@ should behave the same, but try it on real devices before launch.
 no wildcard and no cookies, because every event carries its own signature.
 
 **Tested in headless Chrome:** `./sdk/test/e2e.sh` puts the SDK on its own origin, talking to a
-live ledger on another origin through real CORS. It runs 84 checks:
+live ledger on another origin through real CORS. It runs 86 checks:
 - byte-identical signatures with the CLI;
 - pinning, HTTPS and CORS refusals;
 - pay, settle and automatic nonces;
@@ -778,6 +875,9 @@ live ledger on another origin through real CORS. It runs 84 checks:
 - the advisor's per-transfer hold, live alerts through `watch()`, and the DON'T TRUST alarm
   (its "Cancel it" signs with the owner's key; alert text is never parsed as HTML);
 - key redaction.
+
+A second page runs 27 checks on ML-DSA keys against a `pqSignaturesOnly` ledger: storage, a page
+reload, paying, and that an Ed25519 signer is refused both in the page and by the server.
 
 Then it opens `verify.html` from disk and gives it the logs those ledgers just wrote, through its
 real file pickers (20 checks): they verify to each ledger's own checkpoint, whole or split into
@@ -799,7 +899,7 @@ I broke the SDK on purpose, and exactly the two affected checks failed.
 ## Supplier payment guard (`payguard/`)
 
 A prototype that holds the first payment to a changed or never-paid supplier bank account until a
-named approver confirms that exact payment with a passkey. It uses Zeptoverse's passkey checks, and
+named approver confirms that exact payment with a passkey or an ML-DSA key. It uses Zeptoverse's signature checks, and
 saves every decision to a hash-chained log that is replayed, signatures included, on restart. See
 [payguard/README.md](payguard/README.md) for the rules, the attack tests and the limits.
 
@@ -815,8 +915,9 @@ attack tests and the limits.
 ```bash
 lake build                                               # Zeptoverse + audit
 lean Zeptoverse.lean                                     # Zeptoverse alone (also works in the Lean web editor)
-lake env lean --run Conformance.lean 300 200 vectors.jsonl   # traces for the service
-cd service && ZV_VECTORS=../vectors.jsonl cargo test --release -- --nocapture && ./scripts/e2e.sh
+lake env lean --run Conformance.lean 300 200 vectors.jsonl         # traces for the service
+lake env lean --run Conformance.lean 300 200 vectors-pq.jsonl pq   # the same, post-quantum signatures only
+cd service && ZV_VECTORS=../vectors.jsonl ZV_VECTORS_PQ=../vectors-pq.jsonl cargo test --release -- --nocapture && ./scripts/e2e.sh
 node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
 ./sdk/test/e2e.sh                                                   # browser SDK
 ```
@@ -824,9 +925,9 @@ node --test gpu/test/*.test.mjs && node gpu/test/run-browser.mjs   # GPU layer
 A clean build prints:
 
 ```
-✅ ATTACK TESTS: all 62 tests pass — every attack from nine red-team rounds fails; 300 random storms × 200 events, no violation.
-✅ ZEPTOVERSE MASTER GATE: all 443 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
-✅ ZEPTOVERSE AUDIT (external): 468 declarations verified; every guarantee pinned; 62 attack tests re-run; 200 fresh storms.
+✅ ATTACK TESTS: all 68 tests pass — every attack from ten red-team rounds fails; 300 random storms × 200 events, and 300 more with post-quantum keys only, no violation.
+✅ ZEPTOVERSE MASTER GATE: all 479 declarations verified — standard axioms only, no swapped code, all attack tests and storms pass.
+✅ ZEPTOVERSE AUDIT (external): 504 declarations verified; every guarantee pinned; 68 attack tests re-run; 400 fresh storms.
 ```
 
 After editing Zeptoverse, run `sha256sum Zeptoverse.lean > Zeptoverse.sha256`.
