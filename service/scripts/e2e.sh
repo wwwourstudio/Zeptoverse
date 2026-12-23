@@ -20,12 +20,15 @@ start() { "$SRV" --deployment deployment.json --log zeptoverse.log --listen "127
 stop()  { kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; }
 
 for k in alice bob mallory carol ap1 ap2 ap3 clock advisor; do eval "PK_$k=$($ZV keygen $k)"; done
+BTC_bea=$($ZV keygen bea --bitcoin p2wpkh); BTC_ben=$($ZV keygen ben --bitcoin p2tr)
 cat > deployment.json <<J
 { "salt": "$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')",
   "accounts": [ {"id": 111, "key": "$PK_alice",   "balance": "1000000000"},
                 {"id": 222, "key": "$PK_bob",     "balance": 0},
                 {"id": 666, "key": "$PK_mallory", "balance": "1000000000"},
-                {"id": 777, "key": "$PK_carol",   "balance": 0} ],
+                {"id": 777, "key": "$PK_carol",   "balance": 0},
+                {"id": 555, "bitcoinAddress": "$BTC_bea", "balance": "5000000"},
+                {"id": 556, "bitcoinAddress": "$BTC_ben", "balance": "5000000"} ],
   "approvers": [ {"id": 1, "key": "$PK_ap1"}, {"id": 2, "key": "$PK_ap2"}, {"id": 3, "key": "$PK_ap3"} ],
   "clock": {"id": 9000, "key": "$PK_clock"}, "advisor": {"id": 8000, "key": "$PK_advisor"}, "maxAdvice": 50,
   "maxQueued": 3, "windowLen": 500, "freezeLen": 300 }
@@ -57,6 +60,17 @@ expect "…it can't settle yet" 422 "$($ZV settle --id $PID)"
 expect "a second piece of advice can't extend the hold" 422 "$($ZV advise --key advisor.key --id $PID --extra 50)"
 expect "the clock passes the pause and the hold" 200 "$($ZV tick --key clock.key --time 260)"
 expect "…then it settles" 200 "$($ZV settle --id $PID)"
+
+echo "— Bitcoin wallets (BIP-322)"
+expect "Bea (bc1q…) pays Bob" 200 "$($ZV pay --key bea.key --bitcoin p2wpkh --payer 555 --payee 222 --amount 40 --nonce 1)"
+expect "Ben (bc1p…) pays Bob" 200 "$($ZV pay --key ben.key --bitcoin p2tr --payer 556 --payee 222 --amount 40 --nonce 1)"
+BID=$(curl -sS $URL/v1/accounts/556 | python3 -c 'import json,sys; print(json.load(sys.stdin)["queue"][0]["id"])')
+expect "Bea can't cancel Ben's transfer" 422 "$($ZV cancel --key bea.key --bitcoin p2wpkh --id $BID)"
+expect "…Ben can" 200 "$($ZV cancel --key ben.key --bitcoin p2tr --id $BID)"
+expect "an altered amount is refused" 422 "$($ZV pay --key bea.key --bitcoin p2wpkh --payer 555 --payee 222 --amount 41 --nonce 2 | sed 's/"amount":"41"/"amount":"42"/')"
+$ZV pay --key bea.key --bitcoin p2tr --payer 555 --payee 222 --amount 1 --nonce 2 >/dev/null 2>btc.err && bad "zv signed for the other address type" || ok "zv won't sign as the key's other address: $(cat btc.err)"
+LEGACY="1f$(printf '%0128d' 7)"
+expect "65 bytes of an old signmessage signature are refused" 422 "{\"t\":\"submit\",\"payer\":\"555\",\"payee\":\"222\",\"amount\":\"1\",\"nonce\":\"2\",\"sig\":\"$LEGACY\"}"
 
 echo "— GPU work: paid only when the result checks out"
 C0=$(bal 777)

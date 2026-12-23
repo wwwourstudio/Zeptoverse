@@ -10,3 +10,4 @@ checkout/target/
 checkout/contracts/node_modules/
 vectors.jsonl
 zeptoverse.log
+sdk/test/btc/node_modules/

@@ -688,6 +688,7 @@ fn addr_of(k: &zeptoverse::crypto::PublicKey) -> String {
         PublicKey::Ed25519(v) => hex::encode(v.as_bytes()),
         PublicKey::Eth(a) => format!("0x{}", zeptoverse::eip712::checksum(a)),
         PublicKey::Passkey(p) => hex::encode(p.key.to_sec1_point(false).as_bytes()),
+        PublicKey::Bitcoin(a) => a.to_string(),
     }
 }
 
@@ -1425,7 +1426,7 @@ async fn main() {
                 }
                 let mut addr: std::collections::BTreeMap<N, String> = d.accounts.iter().map(|x| {
                     let p = x.passkey.as_ref().map(|p| p.public_key.clone());
-                    (x.id, x.eth_address.clone().or(x.key.clone()).or(p).unwrap_or_default())
+                    (x.id, x.eth_address.clone().or(x.bitcoin_address.clone()).or(x.key.clone()).or(p).unwrap_or_default())
                 }).collect();
                 addr.extend(auth.opened_keys().iter().map(|(id, k)| (*id, addr_of(k))));
                 let threshold = a.advise_at.unwrap_or(zeptoverse::risk::THRESHOLD);

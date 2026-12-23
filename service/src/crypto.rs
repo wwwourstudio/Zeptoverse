@@ -1,4 +1,4 @@
-//! Real signatures (Ed25519, or Ethereum wallets via EIP-712), a real fingerprint (BLAKE3), and the
+//! Real signatures (Ed25519, passkeys, Ethereum wallets via EIP-712, Bitcoin wallets via BIP-322), a real fingerprint (BLAKE3), and the
 //! deployment file.
 
 use crate::engine::{Auth, Config, NatMap, State, N};
@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
 /// A signature: Ed25519 (64 bytes), an Ethereum wallet's EIP-712 signature (65 bytes: r, s, v),
-/// or a passkey's WebAuthn assertion (tagged 0x03). Hex in JSON; the form says which.
+/// a passkey's WebAuthn assertion (tagged 0x03), or a Bitcoin wallet's BIP-322 witness (tagged
+/// 0x04). Hex in JSON; the form says which.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sig {
     Ed25519([u8; 64]),
     Eth([u8; 65]),
     Passkey(crate::webauthn::Assertion),
+    Bitcoin(crate::bip322::Witness),
 }
 
 impl Sig {
@@ -22,6 +24,7 @@ impl Sig {
             Sig::Ed25519(b) => hex::encode(b),
             Sig::Eth(b) => hex::encode(b),
             Sig::Passkey(a) => hex::encode(a.encode()),
+            Sig::Bitcoin(w) => hex::encode(w.encode()),
         }
     }
     pub fn from_hex(s: &str) -> Result<Sig, String> {
@@ -30,7 +33,8 @@ impl Sig {
             64 => Ok(Sig::Ed25519(b.try_into().unwrap())),
             65 => Ok(Sig::Eth(b.try_into().unwrap())),
             _ if b.first() == Some(&3) => Ok(Sig::Passkey(crate::webauthn::Assertion::decode(&b)?)),
-            _ => Err("sig must be Ed25519 (64 bytes), an Ethereum wallet's (65 bytes) or a passkey's".into()),
+            _ if b.first() == Some(&4) => Ok(Sig::Bitcoin(crate::bip322::Witness::decode(&b)?)),
+            _ => Err("sig must be Ed25519 (64 bytes), an Ethereum wallet's (65 bytes), a passkey's or a Bitcoin wallet's".into()),
         }
     }
 }
@@ -46,12 +50,13 @@ impl<'de> Deserialize<'de> for Sig {
     }
 }
 
-/// A public key in the deployment: Ed25519, an Ethereum address (a wallet), or a passkey.
+/// A public key in the deployment: Ed25519, an Ethereum or Bitcoin address (a wallet), or a passkey.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublicKey {
     Ed25519(VerifyingKey),
     Eth([u8; 20]),
     Passkey(crate::webauthn::Passkey),
+    Bitcoin(crate::bip322::Address),
 }
 
 impl PublicKey {
@@ -69,6 +74,11 @@ impl PublicKey {
                     v.extend(part.as_bytes());
                 }
                 v
+            }
+            PublicKey::Bitcoin(a) => {
+                // the address's script, which says its type: bc1q… and bc1p… are different keys
+                let s = a.script();
+                [&[4u8, s.len() as u8][..], &s].concat()
             }
         }
     }
@@ -97,8 +107,9 @@ impl PublicKey {
                 }
                 let rp_id = parts.remove(0);
                 let spec = PasskeySpec { public_key: point, rp_id, origins: parts, credential_id: None };
-                public_key(0, &None, &None, &Some(spec))?
+                public_key(0, KeyRef { passkey: Some(&spec), ..KeyRef::default() })?
             }
+            (Some(4), Some(_)) => PublicKey::Bitcoin(crate::bip322::Address::from_script(&b[2..]).ok_or_else(bad)?),
             _ => return Err(bad()),
         };
         if pk.tagged_bytes() != b {
@@ -115,8 +126,8 @@ impl PublicKey {
         }
     }
 
-    /// The key as JSON, in the deployment file's form: `{"key":hex}`, `{"ethAddress":"0x…"}` or
-    /// `{"passkey":{publicKey,rpId,origins}}`.
+    /// The key as JSON, in the deployment file's form: `{"key":hex}`, `{"ethAddress":"0x…"}`,
+    /// `{"bitcoinAddress":"bc1…"}` or `{"passkey":{publicKey,rpId,origins}}`.
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
@@ -124,13 +135,15 @@ impl PublicKey {
             PublicKey::Eth(a) => json!({ "ethAddress": format!("0x{}", crate::eip712::checksum(a)) }),
             PublicKey::Passkey(p) => json!({ "passkey": {
                 "publicKey": hex::encode(p.key.to_sec1_point(false).as_bytes()), "rpId": p.rp_id, "origins": p.origins } }),
+            PublicKey::Bitcoin(a) => json!({ "bitcoinAddress": a.to_string() }),
         }
     }
 
     /// Parses the JSON form `to_json` writes.
     pub fn from_json(v: &serde_json::Value) -> Result<PublicKey, String> {
         let k: KeySpec = serde_json::from_value(v.clone()).map_err(|e| format!("key: {e}"))?;
-        public_key(0, &k.key, &k.eth_address, &k.passkey).map_err(|e| e.replace("id 0", "key"))
+        public_key(0, KeyRef { key: k.key.as_deref(), eth: k.eth_address.as_deref(), bitcoin: k.bitcoin_address.as_deref(), passkey: k.passkey.as_ref() })
+            .map_err(|e| e.replace("id 0", "key"))
     }
 }
 
@@ -142,6 +155,8 @@ struct KeySpec {
     key: Option<String>,
     #[serde(default, rename = "ethAddress")]
     eth_address: Option<String>,
+    #[serde(default, rename = "bitcoinAddress")]
+    bitcoin_address: Option<String>,
     #[serde(default)]
     passkey: Option<PasskeySpec>,
 }
@@ -154,12 +169,14 @@ pub fn account_id(pk: &PublicKey) -> N {
 }
 
 /// Does `sig` by `pk` sign `msg`? An Ed25519 key accepts only Ed25519 signatures, a wallet
-/// address only EIP-712 wallet signatures, a passkey only WebAuthn assertions.
+/// address only EIP-712 wallet signatures, a passkey only WebAuthn assertions, a Bitcoin address
+/// only BIP-322 signatures by its own key and of its own type.
 pub fn verify_key(pk: &PublicKey, msg: &[N], sig: &Sig) -> bool {
     match (pk, sig) {
         (PublicKey::Ed25519(k), Sig::Ed25519(s)) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(s)).is_ok(),
         (PublicKey::Eth(addr), Sig::Eth(s)) => crate::eip712::recover(msg, s).is_some_and(|a| a == *addr),
         (PublicKey::Passkey(p), Sig::Passkey(a)) => crate::webauthn::verify(p, msg, a),
+        (PublicKey::Bitcoin(a), Sig::Bitcoin(w)) => crate::bip322::verify(a, msg, w),
         _ => false,
     }
 }
@@ -334,6 +351,9 @@ pub struct KeyedAccount {
     /// … or an Ethereum address, for a person who signs with their wallet.
     #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
     pub eth_address: Option<String>,
+    /// … or a Bitcoin address (bc1q… or bc1p…), for a person who signs with their Bitcoin wallet.
+    #[serde(default, rename = "bitcoinAddress", skip_serializing_if = "Option::is_none")]
+    pub bitcoin_address: Option<String>,
     /// … or a passkey (Face ID, fingerprint, PIN on the person's own device).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey: Option<PasskeySpec>,
@@ -349,8 +369,29 @@ pub struct KeyedId {
     pub key: Option<String>,
     #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
     pub eth_address: Option<String>,
+    #[serde(default, rename = "bitcoinAddress", skip_serializing_if = "Option::is_none")]
+    pub bitcoin_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey: Option<PasskeySpec>,
+}
+
+/// The key an entry gives, in whichever of the forms (exactly one is allowed).
+#[derive(Clone, Copy, Default)]
+struct KeyRef<'a> {
+    key: Option<&'a str>,
+    eth: Option<&'a str>,
+    bitcoin: Option<&'a str>,
+    passkey: Option<&'a PasskeySpec>,
+}
+impl KeyedAccount {
+    fn key_ref(&self) -> KeyRef<'_> {
+        KeyRef { key: self.key.as_deref(), eth: self.eth_address.as_deref(), bitcoin: self.bitcoin_address.as_deref(), passkey: self.passkey.as_ref() }
+    }
+}
+impl KeyedId {
+    fn key_ref(&self) -> KeyRef<'_> {
+        KeyRef { key: self.key.as_deref(), eth: self.eth_address.as_deref(), bitcoin: self.bitcoin_address.as_deref(), passkey: self.passkey.as_ref() }
+    }
 }
 
 /// A passkey in the deployment file, as `Zeptoverse.Passkey.create` produces it.
@@ -368,11 +409,12 @@ pub struct PasskeySpec {
     pub credential_id: Option<String>,
 }
 
-fn public_key(id: N, key: &Option<String>, eth: &Option<String>, passkey: &Option<PasskeySpec>) -> Result<PublicKey, String> {
-    match (key, eth, passkey) {
-        (Some(k), None, None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
-        (None, Some(a), None) => Ok(PublicKey::Eth(crate::eip712::parse_address(a.trim())?)),
-        (None, None, Some(p)) => {
+fn public_key(id: N, from: KeyRef) -> Result<PublicKey, String> {
+    match (from.key, from.eth, from.bitcoin, from.passkey) {
+        (Some(k), None, None, None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
+        (None, Some(a), None, None) => Ok(PublicKey::Eth(crate::eip712::parse_address(a.trim())?)),
+        (None, None, Some(a), None) => Ok(PublicKey::Bitcoin(crate::bip322::parse_address(a.trim())?)),
+        (None, None, None, Some(p)) => {
             if p.rp_id.is_empty() || p.origins.is_empty() {
                 return Err(format!("id {id}: a passkey needs its rpId and at least one origin"));
             }
@@ -387,7 +429,7 @@ fn public_key(id: N, key: &Option<String>, eth: &Option<String>, passkey: &Optio
                 origins: p.origins.clone(),
             }))
         }
-        _ => Err(format!("id {id} needs exactly one of key (Ed25519), ethAddress (wallet) or passkey")),
+        _ => Err(format!("id {id} needs exactly one of key (Ed25519), ethAddress or bitcoinAddress (wallets) or passkey")),
     }
 }
 
@@ -455,10 +497,10 @@ impl Deployment {
         let all = self
             .accounts
             .iter()
-            .map(|a| ("account", a.id, &a.key, &a.eth_address, &a.passkey))
-            .chain(self.approvers.iter().map(|a| ("approver", a.id, &a.key, &a.eth_address, &a.passkey)))
-            .chain(std::iter::once(("clock", self.clock.id, &self.clock.key, &self.clock.eth_address, &self.clock.passkey)))
-            .chain(self.advisor.iter().map(|a| ("advisor", a.id, &a.key, &a.eth_address, &a.passkey)));
+            .map(|a| ("account", a.id, a.key_ref()))
+            .chain(self.approvers.iter().map(|a| ("approver", a.id, a.key_ref())))
+            .chain(std::iter::once(("clock", self.clock.id, self.clock.key_ref())))
+            .chain(self.advisor.iter().map(|a| ("advisor", a.id, a.key_ref())));
         if self.advisor.is_some() != (self.max_advice > 0) {
             return Err("an advisor and a positive maxAdvice go together: set both, or neither".into());
         }
@@ -478,8 +520,8 @@ impl Deployment {
                 }
             }
         }
-        for (role, id, k, eth, passkey) in all {
-            let pk = public_key(id, k, eth, passkey)?;
+        for (role, id, key) in all {
+            let pk = public_key(id, key)?;
             // A passkey's identity is its key alone: the same passkey can't hide behind two ids
             // by listing different origins.
             let tagged = pk.identity();
@@ -516,7 +558,7 @@ impl Deployment {
     }
 
     /// BLAKE3 over Lean's `configHash` input plus every (id, public key), truncated to 128 bits.
-    /// Deployments with only Ed25519 keys hash exactly as before (v1); any wallet address switches
+    /// Deployments with only Ed25519 keys hash exactly as before (v1); any other kind of key switches
     /// to v2, where every key is tagged with its type and length, so no two deployments collide.
     pub fn fingerprint(&self) -> Result<N, String> {
         let reg = self.registry()?;

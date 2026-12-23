@@ -40,8 +40,11 @@ blake3 = "1"
 ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize", "fast"] }
 hex = "0.4"
 # Ethereum wallet signatures: secp256k1 ECDSA (recoverable) and Keccak-256, for EIP-712.
-k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+k256 = { version = "0.14", default-features = false, features = ["ecdsa", "schnorr"] }
 sha3 = { version = "0.10", default-features = false }
+# Bitcoin wallet signatures (BIP-322): bech32 addresses and RIPEMD-160 for key hashes.
+bech32 = { version = "0.12", default-features = false, features = ["alloc"] }
+ripemd = { version = "0.2", default-features = false }
 # Passkeys: P-256 ECDSA (WebAuthn / FIDO2), SHA-256 for the challenge and client data, base64url.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 sha2 = { version = "0.10", default-features = false }

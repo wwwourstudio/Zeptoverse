@@ -108,6 +108,19 @@ pub fn typed_data(msg: &[N]) -> Option<Value> {
     }))
 }
 
+/// The same fields as plain text, one per line, for wallets that sign text (`bip322`).
+pub(crate) fn plain(msg: &[N]) -> Option<String> {
+    let t = typed(msg)?;
+    let mut out = format!("Zeptoverse {}", t.primary);
+    for (n, _, v) in &t.fields {
+        out += &match v {
+            V::B16(b) => format!("\n{n}: 0x{}", hex::encode(b)),
+            V::U(x) => format!("\n{n}: {x}"),
+        };
+    }
+    Some(out)
+}
+
 /// The Ethereum address (last 20 bytes of Keccak of the public key) that made `sig` over `msg`.
 /// Rejects high-s signatures (every wallet produces low-s; the other form is a malleated copy) and
 /// any recovery byte other than 0, 1, 27 or 28.
