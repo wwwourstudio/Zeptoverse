@@ -1,0 +1,9 @@
+{
+  "name": "zeptoverse-ml-dsa-vectors",
+  "private": true,
+  "type": "module",
+  "description": "Makes service/tests/mldsa-noble.json with an ML-DSA implementation that isn't ours",
+  "devDependencies": {
+    "@noble/post-quantum": "0.8.1"
+  }
+}

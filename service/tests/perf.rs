@@ -64,3 +64,51 @@ fn engine_scale() {
         println!("accounts {n:>7}, queued {:>7}, recent {:>7}: submit {sub:?}, settle {set:?}", st.queue.len(), st.recent.len());
     }
 }
+
+/// ML-DSA-65 beside Ed25519: signing, checking, a log line's size, and replaying a log of 20,000
+/// events (10,000 signed transfers, each then settled) from genesis on one core.
+#[test]
+#[ignore]
+fn signature_kinds() {
+    use zeptoverse::{crypto::*, journal::Journal, mldsa, wire::event_to_json};
+    for pq in [false, true] {
+        let key = |i: u8| if pq { SecretKey::MlDsa65(mldsa::SecretKey::from_seed(&[i; 32])) } else { SecretKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[i; 32]).into()) };
+        let k = |i: u8| key(i).public().to_json()["key"].clone();
+        let d: Deployment = serde_json::from_value(serde_json::json!({
+            "salt": "1", "accounts": [{ "id": 111, "key": k(3), "balance": "1000000" }, { "id": 222, "key": k(4), "balance": 0 }],
+            "approvers": [{ "id": 1, "key": k(1) }, { "id": 2, "key": k(2) }], "clock": { "id": 9, "key": k(9) },
+            "maxQueued": 3, "windowLen": 500, "freezeLen": 300 })).unwrap();
+        let (c, auth, sk, pk) = (d.config().unwrap(), d.auth().unwrap(), key(3), key(3).public());
+        let n = 10_000u128;
+        let msgs: Vec<_> = (1..=n).map(|i| pay_msg(&c, 111, 222, 1, i)).collect();
+        let t = Instant::now();
+        let sigs: Vec<_> = msgs.iter().map(|m| sk.sign(m)).collect();
+        let sign = t.elapsed() / n as u32;
+        let t = Instant::now();
+        assert!(msgs.iter().zip(&sigs).all(|(m, s)| verify_key(&pk, m, s)));
+        let check = t.elapsed() / n as u32;
+        let dir = std::env::temp_dir().join(format!("zv-perf-{}-{pq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("z.log").to_str().unwrap().to_string();
+        let mut s = d.genesis().unwrap();
+        let mut j = Journal::open(&path, &mut s, &auth).unwrap();
+        for (i, sig) in sigs.into_iter().enumerate() {
+            let pay = Event::Submit { payer: 111, payee: 222, amount: 1, nonce: i as N + 1, sig };
+            if i == 0 { println!("a transfer's JSON: {} bytes", event_to_json(&pay).to_string().len()); }
+            for ev in [pay, Event::Settle { id: i as N }] {
+                assert!(s.apply(&auth, &ev), "{}", s.explain(&auth, &ev));
+                j.append(&ev).unwrap();
+            }
+        }
+        drop(j);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut s2 = d.genesis().unwrap();
+        let t = Instant::now();
+        let j = Journal::open(&path, &mut s2, &auth).unwrap();
+        let replay = t.elapsed();
+        assert_eq!((j.seq, s2.bal.get(222)), (2 * n as u64, n));
+        println!("{}: sign {sign:?}, check {check:?}; log {size} bytes ({} per paid-and-settled transfer); replay of {} events {replay:?}",
+                 if pq { "ML-DSA-65" } else { "Ed25519" }, size / n as u64, 2 * n);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

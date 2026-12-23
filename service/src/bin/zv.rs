@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use zeptoverse::{
-    crypto::{account_id, load_signing_key, sign, Deployment, PublicKey, Sig},
+    crypto::{account_id, load_secret, Deployment, PublicKey, SecretKey, Sig},
     engine::{self, Event, N},
     gpujob::{self, Matrix},
     wire::{approval_json, event_from_json, event_to_json},
@@ -26,7 +26,10 @@ enum Cmd {
     Keygen {
         name: String,
         /// An Ethereum wallet key (secp256k1) instead: prints its address
-        #[arg(long)] wallet: bool,
+        #[arg(long, conflicts_with = "ml_dsa")] wallet: bool,
+        /// A post-quantum key (ML-DSA-65) instead: prints the deployment file's "key" value. The
+        /// key file says what it is, so every other command knows without being told
+        #[arg(long)] ml_dsa: bool,
     },
     /// Print the account id a key opens (derived from the public key)
     AccountId {
@@ -133,16 +136,17 @@ fn deployment(path: &str) -> (Deployment, engine::Config) {
     (d, c)
 }
 
-/// A secret key: Ed25519, or an Ethereum wallet's (signing EIP-712, as the wallet would).
+/// A secret key: a key file's (Ed25519 or ML-DSA-65), or an Ethereum wallet's (signing EIP-712,
+/// as the wallet would).
 enum Signer {
-    Ed(SigningKey),
+    File(SecretKey),
     Eth(k256::ecdsa::SigningKey),
 }
 
 impl Signer {
     fn load(path: &str, wallet: bool) -> Signer {
         if !wallet {
-            return Signer::Ed(load_signing_key(path).unwrap_or_else(|e| die(e)));
+            return Signer::File(load_secret(path).unwrap_or_else(|e| die(e)));
         }
         let s = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
         let b = hex::decode(s.trim()).unwrap_or_else(|e| die(format!("{path}: bad hex: {e}")));
@@ -150,13 +154,13 @@ impl Signer {
     }
     fn public(&self) -> PublicKey {
         match self {
-            Signer::Ed(k) => PublicKey::Ed25519(k.verifying_key()),
+            Signer::File(k) => k.public(),
             Signer::Eth(k) => PublicKey::Eth(zeptoverse::eip712::address_of(k.verifying_key())),
         }
     }
     fn sign(&self, msg: &[N]) -> Sig {
         match self {
-            Signer::Ed(k) => sign(k, msg),
+            Signer::File(k) => k.sign(msg),
             Signer::Eth(k) => Sig::Eth(zeptoverse::eip712::sign(k, msg).unwrap_or_else(|| die("a wallet can't sign this message"))),
         }
     }
@@ -175,11 +179,8 @@ fn signer_for(d: &Deployment, path: &str, wallet: bool, id: N) -> Signer {
     }
 }
 
-fn key_for(d: &Deployment, path: &str, id: N) -> SigningKey {
-    match signer_for(d, path, false, id) {
-        Signer::Ed(k) => k,
-        Signer::Eth(_) => unreachable!(),
-    }
+fn key_for(d: &Deployment, path: &str, id: N) -> Signer {
+    signer_for(d, path, false, id)
 }
 
 fn print_event(e: &Event<Sig>) {
@@ -200,7 +201,7 @@ fn parse_approvals(xs: &[String]) -> Vec<(N, Sig)> {
 
 fn main() {
     match Cli::parse().cmd {
-        Cmd::Keygen { name, wallet } => {
+        Cmd::Keygen { name, wallet, ml_dsa } => {
             let k = SigningKey::from_bytes(&{ use rand::RngCore; let mut b = [0u8; 32]; rand::rngs::OsRng.fill_bytes(&mut b); b });
             // A random 32-byte scalar is a valid secp256k1 key except with negligible probability.
             let eth = wallet.then(|| k256::ecdsa::SigningKey::from_slice(&k.to_bytes()).unwrap_or_else(|_| die("unlucky key; run again")));
@@ -216,9 +217,11 @@ fn main() {
             }
             let mut f = o.open(&path).unwrap_or_else(|e| die(format!("{path}: {e} (not overwriting a key)")));
             use std::io::Write;
-            f.write_all(hex::encode(k.to_bytes()).as_bytes()).and_then(|_| f.sync_all()).unwrap_or_else(|e| die(e));
+            let secret = format!("{}{}", if ml_dsa { zeptoverse::crypto::MLDSA_FILE_TAG } else { "" }, hex::encode(k.to_bytes()));
+            f.write_all(secret.as_bytes()).and_then(|_| f.sync_all()).unwrap_or_else(|e| die(e));
             match eth {
                 Some(e) => println!("0x{}", zeptoverse::eip712::checksum(&zeptoverse::eip712::address_of(e.verifying_key()))),
+                None if ml_dsa => println!("{}", Signer::load(&path, false).public().to_json()["key"]),
                 None => println!("{}", hex::encode(k.verifying_key().to_bytes())),
             }
         }
@@ -233,7 +236,7 @@ fn main() {
                 die(format!("id {approver} is not an approver"));
             }
             let msg = engine::open_msg(&c, id);
-            print_event(&Event::Open { id, key: pk.tagged_bytes(), sig: owner.sign(&msg), approver, approval: sign(&ap, &msg) });
+            print_event(&Event::Open { id, key: pk.tagged_bytes(), sig: owner.sign(&msg), approver, approval: ap.sign(&msg) });
         }
         Cmd::Fingerprint { deployment: p } => {
             let (_, c) = deployment(&p);
@@ -259,13 +262,13 @@ fn main() {
         Cmd::ApproveFreeze { deployment: p, key, approver, account, epoch } => {
             let (d, c) = deployment(&p);
             let k = key_for(&d, &key, approver);
-            let sig = sign(&k, &engine::freeze_msg(&c, account, epoch));
+            let sig = k.sign(&engine::freeze_msg(&c, account, epoch));
             println!("{}", approval_json(approver, &sig));
         }
         Cmd::ApproveRelease { deployment: p, key, approver, account, epoch } => {
             let (d, c) = deployment(&p);
             let k = key_for(&d, &key, approver);
-            let sig = sign(&k, &engine::rel_msg(&c, account, epoch));
+            let sig = k.sign(&engine::rel_msg(&c, account, epoch));
             println!("{}", approval_json(approver, &sig));
         }
         Cmd::Freeze { account, approvals } => {
@@ -286,7 +289,7 @@ fn main() {
             }
             let (d, cfg) = deployment(&p);
             let k = key_for(&d, &key, payer);
-            let sig = sign(&k, &engine::pay_msg(&cfg, payer, payee, amount, nonce));
+            let sig = k.sign(&engine::pay_msg(&cfg, payer, payee, amount, nonce));
             eprintln!("zv: verified {}×{} · {}×{} result (error ≤ 2^-64); payment signed", ma.rows, ma.cols, mb.rows, mb.cols);
             print_event(&Event::Submit { payer, payee, amount, nonce, sig });
         }
@@ -294,7 +297,7 @@ fn main() {
             let (d, c) = deployment(&p);
             let advisor = d.advisor.as_ref().unwrap_or_else(|| die("this deployment has no advisor")).id;
             let k = key_for(&d, &key, advisor);
-            print_event(&Event::Advise { id, extra, sig: sign(&k, &engine::advise_msg(&c, id, extra)) });
+            print_event(&Event::Advise { id, extra, sig: k.sign(&engine::advise_msg(&c, id, extra)) });
         }
         Cmd::CheckBackup { deployment: p, key, id } => {
             let (d, _) = deployment(&p);
@@ -304,7 +307,7 @@ fn main() {
         Cmd::Tick { deployment: p, key, time } => {
             let (d, c) = deployment(&p);
             let k = key_for(&d, &key, d.clock.id);
-            print_event(&Event::Tick { time, sig: sign(&k, &engine::tick_msg(&c, time)) });
+            print_event(&Event::Tick { time, sig: k.sign(&engine::tick_msg(&c, time)) });
         }
     }
 }

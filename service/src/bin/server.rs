@@ -14,7 +14,7 @@ use clap::Parser;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use zeptoverse::{
-    crypto::{Deployment, Ed25519Auth, Sig},
+    crypto::{Deployment, Ed25519Auth, KeyText, NamedKey, Sig},
     engine::{Event, State, N},
     journal::{Checkpoint, Journal},
     wire::event_from_json,
@@ -154,7 +154,7 @@ struct Args {
 
 /// The advisor running inside the server: it must see a transfer before anyone can settle it.
 struct Advisor {
-    key: ed25519_dalek::SigningKey,
+    key: zeptoverse::crypto::SecretKey,
     threshold: f64,
     addr: std::collections::BTreeMap<N, String>,
     /// Each payer's newest settled transfers (kept here, so a busy ledger stays fast and quiet
@@ -224,7 +224,7 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
     } else {
         return Verdict::Fine;
     };
-    let ev = Event::Advise { id, extra, sig: zeptoverse::crypto::sign(&adv.key, &zeptoverse::engine::advise_msg(&state.cfg, id, extra)) };
+    let ev = Event::Advise { id, extra, sig: adv.key.sign(&zeptoverse::engine::advise_msg(&state.cfg, id, extra)) };
     if !state.apply(auth, &ev) {
         eprintln!("zeptoverse: advisor: advice for transfer {id} refused ({})", state.explain(auth, &ev));
         return Verdict::Fine;
@@ -286,6 +286,13 @@ struct Commit {
 
 /// Recent durable log lines kept in memory, so standbys keeping up never read the disk.
 const RECENT_LINES: usize = 16384;
+/// …and at most this many bytes of them: a line with an ML-DSA signature is about 7 KB.
+const RECENT_BYTES: usize = 64 << 20;
+
+/// The largest request body: 64 KB, or, where an approver signs with ML-DSA, room for a freeze
+/// with `MAX_APPROVALS` such signatures (6.6 KB each in hex).
+const MAX_BODY: usize = 64 * 1024;
+const MAX_BODY_PQ: usize = 256 * 1024;
 
 struct CommitState {
     buf: String,
@@ -295,13 +302,14 @@ struct CommitState {
     writing: bool,
     /// The newest durable log lines (seq, line without its newline), oldest first.
     recent: std::collections::VecDeque<(u64, String)>,
+    recent_bytes: usize,
 }
 
 impl Commit {
     fn new(file: std::fs::File, seq: u64, head: String) -> Commit {
         Commit {
             s: Mutex::new(CommitState { buf: String::new(), staged: (seq, head.clone()), durable: (seq, head), writing: false,
-                                        recent: Default::default() }),
+                                        recent: Default::default(), recent_bytes: 0 }),
             cv: Default::default(),
             file: Mutex::new(file),
             durable_tx: tokio::sync::watch::Sender::new(seq),
@@ -343,9 +351,11 @@ impl Commit {
             let n = buf.lines().count() as u64;
             for (i, l) in buf.lines().enumerate() {
                 st.recent.push_back((upto.0 + 1 - n + i as u64, l.to_string()));
+                st.recent_bytes += l.len();
             }
-            while st.recent.len() > RECENT_LINES {
-                st.recent.pop_front();
+            while st.recent.len() > RECENT_LINES || st.recent_bytes > RECENT_BYTES {
+                let Some((_, l)) = st.recent.pop_front() else { break };
+                st.recent_bytes -= l.len();
             }
             self.durable_tx.send_replace(upto.0);
             st.durable = upto;
@@ -688,6 +698,7 @@ fn addr_of(k: &zeptoverse::crypto::PublicKey) -> String {
         PublicKey::Ed25519(v) => hex::encode(v.as_bytes()),
         PublicKey::Eth(a) => format!("0x{}", zeptoverse::eip712::checksum(a)),
         PublicKey::Passkey(p) => hex::encode(p.key.to_sec1_point(false).as_bytes()),
+        PublicKey::MlDsa65(k) => hex::encode(&k[..]),
     }
 }
 
@@ -1418,14 +1429,18 @@ async fn main() {
         let advisor = match &a.advisor_key {
             None => None,
             Some(path) => {
-                let key = zeptoverse::crypto::load_signing_key(path)?;
+                let key = zeptoverse::crypto::load_secret(path)?;
                 let id = d.advisor.as_ref().ok_or("--advisor-key given, but the deployment has no advisor")?.id;
-                if d.registry()?.get(&id) != Some(&zeptoverse::crypto::PublicKey::Ed25519(key.verifying_key())) {
+                if d.registry()?.get(&id) != Some(&key.public()) {
                     return Err(format!("{path} is not the advisor key the deployment lists"));
                 }
                 let mut addr: std::collections::BTreeMap<N, String> = d.accounts.iter().map(|x| {
+                    let k = x.key.as_ref().map(|k| match k {
+                        KeyText::Ed25519(k) => k.clone(),
+                        KeyText::Named(NamedKey::MlDsa65(k)) => k.clone(),
+                    });
                     let p = x.passkey.as_ref().map(|p| p.public_key.clone());
-                    (x.id, x.eth_address.clone().or(x.key.clone()).or(p).unwrap_or_default())
+                    (x.id, x.eth_address.clone().or(k).or(p).unwrap_or_default())
                 }).collect();
                 addr.extend(auth.opened_keys().iter().map(|(id, k)| (*id, addr_of(k))));
                 let threshold = a.advise_at.unwrap_or(zeptoverse::risk::THRESHOLD);
@@ -1476,6 +1491,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let pq_approver = deployment.approvers.iter().any(|x| matches!(x.key, Some(KeyText::Named(_))));
+    let max_body = if pq_approver { MAX_BODY_PQ } else { MAX_BODY };
     eprintln!(
         "zeptoverse: deployment {:032x}, {} events replayed, checkpoint {}, listening on {}",
         node.state.cfg.fingerprint, node.journal.seq, node.journal.checkpoint(), a.listen
@@ -1569,7 +1586,7 @@ async fn main() {
         .route("/v1/accounts/:id", get(get_account))
         .route("/v1/alerts", get(alerts))
         .route("/health", get(health))
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(max_body))
         .layer(cors(&a.cors_origins))
         .with_state(shared);
     let tls = match (&a.tls_cert, &a.tls_key) {

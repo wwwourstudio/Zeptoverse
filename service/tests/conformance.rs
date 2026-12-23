@@ -54,7 +54,7 @@ fn event(v: &Value) -> Event<DemoSig> {
 fn jsig(s: &DemoSig) -> Value {
     json!([s.0.to_string(), s.1.iter().map(|x| x.to_string()).collect::<Vec<_>>()])
 }
-fn jentry(e: &Entry<DemoSig>) -> Value {
+fn jentry<S>(e: &Entry<S>, jsig: &dyn Fn(&S) -> Value) -> Value {
     json!([e.id.to_string(), e.payer.to_string(), e.payee.to_string(), e.amount.to_string(),
            e.nonce.to_string(), jsig(&e.sig), e.submitted_at.to_string(), e.hold.to_string()])
 }
@@ -63,14 +63,17 @@ fn jentry(e: &Entry<DemoSig>) -> Value {
 /// the state's accounts (genesis, then opened); `with_accounts` adds the list itself, for traces
 /// from the Lean model that has opening (older traces have neither).
 fn jstate(s: &State<DemoSig>, with_accounts: bool) -> Value {
+    jstate_with(s, with_accounts, &jsig)
+}
+fn jstate_with<S: Clone + PartialEq + std::fmt::Debug>(s: &State<S>, with_accounts: bool, jsig: &dyn Fn(&S) -> Value) -> Value {
     let acc = &s.accounts;
     let m = |f: &NatMap| acc.iter().map(|k| f.get(*k).to_string()).collect::<Vec<_>>();
     let st = |v: &Vec<N>| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let mut v = json!({
         "now": s.now.to_string(), "nextId": s.next_id.to_string(), "supply": s.supply.to_string(),
         "bal": m(&s.bal), "lastNonce": m(&s.last_nonce), "captures": m(&s.captures),
-        "queue": s.queue.iter().map(jentry).collect::<Vec<_>>(),
-        "settled": s.settled.iter().map(|x| json!([jentry(&x.0), x.1.to_string()])).collect::<Vec<_>>(),
+        "queue": s.queue.iter().map(|e| jentry(e, jsig)).collect::<Vec<_>>(),
+        "settled": s.settled.iter().map(|x| json!([jentry(&x.0, jsig), x.1.to_string()])).collect::<Vec<_>>(),
         "recent": s.recent.iter().map(|r| json!([r.0.to_string(), r.1.to_string(), r.2.to_string()])).collect::<Vec<_>>(),
         "cancelled": s.cancelled.iter().map(|x| x.to_string()).collect::<Vec<_>>(), "frozen": st(&s.frozen),
         "tempFrozen": s.temp_frozen.iter().map(|x| json!([x.0.to_string(), x.1.to_string()])).collect::<Vec<_>>(),
@@ -93,13 +96,8 @@ fn normalize(v: &Value) -> Value {
     }
 }
 
-#[test]
-fn rust_matches_lean_on_every_step() {
-    let path = std::env::var("ZV_VECTORS").unwrap_or_else(|_| "tests/vectors-small.jsonl".into());
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let mut lines = text.lines();
-    let h: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-
+/// The configuration and genesis balances in a trace file's first line.
+fn header(h: &Value) -> (Config, NatMap) {
     let mut cfg = Config {
         salt: n(&h["salt"]),
         accounts: ns(&h["accounts"]),
@@ -124,6 +122,17 @@ fn rust_matches_lean_on_every_step() {
     for (k, b) in cfg.accounts.iter().zip(ns(&h["genesis"]["bal"])) {
         bal.set(*k, b);
     }
+    (cfg, bal)
+}
+
+#[test]
+fn rust_matches_lean_on_every_step() {
+    let path = std::env::var("ZV_VECTORS").unwrap_or_else(|_| "tests/vectors-small.jsonl".into());
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut lines = text.lines();
+    let h: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+
+    let (cfg, bal) = header(&h);
     let g0: State<DemoSig> = State::genesis(cfg, bal).unwrap();
     let with_accounts = h["genesis"].get("accounts").is_some();
     assert_eq!(jstate(&g0, with_accounts), normalize(&h["genesis"]), "genesis differs");
@@ -160,4 +169,80 @@ fn rust_matches_lean_on_every_step() {
     }
     assert!(steps > 0);
     eprintln!("conformance: {storms} storms, {steps} steps, {accepted} accepted ({opened} opens; {invisible} releases of non-accounts, state-checked only) — Rust == Lean at every step");
+}
+
+/* ---------- the same traces, with real signatures ---------- */
+
+/// The Lean model names no key kinds: signing is one abstract check, "did this id sign this
+/// message?" (`Auth`). This stands real ML-DSA-65 keys behind that check. Every signature in a
+/// trace is made for real by the key of the id that signed it, over exactly what it signed (a
+/// genuine approval, a replay, someone else's), and the Rust engine must still reach Lean's state
+/// after every step.
+#[derive(Default)]
+struct PqKeys(std::cell::RefCell<std::collections::BTreeMap<N, (std::rc::Rc<zeptoverse::mldsa::SecretKey>, zeptoverse::crypto::PublicKey)>>);
+
+impl PqKeys {
+    fn key(&self, id: N) -> (std::rc::Rc<zeptoverse::mldsa::SecretKey>, zeptoverse::crypto::PublicKey) {
+        self.0.borrow_mut().entry(id).or_insert_with(|| {
+            let k = zeptoverse::mldsa::SecretKey::from_seed(&blake3::derive_key("zeptoverse test keys", &id.to_be_bytes()));
+            let pk = zeptoverse::crypto::PublicKey::MlDsa65(Box::new(*k.public()));
+            (k.into(), pk)
+        }).clone()
+    }
+    fn sign(&self, s: &DemoSig) -> zeptoverse::crypto::Sig {
+        self.key(s.0).0.sign(&s.1)
+    }
+    fn event(&self, e: &Event<DemoSig>) -> Event<zeptoverse::crypto::Sig> {
+        let ap = |v: &Vec<(N, DemoSig)>| v.iter().map(|(i, s)| (*i, self.sign(s))).collect::<Vec<_>>();
+        match e {
+            Event::Submit { payer, payee, amount, nonce, sig } => Event::Submit { payer: *payer, payee: *payee, amount: *amount, nonce: *nonce, sig: self.sign(sig) },
+            Event::Cancel { id, sig } => Event::Cancel { id: *id, sig: self.sign(sig) },
+            Event::Settle { id } => Event::Settle { id: *id },
+            Event::Freeze { key, approvals } => Event::Freeze { key: *key, approvals: ap(approvals) },
+            Event::Release { key, approvals } => Event::Release { key: *key, approvals: ap(approvals) },
+            Event::Tick { time, sig } => Event::Tick { time: *time, sig: self.sign(sig) },
+            Event::Advise { id, extra, sig } => Event::Advise { id: *id, extra: *extra, sig: self.sign(sig) },
+            Event::Open { id, key, sig, approver, approval } => Event::Open { id: *id, key: key.clone(), sig: self.sign(sig), approver: *approver, approval: self.sign(approval) },
+        }
+    }
+}
+impl Auth for PqKeys {
+    type Sig = zeptoverse::crypto::Sig;
+    fn verify(&self, pk: N, msg: &[N], sig: &Self::Sig) -> bool {
+        zeptoverse::crypto::verify_key(&self.key(pk).1, msg, sig)
+    }
+}
+
+#[test]
+fn ml_dsa_signatures_decide_as_the_model_does() {
+    let text = std::fs::read_to_string("tests/vectors-small.jsonl").unwrap();
+    let mut lines = text.lines();
+    let h: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let (cfg, bal) = header(&h);
+    let keys = PqKeys::default();
+    let demo0: State<DemoSig> = State::genesis(cfg.clone(), bal.clone()).unwrap();
+    let real0: State<zeptoverse::crypto::Sig> = State::genesis(cfg, bal).unwrap();
+    let (mut demo, mut real) = (demo0.clone(), real0.clone());
+    let (mut steps, mut accepted) = (0u64, 0u64);
+    for l in lines {
+        let v: Value = serde_json::from_str(l).unwrap();
+        if v.get("storm").is_some() {
+            (demo, real) = (demo0.clone(), real0.clone());
+            continue;
+        }
+        let ev = event(&v["event"]);
+        let ok = demo.apply(&DemoAuth, &ev);
+        assert_eq!(real.apply(&keys, &keys.event(&ev)), ok, "step {steps}: ML-DSA keys and the model disagree on {ev:?}");
+        // The model's state itself, as Lean exported it (the signatures inside it aside).
+        assert_eq!(jstate(&demo, true), normalize(&v["state"]));
+        assert_eq!(jstate_unsigned(&real), jstate_unsigned(&demo), "step {steps}");
+        accepted += ok as u64;
+        steps += 1;
+    }
+    assert!(accepted > 100 && steps > accepted);
+    eprintln!("ML-DSA keys: {steps} steps, {accepted} accepted, the same decisions and states as Lean");
+}
+
+fn jstate_unsigned<S: Clone + PartialEq + std::fmt::Debug>(s: &State<S>) -> Value {
+    jstate_with(s, true, &|_| json!("signature"))
 }

@@ -15,6 +15,7 @@ pub mod alerts;
 pub mod logship;
 #[cfg(feature = "client")]
 pub mod pqtls;
+pub mod mldsa;
 pub mod risk;
 pub mod webauthn;
 pub mod wire;

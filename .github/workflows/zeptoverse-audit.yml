@@ -174,5 +174,10 @@ jobs:
           (cd sdk/test/eth && npm ci --no-audit --no-fund)
           node sdk/test/eth/make-vectors.mjs /tmp/eth.json
           cmp /tmp/eth.json service/tests/eth-vectors.json
+      - name: ML-DSA vectors from noble-post-quantum are current (deterministic signatures)
+        run: |
+          (cd sdk/test/pq && npm ci --ignore-scripts --no-audit --no-fund)
+          node sdk/test/pq/vectors.mjs /tmp/mldsa.json
+          cmp /tmp/mldsa.json service/tests/mldsa-noble.json
       - name: Browser SDK in headless Chrome against a live ledger on another origin (real CORS, real keys)
         run: ./sdk/test/e2e.sh
