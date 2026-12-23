@@ -26,7 +26,8 @@ def xorshiftStar (s : UInt64) : UInt64 :=
   s ^^^ (s >>> 27)
 
 /-- The one question Zeptoverse asks a signature scheme: does this signature verify for this key
-and this exact message? Unforgeability (Ed25519 / ML-DSA in deployment) is the one assumption. -/
+and this exact message? Unforgeability (Ed25519, passkeys, Ethereum and Bitcoin
+wallets; ML-DSA planned) is the one assumption. -/
 structure AuthScheme (Sig : Type) where
   verify : Nat → List Nat → Sig → Bool
 
@@ -1453,7 +1454,8 @@ theorem proof_entries_are_bytes (proof : List Nat) (h : proofBytesOK proof = tru
 abbrev Sig := Nat × List Nat
 
 /-- Demo scheme: a signature is (signer, message). Secret = public, so anyone can sign as anyone
-here; in deployment this is Ed25519 / ML-DSA. -/
+here; in deployment this is Ed25519, a passkey, or an Ethereum
+or Bitcoin wallet (ML-DSA planned). -/
 def demoAuth : AuthScheme Sig := ⟨fun pk m s => decide (s = (pk, m))⟩
 
 def alice : Nat := 111
