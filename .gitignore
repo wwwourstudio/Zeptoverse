@@ -11,3 +11,5 @@ checkout/contracts/node_modules/
 vectors.jsonl
 zeptoverse.log
 sdk/test/btc/node_modules/
+snap/node_modules/
+snap/dist/

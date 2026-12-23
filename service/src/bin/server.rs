@@ -67,6 +67,8 @@ struct Args {
     checkpoints: Vec<Checkpoint>,
     /// Web origin allowed to call this server from a browser (repeatable), e.g.
     /// https://gathered.ai.studio. Without it, browsers on other sites are refused (no CORS).
+    /// `null` lets the MetaMask Snap read (snap/): Snaps run without an origin, as does any
+    /// sandboxed page, so it opens the public reads to every site.
     #[arg(long = "cors-origin")]
     cors_origins: Vec<String>,
     /// The risk advisor's secret key (the deployment's `advisor`). With it, the server scores every
@@ -161,6 +163,9 @@ struct Advisor {
     /// payers keep their history).
     history: zeptoverse::risk::History,
     alerts: tokio::sync::broadcast::Sender<String>,
+    /// The newest `hold` alert for each payee since this server started, oldest first, for a reader
+    /// that can't stay connected (GET /v1/alerts?recent=1). At most RECENT_HOLDS payees.
+    held_payees: Mutex<std::collections::VecDeque<Value>>,
     /// One bounded queue and one thread per destination (the command, each URL, ntfy, Pushover):
     /// a slow or dead destination delays only itself, and a flood of alerts can't start a flood
     /// of processes or connections. Past the bound, that destination's alerts are dropped and counted.
@@ -174,6 +179,8 @@ struct Advisor {
 
 /// Largest number of approvals one event may carry (approver sets are small).
 const MAX_APPROVALS: usize = 32;
+/// Most payees in the list of recently held transfers.
+const RECENT_HOLDS: usize = 1000;
 /// Most live alert streams at once.
 const MAX_ALERT_STREAMS: usize = 1024;
 
@@ -243,6 +250,7 @@ fn assess(state: &mut State<Sig>, auth: &Ed25519Auth, adv: &Advisor, id: N) -> V
     // No score in the alert: the stream is public, and scores would teach a thief the boundary.
     let mut alert = json!({
         "type": kind, "id": s(id), "payer": s(e.payer), "payee": s(e.payee), "amount": s(e.amount),
+        "payeeAddress": adv.addr.get(&e.payee).cloned().unwrap_or_default(),
         "heldUntil": s(held), "settlesAt": s(settles), "cancelBy": s(cancel_by),
         "ticksLeft": s(cancel_by.saturating_sub(state.now)), "now": s(state.now), "message": message,
     });
@@ -259,6 +267,15 @@ fn raise(adv: &Advisor, alert: &Value) {
     // Priority comes from the advisor's verdict: a held transfer is urgent, a heads-up is normal.
     // No score ever leaves the server.
     let held = alert["type"] == "hold";
+    // Only real holds: a new-payee notice says nothing about the payee.
+    if held {
+        let mut h = adv.held_payees.lock().unwrap_or_else(|_| fatal("held payees"));
+        h.retain(|a| a["payee"] != alert["payee"]);
+        if h.len() >= RECENT_HOLDS {
+            h.pop_front();
+        }
+        h.push_back(alert.clone());
+    }
     let behind = adv.sinks.raise(zeptoverse::alerts::Alert {
         urgent: held,
         title: (if held { "DON'T TRUST: transfer held" } else { "Zeptoverse: new payee" }).into(),
@@ -768,10 +785,20 @@ async fn get_account(AxState(node): AxState<Shared>, Path(id): Path<String>) -> 
 }
 
 /// Server-sent events: one JSON alert per held transfer, as it happens. `?account=ID` filters to
-/// one payer. Apps and the SDK's alarm subscribe here.
+/// one payer. Apps and the SDK's alarm subscribe here. With `?recent=1` it answers at once instead,
+/// in plain JSON: the newest hold for each payee since the server started, newest first.
 async fn alerts(AxState(node): AxState<Shared>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     use axum::response::sse::{Event as Sse, KeepAlive};
     use tokio_stream::StreamExt;
+    if q.get("recent").is_some_and(|v| v == "1") {
+        return match &lock(&node).advisor {
+            Some(a) => {
+                let h = a.held_payees.lock().unwrap_or_else(|_| fatal("held payees"));
+                Json(json!({ "holds": h.iter().rev().collect::<Vec<_>>() })).into_response()
+            }
+            None => err(StatusCode::NOT_FOUND, "this server runs no advisor"),
+        };
+    }
     let rx = match &lock(&node).advisor {
         Some(a) if a.alerts.receiver_count() >= MAX_ALERT_STREAMS => return err(StatusCode::SERVICE_UNAVAILABLE, "too many alert streams"),
         Some(a) => a.alerts.subscribe(),
@@ -1284,7 +1311,7 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .iter()
         .map(|o| {
             let o = o.trim_end_matches('/');
-            if o == "*" || !(o.starts_with("https://") || zeptoverse::crypto::is_local_http_origin(o)) {
+            if o == "*" || !(o == "null" || o.starts_with("https://") || zeptoverse::crypto::is_local_http_origin(o)) {
                 eprintln!("zeptoverse: --cors-origin must be an exact https:// origin (or localhost for testing), got {o}");
                 std::process::exit(1);
             }
@@ -1444,7 +1471,7 @@ async fn main() {
                     return Err(format!("--notice-hold must be between 1 and the deployment's maxAdvice ({max})"));
                 }
                 Some(Advisor { key, threshold, addr, history, alerts: tokio::sync::broadcast::channel(256).0, sinks,
-                               dropped: Default::default(), notice_hold, tick_secs: a.tick_unit.map(TickUnit::seconds) })
+                               held_payees: Default::default(), dropped: Default::default(), notice_hold, tick_secs: a.tick_unit.map(TickUnit::seconds) })
             }
         };
         let standby = match &a.follow {

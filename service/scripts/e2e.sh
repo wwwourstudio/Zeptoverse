@@ -236,6 +236,13 @@ sleep 0.5
 [ "$(grep -c '"type":"hold"' alerts.jsonl 2>/dev/null)" = "2" ] && ok "the alert command got both alerts" || bad "alert command: $(cat alerts.jsonl 2>/dev/null)"
 grep -q "DON'T TRUST" alerts.jsonl && grep -q "never held any money" alerts.jsonl && ok "…saying DON'T TRUST, and why" || bad "alert text"
 wait $SSE 2>/dev/null; [ "$(grep -c '^event: alert' sse.txt)" = "2" ] && ok "GET /v1/alerts streamed both, live" || bad "SSE: $(head -c 300 sse.txt)"
+curl -sS --max-time 5 "$URL/v1/alerts?recent=1" > recent.json
+python3 - "$T2" <<'P' && ok "GET /v1/alerts?recent=1 lists the newest hold per payee, with its address, why, and no score" || bad "recent holds: $(head -c 600 recent.json)"
+import json, sys
+h = json.load(open('recent.json'))['holds']; a = [x for x in json.load(open('adv.json'))['accounts'] if str(x['id']) == h[0]['payee']][0]
+assert len(h) == 1 and h[0]['id'] == sys.argv[1] and h[0]['type'] == 'hold' and h[0]['payeeAddress'] == (a.get('key') or a.get('ethAddress')) and h[0]['reasons'], h
+assert 'score' not in json.dumps(h).lower()
+P
 expect "the owner cancels the second one too" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $T2)"
 expect "Dave pays a little to someone new" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 777 --amount 500 --nonce 12)"
 N3=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); sleep 0.5

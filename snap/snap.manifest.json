@@ -1,0 +1,28 @@
+{
+  "version": "0.1.0",
+  "description": "Warns you when a payment goes to an address your Zeptoverse ledger has held a transfer to.",
+  "proposedName": "Zeptoverse Warnings",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wwwourstudio/Zeptoverse.git"
+  },
+  "source": {
+    "shasum": "l4tvihudCrW/51EMDlzXuUhOzNag/lkbLrc5gPWMnT8=",
+    "location": {
+      "npm": {
+        "filePath": "dist/bundle.js",
+        "iconPath": "images/icon.svg",
+        "packageName": "zeptoverse-snap",
+        "registry": "https://registry.npmjs.org/"
+      }
+    }
+  },
+  "initialPermissions": {
+    "endowment:network-access": {},
+    "endowment:page-home": {},
+    "endowment:transaction-insight": {},
+    "snap_manageState": {}
+  },
+  "platformVersion": "13.0.1",
+  "manifestVersion": "0.1"
+}
