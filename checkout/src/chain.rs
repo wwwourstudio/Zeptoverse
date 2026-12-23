@@ -360,8 +360,7 @@ impl ChainEscrow {
     /// Moves the buyer's money into escrow, using the signature their wallet made over the terms.
     /// On `Unavailable`, ask `payment` whether it arrived before trying again.
     pub fn authorize(&mut self, info: &PaymentInfo, amount: u64, buyer_sig: &[u8]) -> Result<PaymentId, EscrowError> {
-        let id = self.contracts.payment_id(self.chain_id, info);
-        self.known.insert(id, info.clone());
+        let id = self.remember(info);
         let mut words = info_words(info);
         words.extend([word(amount), word_addr(self.contracts.collector), word(15 * 32), word(buyer_sig.len() as u64)]);
         let mut data = call_data(&format!("authorize({INFO},uint256,address,bytes)"), &words);
@@ -380,6 +379,12 @@ impl ChainEscrow {
 }
 
 impl Escrow for ChainEscrow {
+    fn remember(&mut self, info: &PaymentInfo) -> PaymentId {
+        let id = self.contracts.payment_id(self.chain_id, info);
+        self.known.insert(id, info.clone());
+        id
+    }
+
     fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError> {
         let Some(info) = self.known.get(&id) else { return Ok(None) };
         let out = self.rpc.read(self.contracts.escrow, &call_data("paymentState(bytes32)", &[id])).map_err(|_| EscrowError::Unavailable)?;

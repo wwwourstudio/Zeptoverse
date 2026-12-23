@@ -75,7 +75,7 @@ fn run() -> Result<(), String> {
     let salt = keccak(&[&operator.to_bytes()[..], &std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos().to_be_bytes()].concat());
     let mut svc = Service::new(Config::default_for(address_of(&operator), FEES, token, 100 * CENT, salt));
     svc.add_buyer(payer, Passkey { key: *pass.verifying_key(), rp_id: rp.into(), origins: vec![origin.into()] }, None).map_err(|e| format!("{e:?}"))?;
-    svc.add_merchant(SHOP, 0);
+    svc.add_merchant(SHOP, 0).map_err(|e| format!("{e:?}"))?;
     let before = (esc.rpc.balance(token, SHOP)?, esc.rpc.balance(token, FEES)?);
 
     let buy = |svc: &mut Service, esc: &mut ChainEscrow| -> Result<(u64, PaymentId), String> {

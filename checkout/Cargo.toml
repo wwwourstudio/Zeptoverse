@@ -9,16 +9,17 @@ publish = false
 
 [features]
 # The adapter for Coinbase's escrow contract over JSON-RPC (local chain and Base Sepolia only).
-chain = ["dep:k256", "dep:sha3", "dep:ureq", "dep:serde_json"]
+chain = ["dep:k256", "dep:sha3", "dep:ureq"]
 
 [dependencies]
 # The engine's crypto only: passkey (WebAuthn) checks and the message format. No server.
 zeptoverse = { path = "../service", default-features = false }
 blake3 = "1"
-hex = "0.4"
+hex = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 sha3 = { version = "0.10", default-features = false, optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 ureq = { version = "3", optional = true }
 
 [dev-dependencies]

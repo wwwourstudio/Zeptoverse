@@ -33,8 +33,8 @@ struct World {
 fn world() -> World {
     let mut svc = Service::new(Config::default_for(OPERATOR, FEES, Addr::test(3), 100, [7; 32]));
     svc.add_buyer(BUYER, passkey(1), Some(passkey(2))).unwrap();
-    svc.add_merchant(SHOP, 0);
-    svc.add_merchant(OTHER_SHOP, 0);
+    svc.add_merchant(SHOP, 0).unwrap();
+    svc.add_merchant(OTHER_SHOP, 0).unwrap();
     let mut esc = ModelEscrow::new();
     esc.mint(BUYER, 1_000_000);
     World { svc, esc }
@@ -141,7 +141,7 @@ fn spending_past_the_daily_limit_is_held() {
 #[test]
 fn a_shop_with_a_refund_deposit_is_instant_even_on_a_first_order() {
     let mut w = world();
-    w.svc.add_merchant(OTHER_SHOP, 20_000);
+    w.svc.add_merchant(OTHER_SHOP, 20_000).unwrap();
     let o = buy(&mut w, OTHER_SHOP, 15_000, 0);
     assert_eq!(w.svc.order(o).unwrap().status, Status::Released);
     // An order bigger than the deposit gets no badge treatment.
@@ -265,7 +265,7 @@ fn a_large_first_order_gets_the_longer_hold() {
 #[test]
 fn one_deposit_does_not_back_unlimited_orders() {
     let mut w = world();
-    w.svc.add_merchant(OTHER_SHOP, 20_000);
+    w.svc.add_merchant(OTHER_SHOP, 20_000).unwrap();
     let a = buy(&mut w, OTHER_SHOP, 15_000, 0);
     assert_eq!(w.svc.order(a).unwrap().status, Status::Released);
     let b = buy(&mut w, OTHER_SHOP, 15_000, HOUR);
@@ -304,6 +304,9 @@ impl Flaky {
     }
 }
 impl Escrow for Flaky {
+    fn remember(&mut self, info: &PaymentInfo) -> PaymentId {
+        self.esc.remember(info)
+    }
     fn payment(&self, id: PaymentId) -> Result<Option<PaymentState>, EscrowError> {
         if self.reads { Err(EscrowError::Unavailable) } else { self.esc.payment(id) }
     }
@@ -375,7 +378,7 @@ fn an_unreachable_escrow_changes_nothing() {
 #[test]
 fn an_instant_payment_interrupted_by_an_outage_finishes_on_the_next_tick() {
     let mut w = world();
-    w.svc.add_merchant(OTHER_SHOP, 20_000);
+    w.svc.add_merchant(OTHER_SHOP, 20_000).unwrap();
     let info = w.svc.quote(BUYER, OTHER_SHOP, 5_000, 0).unwrap();
     let pid = w.esc.pay(BUYER, &info, 5_000).unwrap();
     let mut f = Flaky { esc: w.esc, before: true, after: false, reads: false };

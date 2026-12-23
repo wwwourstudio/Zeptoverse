@@ -51,7 +51,7 @@ fn world() -> World {
     let mut svc = Service::new(Config::default_for(address_of(&operator), FEES, token, DOLLAR, [9; 32]));
     let pk = Passkey { key: *passkey_key().verifying_key(), rp_id: "pay.example".into(), origins: vec!["https://pay.example".into()] };
     svc.add_buyer(address_of(&buyer), pk, None).unwrap();
-    svc.add_merchant(SHOP, 0);
+    svc.add_merchant(SHOP, 0).unwrap();
     World { esc, svc, token, buyer, _node: node }
 }
 
@@ -201,6 +201,88 @@ fn a_payment_confirmed_late_is_paid_once_and_recorded_right() {
     w.svc.tick(&mut w.esc, now);
     assert_eq!(w.svc.order(o).unwrap().status, Status::Released);
     assert_eq!((w.bal(SHOP), w.bal(FEES)), (49_800_000, 200_000), "paid exactly once");
+}
+
+/// The other process in the test below: buys from the shop until someone kills it.
+#[test]
+#[ignore = "started by killed_mid_payment_on_the_real_contract"]
+fn shopper_until_killed() {
+    let Ok(v) = std::env::var("CHECKOUT_SHOPPER") else { return };
+    let v: Vec<&str> = v.split(' ').collect();
+    let at = |s: &str| Addr(hex::decode(&s[2..]).unwrap().try_into().unwrap());
+    let (url, log, contracts) = (v[0], v[1], Contracts { escrow: at(v[2]), collector: at(v[3]) });
+    let mut esc = ChainEscrow::connect(url, key(11), contracts).unwrap();
+    let mut svc = Service::reopen(log, &mut esc).unwrap();
+    loop {
+        let now = esc.rpc.now().unwrap();
+        svc.tick(&mut esc, now);
+        assert_eq!(svc.storage_error(), None);
+        let i = svc.quote(address_of(&key(12)), SHOP, DOLLAR, now).unwrap();
+        let sig = sign_digest(&key(12), &contracts.buyer_digest(&esc.rpc, LOCAL, &i).unwrap());
+        let id = esc.authorize(&i, DOLLAR, &sig).unwrap();
+        let o = svc.open(&mut esc, id, now).unwrap();
+        if o.is_multiple_of(2) {
+            let m = svc.order(o).unwrap().cancel_message();
+            let _ = svc.cancel(&mut esc, o, Canceller::Buyer, &sign(&m), now);
+        }
+    }
+}
+
+/// `kill -9` in the middle of payments, 20 times, on the real contract. Afterwards every payment
+/// the escrow took is an order, ended once, and every cent is with the shop, the fees or the buyer.
+#[test]
+fn killed_mid_payment_on_the_real_contract() {
+    let mut w = world();
+    let path = std::env::temp_dir().join(format!("checkout-{}-kill.log", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let log = path.to_str().unwrap();
+    let mut cfg = Config::default_for(w.esc.wallet.address, FEES, w.token, DOLLAR, [8; 32]);
+    cfg.daily_limit = 1_000_000 * DOLLAR;
+    // Holds of a few seconds, so cancels, holds ending and instant payments all mix.
+    (cfg.first_order_hold, cfg.large_hold) = (3, 1);
+    let mut svc = Service::create(log, cfg).unwrap();
+    let pk = Passkey { key: *passkey_key().verifying_key(), rp_id: "pay.example".into(), origins: vec!["https://pay.example".into()] };
+    svc.add_buyer(w.buyer_addr(), pk, None).unwrap();
+    svc.add_merchant(SHOP, 0).unwrap();
+    drop(svc);
+    let c = w.esc.contracts;
+    let args = format!("{} {log} {} {}", w._node.1, c.escrow, c.collector);
+    for i in 0..20u64 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "shopper_until_killed"])
+            .env("CHECKOUT_SHOPPER", &args)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250 + i * 37));
+        assert!(child.try_wait().unwrap().is_none(), "the shopper stopped by itself on run {i}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let mut svc = Service::reopen(log, &mut w.esc).unwrap();
+    // Holds that ended while it was dead get up to an hour more, so go past that.
+    for _ in 0..3 {
+        let now = w.now();
+        svc.tick(&mut w.esc, now);
+        w.go_to(w.now() + 7_200);
+    }
+    let (mut paid, mut back) = (0, 0);
+    for o in svc.orders() {
+        match o.status {
+            Status::Released => paid += 1,
+            Status::Cancelled(CancelReason::Buyer) => back += 1,
+            s => panic!("order {} is still {s:?}", o.id),
+        }
+    }
+    assert_eq!(verify_receipts(svc.receipts()), Ok(()));
+    let ends = svc.receipts().iter().filter(|r| r.event.contains("released to") || r.event.contains("refunded")).count() as u64;
+    assert_eq!(ends, paid + back, "each order ends once");
+    assert_eq!((w.bal(SHOP), w.bal(FEES)), (paid * 996_000, paid * 4_000), "each release paid the shop once");
+    assert_eq!(w.bal(w.buyer_addr()), 10_000 * DOLLAR - paid * DOLLAR, "every other dollar is back");
+    let late = svc.receipts().iter().filter(|r| r.event.contains("confirmed late")).count();
+    println!("killed 20 times: {paid} paid, {back} refunded, {late} found already paid, 0 lost");
+    assert!(paid > 10 && back > 0, "{paid} paid, {back} refunded");
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
