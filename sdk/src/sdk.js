@@ -111,6 +111,84 @@ export class Wallet {
   toString() { return `[Zeptoverse Wallet ${this.address}]`; }
 }
 
+/* ---------- Bitcoin wallets (Unisat, Xverse, Leather) ---------- */
+
+/** Each wallet's own interface: how to list its addresses, and how to ask for a BIP-322 signature
+ *  (never the old signmessage format, which some of them use unless told otherwise). */
+const BITCOIN_WALLETS = {
+  unisat: {
+    find: () => globalThis.unisat,
+    addresses: async (w) => (await w.requestAccounts()).slice(0, 1),
+    sign: (w, address, text) => w.signMessage(text, 'bip322-simple'),
+  },
+  xverse: {
+    find: () => globalThis.XverseProviders?.BitcoinProvider,
+    addresses: async (w) => (await rpc(w, 'getAccounts', { purposes: ['payment', 'ordinals'], message: 'Choose the address you sign with' })).map((a) => a.address),
+    sign: async (w, address, text) => (await rpc(w, 'signMessage', { address, message: text, protocol: 'BIP322' })).signature,
+  },
+  leather: {
+    find: () => globalThis.LeatherProvider,
+    addresses: async (w) => (await rpc(w, 'getAddresses')).addresses.filter((a) => a.symbol === 'BTC').map((a) => a.address),
+    sign: async (w, address, text) => (await rpc(w, 'signMessage', { message: text, type: 'bip322', paymentType: bitcoinType(address) })).signature,
+  },
+};
+
+/** Xverse and Leather answer JSON-RPC: a result, or an error returned or thrown. */
+async function rpc(provider, method, params) {
+  const r = await provider.request(method, params);
+  if (r?.error) throw r;
+  return r.result;
+}
+const bitcoinType = (address) => (/^bc1p/i.test(address) ? 'p2tr' : 'p2wpkh');
+function bitcoinError(e) {
+  const { code, message } = e?.error ?? e ?? {};
+  return new ZvError(code === 4001 || code === -32000 ? 'the request was refused in the wallet' : `Bitcoin wallet error: ${message ?? e}`);
+}
+
+/**
+ * A person's Bitcoin wallet as a signer. The private key never enters the page: the wallet shows
+ * the transfer as text, one field per line, and the person approves or refuses it there (BIP-322).
+ *   const w = await Zeptoverse.BitcoinWallet.connect();                    // the one installed
+ *   const w = await Zeptoverse.BitcoinWallet.connect({ wallet: 'leather', type: 'p2tr' });
+ *   await zv.pay({ key: w, payer: 555, payee: 222, amount: 500 });
+ */
+export class BitcoinWallet {
+  /** Installed wallets this SDK can use: some of 'unisat', 'xverse', 'leather'. */
+  static available() { return Object.keys(BITCOIN_WALLETS).filter((n) => BITCOIN_WALLETS[n].find()); }
+
+  /** `type`: 'p2wpkh' (bc1q…) or 'p2tr' (bc1p…); by default the first address the wallet lists that
+   *  one key signs for. Unisat shares one address: the one selected in it. */
+  static async connect({ wallet, type } = {}) {
+    const found = BitcoinWallet.available();
+    if (wallet ? !found.includes(wallet) : !found.length) throw new ZvError(wallet ? `${wallet} was not found` : 'no Bitcoin wallet found (Unisat, Xverse or Leather)');
+    if (!wallet && found.length > 1) throw new ZvError(`several Bitcoin wallets are installed (${found.join(', ')}): pass the one to use as wallet`);
+    const name = wallet ?? found[0], w = BITCOIN_WALLETS[name], provider = w.find();
+    let list;
+    try { list = await w.addresses(provider); } catch (e) { throw bitcoinError(e); }
+    const address = list.find((a) => (type ? bitcoinType(a) === type : true) && /^bc1[pq]/i.test(a));
+    if (!address) throw new ZvError(`${name} shared no ${type === 'p2tr' ? 'bc1p…' : type ? 'bc1q…' : 'bc1q… or bc1p…'} address (mainnet; old-style addresses can't sign)`);
+    return BitcoinWallet.#make(name, address, (text) => w.sign(provider, address, text));
+  }
+
+  /** A wallet made of a raw 32-byte key, for tests and tools. For people, connect() a wallet. */
+  static async fromKey(secretHex, type = 'p2tr') {
+    const core = await loadCore();
+    const { address } = coreCall(core, 'zv_bitcoin_key', { secret: secretHex, type });
+    return BitcoinWallet.#make('raw key', address, async (text) => coreCall(core, 'zv_bitcoin_key', { secret: secretHex, type, message: text }).signature);
+  }
+
+  static #make(wallet, address, sign) {
+    const w = new BitcoinWallet();
+    w.wallet = wallet;
+    w.address = address;
+    Object.defineProperty(w, 'sign', { value: sign, enumerable: false });
+    return w;
+  }
+
+  toJSON() { return { bitcoinWallet: this.address }; }
+  toString() { return `[Zeptoverse Bitcoin wallet ${this.address}]`; }
+}
+
 /* ---------- passkeys (Face ID, fingerprint, PIN) ---------- */
 
 const b64u = {
@@ -174,14 +252,15 @@ export class Passkey {
 async function keySpec(key, origins) {
   if (key instanceof Key) return { key: await key.publicKey() };
   if (key instanceof Wallet) return { ethAddress: key.address };
+  if (key instanceof BitcoinWallet) return { bitcoinAddress: key.address };
   if (key instanceof Passkey) {
     if (!key.publicKey) throw new ZvError('this passkey has no public key here: use the Passkey from create(), or Passkey.from({..., publicKey, origins})');
     const o = origins ?? key.origins ?? (globalThis.location ? [globalThis.location.origin] : null);
     if (!o?.length) throw new ZvError('a passkey account needs its origins (the sites it signs from)');
     return { passkey: { publicKey: key.publicKey, rpId: key.rpId, origins: o } };
   }
-  if (key && typeof key === 'object' && (key.key || key.ethAddress || key.passkey)) return key;
-  throw new ZvError('key must be a Zeptoverse.Key, Wallet, Passkey or a key spec');
+  if (key && typeof key === 'object' && (key.key || key.ethAddress || key.bitcoinAddress || key.passkey)) return key;
+  throw new ZvError('key must be a Zeptoverse.Key, Wallet, BitcoinWallet, Passkey or a key spec');
 }
 
 /** The account id a key gets when it opens an account (derived from the key; same as the server). */
@@ -409,7 +488,7 @@ export class Client {
   /** Step 3: send it. Returns {applied, account, …} or {applied: false, reason}. */
   open(event) { return this.post(event); }
 
-  /** Signs with a seed Key, a Wallet or a Passkey. Nothing is returned unless the signature is
+  /** Signs with a seed Key, a Wallet, a BitcoinWallet or a Passkey. Nothing is returned unless the signature is
    *  provably from `signer` for this exact request. A signer not in the deployment file is
    *  tried as an opened account: its key must derive exactly that id. */
   async #sign(key, signer, request) {
@@ -442,7 +521,14 @@ export class Client {
       return coreCall(this.core, 'zv_attach', { signer, request, passkey: {
         authenticatorData: b64u.enc(r.authenticatorData), clientDataJSON: b64u.enc(r.clientDataJSON), signature: b64u.enc(r.signature) } });
     }
-    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key, Wallet or Passkey');
+    if (key instanceof BitcoinWallet) {
+      const { text, address } = coreCall(this.core, 'zv_bitcoin_text', { signer, request });
+      if (address !== key.address.toLowerCase()) throw new ZvError(`id ${signer} signs with Bitcoin address ${address}, but the connected one is ${key.address}`);
+      let bitcoin;
+      try { bitcoin = String(await key.sign(text)); } catch (e) { throw e instanceof ZvError ? e : bitcoinError(e); }
+      return coreCall(this.core, 'zv_attach', { signer, request, bitcoin });
+    }
+    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key, Wallet, BitcoinWallet or Passkey');
     const { typedData, address } = coreCall(this.core, 'zv_typed_data', { signer, request });
     if (address.toLowerCase() !== key.address.toLowerCase()) {
       throw new ZvError(`id ${signer} signs with wallet ${address}, but the connected wallet is ${key.address}`);
@@ -629,4 +715,4 @@ export const version = ZV_VERSION;
 export const coreSha256 = ZV_WASM_SHA256;
 export const verify = { log: verifyLog, event: verifyEvent };
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, verify, verifyLog, verifyEvent, Key, Wallet, Passkey, Client, ZvError, gpu, version, coreSha256 });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, verify, verifyLog, verifyEvent, Key, Wallet, BitcoinWallet, Passkey, Client, ZvError, gpu, version, coreSha256 });
