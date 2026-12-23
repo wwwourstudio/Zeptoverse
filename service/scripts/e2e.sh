@@ -501,6 +501,37 @@ if kill -0 $P2 2>/dev/null; then kill $P2; wait $P2 2>/dev/null; bad "a log with
 "$SRV" --deployment mldsa.json --log x.log --listen "127.0.0.1:$PORT" --advisor-key advisor.key >/dev/null 2>adv.err & P2=$!; sleep 0.5
 if kill -0 $P2 2>/dev/null; then kill $P2; wait $P2 2>/dev/null; bad "the wrong advisor key started"; else ok "an Ed25519 key isn't this deployment's ML-DSA advisor key"; fi
 
+echo "— pqSignaturesOnly: ML-DSA keys or nothing"
+only() { python3 - "$1" "$2" <<'P'
+import json, sys
+d = json.load(open('mldsa.json')); d['pqSignaturesOnly'] = True
+if sys.argv[2] != 'olga': d['accounts'] = d['accounts'][:2]
+json.dump(d, open(sys.argv[1], 'w'))
+P
+}
+only only-bad.json olga; only only.json none
+if "$SRV" --deployment only-bad.json --log only-bad.log --listen "127.0.0.1:$PORT" >/dev/null 2>srv.err; then bad "started with an Ed25519 account"; else
+  grep -q "pqSignaturesOnly is on, but the account 333" srv.err && ok "an Ed25519 key in the deployment stops the server: $(tail -1 srv.err | cut -c1-110)" || bad "wrong reason: $(cat srv.err)"; fi
+"$SRV" --deployment only.json --log only.log --listen "127.0.0.1:$PORT" --advisor-key qadv.key >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
+QO() { local c=$1; shift; "$ZV" "$c" --deployment only.json "$@"; }
+expect "an ML-DSA payment is accepted" 200 "$(QO pay --key qa.key --payer 111 --payee 222 --amount 9 --nonce 1)"
+expect "an account can't open with an Ed25519 key, though an approver co-signed" 422 "$(QO open --key third.key --approver-key q1.key --approver 1)"
+grep -q "only post-quantum" body.json && ok "…saying why" || bad "wrong reason: $(cat body.json)"
+expect "nor with a wallet" 422 "$(QO open --key wal.key --wallet --approver-key q1.key --approver 1)"
+expect "nor with an ML-DSA key co-signed by an Ed25519 one" 422 "$(python3 -c "import json,sys; a,b=map(json.loads,sys.argv[1:]); a['approval']=b['sig']; print(json.dumps(a))" "$(QO open --key qnew.key --approver-key q1.key --approver 1)" "$(QO open --key third.key --approver-key q1.key --approver 1)")"
+expect "an ML-DSA key opens one" 200 "$(QO open --key qnew.key --approver-key q1.key --approver 1)"
+O1=$(QO approve-freeze --key q1.key --approver 1 --account 222 --epoch 0); O2=$(QO approve-freeze --key q2.key --approver 2 --account 222 --epoch 0)
+OED=$(python3 -c "import json,sys; f,p=map(json.loads,sys.argv[1:]); f['sig']=p['sig']; print(json.dumps(f))" "$O2" "$(QO open --key third.key --approver-key q1.key --approver 1)")
+expect "two good approvals with an Ed25519 signature beside them: refused whole" 422 "$($ZV freeze --account 222 --approval "$O1" --approval "$O2" --approval "$OED")"
+expect "…the two alone freeze" 200 "$($ZV freeze --account 222 --approval "$O1" --approval "$O2")"
+expect "a payment signed for the same deployment without the setting is refused (it's in the fingerprint)" 422 "$(QZ pay --key qa.key --payer 111 --payee 222 --amount 9 --nonce 2)"
+state; cp state.json before.json; stop
+"$SRV" --deployment only.json --log only.log --listen "127.0.0.1:$PORT" --advisor-key qadv.key --full-replay >/dev/null 2>srv.err & SPID=$!
+for _ in $(seq 50); do curl -s "$URL/health" 2>/dev/null | grep -qv '"snapshotCheck":"checking"' && break; sleep 0.1; done
+same && ok "restart lands on the same state" || bad "state differs after replay"
+stop
+
 echo "— standby replica: copies the leader's log over post-quantum HTTPS, re-checking everything"
 LP=$((PORT+20)); SP=$((PORT+21)); S3=$((PORT+22)); FKP=$((PORT+23)); CLP=$((PORT+24))
 LURL="https://localhost:$LP"; SURL="http://127.0.0.1:$SP"

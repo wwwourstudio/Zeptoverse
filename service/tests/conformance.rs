@@ -1,11 +1,12 @@
-//! Replays traces exported by the Lean model (`lean/Conformance.lean`) and requires the Rust
+//! Replays traces exported by the Lean model (`Conformance.lean`) and requires the Rust
 //! engine to reach the identical state after every single step.
 //!
-//! Generate:  cd lean && lake env lean --run Conformance.lean 300 200 ../vectors.jsonl
-//! Run:       ZV_VECTORS=../vectors.jsonl cargo test --release --test conformance
+//! Generate:  lake env lean --run Conformance.lean 300 200 vectors.jsonl
+//!            lake env lean --run Conformance.lean 300 200 vectors-pq.jsonl pq     (`pqOnly` on)
+//! Run:       cd service && ZV_VECTORS=../vectors.jsonl ZV_VECTORS_PQ=../vectors-pq.jsonl cargo test --release --test conformance
 
 use serde_json::{json, Value};
-use zeptoverse::engine::*;
+use zeptoverse::{crypto::{PublicKey, SecretKey, Sig}, engine::*};
 
 fn n(v: &Value) -> N {
     match v {
@@ -112,6 +113,8 @@ fn header(h: &Value) -> (Config, NatMap) {
         max_accounts: h.get("maxAccounts").map_or(0, n),
         // Traces from before groups have none: one group for everyone, same hash as before.
         groups: h.get("groups").map_or(vec![], |g| g.as_array().unwrap().iter().map(|x| (n(&x[0]), n(&x[1]))).collect()),
+        // Traces from before `pqOnly` have none: off, same hash as before.
+        pq_only: h.get("pqOnly").is_some_and(|b| b.as_bool().unwrap()),
         fingerprint: 0,
     };
     cfg.validate().unwrap();
@@ -127,17 +130,27 @@ fn header(h: &Value) -> (Config, NatMap) {
 
 #[test]
 fn rust_matches_lean_on_every_step() {
-    let path = std::env::var("ZV_VECTORS").unwrap_or_else(|_| "tests/vectors-small.jsonl".into());
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    replay(&std::env::var("ZV_VECTORS").unwrap_or_else(|_| "tests/vectors-small.jsonl".into()), false);
+}
+
+/// The same storms where `pqOnly` is on and Mallory, approver 3 and key 444 hold classical keys.
+#[test]
+fn rust_matches_lean_with_post_quantum_signatures_only() {
+    replay(&std::env::var("ZV_VECTORS_PQ").unwrap_or_else(|_| "tests/vectors-pq-small.jsonl".into()), true);
+}
+
+fn replay(path: &str, pq_only: bool) {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut lines = text.lines();
     let h: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
 
     let (cfg, bal) = header(&h);
+    assert_eq!(cfg.pq_only, pq_only, "{path} is the other kind of trace");
     let g0: State<DemoSig> = State::genesis(cfg, bal).unwrap();
     let with_accounts = h["genesis"].get("accounts").is_some();
     assert_eq!(jstate(&g0, with_accounts), normalize(&h["genesis"]), "genesis differs");
 
-    let (mut s, mut steps, mut storms, mut accepted, mut opened, mut invisible) = (g0.clone(), 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut s, mut steps, mut storms, mut accepted, mut opened, mut invisible, mut blocked) = (g0.clone(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for (i, l) in lines.enumerate() {
         let v: Value = serde_json::from_str(l).unwrap();
         if v.get("storm").is_some() {
@@ -148,6 +161,13 @@ fn rust_matches_lean_on_every_step() {
         let before = s.clone();
         let ev = event(&v["event"]);
         let ok = s.apply(&DemoAuth, &ev);
+        if pq_only && !ev.signatures().iter().all(|s| DemoAuth.pq(s)) {
+            assert!(!ok, "line {}: a classical signature was applied", i + 2);
+            // Without the setting this one would have gone through.
+            let mut off = before.clone();
+            off.cfg.pq_only = false;
+            blocked += off.apply(&DemoAuth, &ev) as u64;
+        }
         let want = normalize(&v["state"]);
         let got = jstate(&s, with_accounts);
         if got != want {
@@ -167,32 +187,38 @@ fn rust_matches_lean_on_every_step() {
         opened += (ok && matches!(ev, Event::Open { .. })) as u64;
         steps += 1;
     }
-    assert!(steps > 0);
-    eprintln!("conformance: {storms} storms, {steps} steps, {accepted} accepted ({opened} opens; {invisible} releases of non-accounts, state-checked only) — Rust == Lean at every step");
+    assert!(steps > 0 && (blocked > 0) == pq_only);
+    eprintln!("conformance: {storms} storms, {steps} steps, {accepted} accepted ({opened} opens; {invisible} releases of non-accounts, state-checked only; {blocked} refused only for a classical signature) — Rust == Lean at every step");
 }
 
 /* ---------- the same traces, with real signatures ---------- */
 
-/// The Lean model names no key kinds: signing is one abstract check, "did this id sign this
-/// message?" (`Auth`). This stands real ML-DSA-65 keys behind that check. Every signature in a
-/// trace is made for real by the key of the id that signed it, over exactly what it signed (a
-/// genuine approval, a replay, someone else's), and the Rust engine must still reach Lean's state
-/// after every step.
+/// The Lean model names no key types: signing is one abstract check, "did this id sign this
+/// message?", and one question, "is that signature post-quantum?" (`Auth`). This stands real keys
+/// behind both: ML-DSA-65, or Ed25519 for the ids the trace calls classical where `pqOnly` is on.
+/// Every signature in a trace is made for real by the key of the id that signed it, over exactly
+/// what it signed (a genuine approval, a replay, someone else's), and the Rust engine must still
+/// reach Lean's state after every step.
 #[derive(Default)]
-struct PqKeys(std::cell::RefCell<std::collections::BTreeMap<N, (std::rc::Rc<zeptoverse::mldsa::SecretKey>, zeptoverse::crypto::PublicKey)>>);
+struct RealKeys {
+    classical: Vec<N>,
+    keys: std::cell::RefCell<std::collections::BTreeMap<N, (std::rc::Rc<SecretKey>, PublicKey)>>,
+}
 
-impl PqKeys {
-    fn key(&self, id: N) -> (std::rc::Rc<zeptoverse::mldsa::SecretKey>, zeptoverse::crypto::PublicKey) {
-        self.0.borrow_mut().entry(id).or_insert_with(|| {
-            let k = zeptoverse::mldsa::SecretKey::from_seed(&blake3::derive_key("zeptoverse test keys", &id.to_be_bytes()));
-            let pk = zeptoverse::crypto::PublicKey::MlDsa65(Box::new(*k.public()));
+impl RealKeys {
+    fn key(&self, id: N) -> (std::rc::Rc<SecretKey>, PublicKey) {
+        self.keys.borrow_mut().entry(id).or_insert_with(|| {
+            let seed = blake3::derive_key("zeptoverse test keys", &id.to_be_bytes());
+            let k = if self.classical.contains(&id) { SecretKey::Ed25519(Box::new(ed25519_dalek::SigningKey::from_bytes(&seed))) }
+                    else { SecretKey::MlDsa65(zeptoverse::mldsa::SecretKey::from_seed(&seed)) };
+            let pk = k.public();
             (k.into(), pk)
         }).clone()
     }
-    fn sign(&self, s: &DemoSig) -> zeptoverse::crypto::Sig {
+    fn sign(&self, s: &DemoSig) -> Sig {
         self.key(s.0).0.sign(&s.1)
     }
-    fn event(&self, e: &Event<DemoSig>) -> Event<zeptoverse::crypto::Sig> {
+    fn event(&self, e: &Event<DemoSig>) -> Event<Sig> {
         let ap = |v: &Vec<(N, DemoSig)>| v.iter().map(|(i, s)| (*i, self.sign(s))).collect::<Vec<_>>();
         match e {
             Event::Submit { payer, payee, amount, nonce, sig } => Event::Submit { payer: *payer, payee: *payee, amount: *amount, nonce: *nonce, sig: self.sign(sig) },
@@ -206,22 +232,35 @@ impl PqKeys {
         }
     }
 }
-impl Auth for PqKeys {
-    type Sig = zeptoverse::crypto::Sig;
+impl Auth for RealKeys {
+    type Sig = Sig;
     fn verify(&self, pk: N, msg: &[N], sig: &Self::Sig) -> bool {
         zeptoverse::crypto::verify_key(&self.key(pk).1, msg, sig)
+    }
+    fn pq(&self, sig: &Sig) -> bool {
+        sig.is_post_quantum()
     }
 }
 
 #[test]
 fn ml_dsa_signatures_decide_as_the_model_does() {
-    let text = std::fs::read_to_string("tests/vectors-small.jsonl").unwrap();
+    real_keys("tests/vectors-small.jsonl");
+}
+
+#[test]
+fn mixed_real_keys_decide_as_the_model_does_where_only_ml_dsa_counts() {
+    real_keys("tests/vectors-pq-small.jsonl");
+}
+
+fn real_keys(path: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
     let mut lines = text.lines();
     let h: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     let (cfg, bal) = header(&h);
-    let keys = PqKeys::default();
+    let classical = if cfg.pq_only { ns(&h["classical"]) } else { vec![] };
+    let keys = RealKeys { classical, ..Default::default() };
     let demo0: State<DemoSig> = State::genesis(cfg.clone(), bal.clone()).unwrap();
-    let real0: State<zeptoverse::crypto::Sig> = State::genesis(cfg, bal).unwrap();
+    let real0: State<Sig> = State::genesis(cfg, bal).unwrap();
     let (mut demo, mut real) = (demo0.clone(), real0.clone());
     let (mut steps, mut accepted) = (0u64, 0u64);
     for l in lines {
@@ -232,7 +271,7 @@ fn ml_dsa_signatures_decide_as_the_model_does() {
         }
         let ev = event(&v["event"]);
         let ok = demo.apply(&DemoAuth, &ev);
-        assert_eq!(real.apply(&keys, &keys.event(&ev)), ok, "step {steps}: ML-DSA keys and the model disagree on {ev:?}");
+        assert_eq!(real.apply(&keys, &keys.event(&ev)), ok, "step {steps}: real keys and the model disagree on {ev:?}");
         // The model's state itself, as Lean exported it (the signatures inside it aside).
         assert_eq!(jstate(&demo, true), normalize(&v["state"]));
         assert_eq!(jstate_unsigned(&real), jstate_unsigned(&demo), "step {steps}");
@@ -240,7 +279,7 @@ fn ml_dsa_signatures_decide_as_the_model_does() {
         steps += 1;
     }
     assert!(accepted > 100 && steps > accepted);
-    eprintln!("ML-DSA keys: {steps} steps, {accepted} accepted, the same decisions and states as Lean");
+    eprintln!("{path}, real keys: {steps} steps, {accepted} accepted, the same decisions and states as Lean");
 }
 
 fn jstate_unsigned<S: Clone + PartialEq + std::fmt::Debug>(s: &State<S>) -> Value {

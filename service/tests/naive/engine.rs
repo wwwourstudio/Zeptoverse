@@ -20,6 +20,8 @@ pub type N = u128;
 pub trait Auth {
     type Sig: Clone + PartialEq + std::fmt::Debug;
     fn verify(&self, pk: N, msg: &[N], sig: &Self::Sig) -> bool;
+    /// Was this signature made with a post-quantum key? Asked only where `Config.pq_only` is on.
+    fn pq(&self, sig: &Self::Sig) -> bool;
 }
 
 /* ---------- Velocity holds ---------- */
@@ -56,6 +58,7 @@ pub struct Config {
     pub max_accounts: N,
     /// Lean's `groups`: (account, group), first match wins; unlisted keys are group 0.
     pub groups: Vec<(N, N)>,
+    pub pq_only: bool,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -374,6 +377,18 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     /// `step`, in place. Returns `true` iff the event was accepted (Lean's `step` returned a
     /// different state); a rejected event leaves the state exactly as it was.
     pub fn apply<A: Auth<Sig = S>>(&mut self, a: &A, ev: &Event<S>) -> bool {
+        if self.cfg.pq_only {
+            let classical = |s: &S| !a.pq(s);
+            let refused = match ev {
+                Event::Submit { sig, .. } | Event::Cancel { sig, .. } | Event::Tick { sig, .. } | Event::Advise { sig, .. } => classical(sig),
+                Event::Freeze { approvals, .. } | Event::Release { approvals, .. } => approvals.iter().any(|x| classical(&x.1)),
+                Event::Open { sig, approval, .. } => classical(sig) || classical(approval),
+                Event::Settle { .. } => false,
+            };
+            if refused {
+                return false;
+            }
+        }
         match ev {
             Event::Submit { payer, payee, amount, nonce, sig } => {
                 let (payer, payee, amount, nonce) = (*payer, *payee, *amount, *nonce);
@@ -556,5 +571,9 @@ impl Auth for DemoAuth {
     type Sig = DemoSig;
     fn verify(&self, pk: N, msg: &[N], sig: &DemoSig) -> bool {
         sig.0 == pk && sig.1 == msg
+    }
+    /// The Lean demo's classical keys: Mallory, approver 3 and key 444.
+    fn pq(&self, sig: &DemoSig) -> bool {
+        ![666, 3, 444].contains(&sig.0)
     }
 }

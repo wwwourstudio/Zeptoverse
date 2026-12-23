@@ -221,7 +221,7 @@ fn replay_and_snapshot_bring_back_opened_keys() {
 fn opening_resets_a_stray_balance() {
     use zeptoverse::engine::{open_msg, total, Config, DemoAuth, Event, NatMap, State};
     let c = Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                     window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 5, groups: vec![], fingerprint: 7 };
+                     window_len: 500, freeze_len: 300, advisor_key: 0, max_advice: 0, max_accounts: 5, groups: vec![], pq_only: false, fingerprint: 7 };
     // 1 and 2 hold 100 each; 5 is not an account but has 1,000 lying around.
     let mut st: State<(u128, Vec<u128>)> =
         State::genesis(c.clone(), NatMap([(1u128, 100u128), (2, 100), (5, 1000)].into_iter().collect())).unwrap();

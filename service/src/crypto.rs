@@ -63,6 +63,14 @@ pub enum PublicKey {
     MlDsa65(Box<[u8; PUBLIC_KEY_LEN]>),
 }
 
+impl Sig {
+    /// Only an ML-DSA key verifies an ML-DSA signature (`verify_key`), so the kind of a signature
+    /// that verifies is the kind of its key.
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Sig::MlDsa65(_))
+    }
+}
+
 impl PublicKey {
     /// Type and length tagged encoding (the v2 fingerprint's, and what an account id derives from).
     pub fn tagged_bytes(&self) -> Vec<u8> {
@@ -254,6 +262,9 @@ impl Auth for KeyAuth {
             None => self.opened().keys.get(&pk).is_some_and(|k| verify_key(k, msg, sig)),
         }
     }
+    fn pq(&self, sig: &Sig) -> bool {
+        sig.is_post_quantum()
+    }
 }
 
 impl KeyAuth {
@@ -304,6 +315,9 @@ impl<A: Auth<Sig = Sig>> Auth for WithOpen<'_, A> {
             Some((id, k)) if *id == pk => verify_key(k, msg, sig),
             _ => self.inner.verify(pk, msg, sig),
         }
+    }
+    fn pq(&self, sig: &Sig) -> bool {
+        self.inner.pq(sig)
     }
 }
 
@@ -467,6 +481,10 @@ pub struct Deployment {
     /// group for everyone, the hold and fingerprint from before groups existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Vec<Id>>,
+    /// On: only ML-DSA keys may open accounts, pay, approve, act as the clock or advise. Every key
+    /// listed here must then be one, and an account can only be opened with one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_signatures_only: bool,
 }
 
 fn is_zero(n: &N) -> bool {
@@ -515,6 +533,9 @@ impl Deployment {
         }
         for (role, id, k, eth, passkey) in all {
             let pk = public_key(id, k, eth, passkey)?;
+            if self.pq_signatures_only && !matches!(pk, PublicKey::MlDsa65(_)) {
+                return Err(format!("pqSignaturesOnly is on, but the {role} {id} has a classical key: every key must be {{\"mlDsa65\": …}}"));
+            }
             // A passkey's identity is its key alone: the same passkey can't hide behind two ids
             // by listing different origins.
             let tagged = pk.identity();
@@ -546,6 +567,7 @@ impl Deployment {
                 v.sort_unstable();
                 v
             },
+            pq_only: self.pq_signatures_only,
             fingerprint: 0,
         }
     }

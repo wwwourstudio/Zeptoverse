@@ -456,6 +456,9 @@ impl zeptoverse::engine::Auth for Pre<'_> {
         }
         self.inner.verify(pk, msg, sig)
     }
+    fn pq(&self, sig: &Sig) -> bool {
+        self.inner.pq(sig)
+    }
 }
 
 #[derive(Clone)]

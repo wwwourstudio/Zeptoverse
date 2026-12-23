@@ -11,3 +11,4 @@ checkout/contracts/node_modules/
 vectors.jsonl
 zeptoverse.log
 sdk/test/pq/node_modules/
+vectors-pq.jsonl
