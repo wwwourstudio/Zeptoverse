@@ -127,6 +127,14 @@ pub(crate) struct Log {
     head: String,
 }
 
+/// Frees the log at once. Closing the file isn't enough: a child process starting at that moment
+/// holds a copy of it, and the lock, until it runs its program.
+impl Drop for Log {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl Log {
     pub(crate) fn create(path: &str, config: &Config) -> Result<Log, String> {
         let at = |e: std::io::Error| format!("{path}: {e}");

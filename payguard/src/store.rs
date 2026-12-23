@@ -373,6 +373,14 @@ pub struct Store {
     alerts: Option<std::sync::Arc<zeptoverse::alerts::Alerts>>,
 }
 
+/// Frees the log at once. Closing the file isn't enough: a child process starting at that moment
+/// holds a copy of it, and the lock, until it runs its program.
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl Store {
     /// Starts a new log. Refuses if the file exists.
     pub fn create(path: &str, approvers: Vec<Passkey>, hold_ticks: u64) -> Result<Store, String> {
