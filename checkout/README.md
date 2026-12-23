@@ -48,6 +48,23 @@ from it. (`Service::new` keeps everything in memory, for tests and demos.)
   the log about every 5 minutes.
 - If the disk fails, the service stops acting until it's reopened. Watch `storage_error()`.
 
+## Alerts and a standby
+
+- **Phone alerts.** `svc.set_alerts(Arc::new(Alerts::start("checkout", &cfg)?))`, with the same
+  destinations as the Zeptoverse server: ntfy, Pushover, your own webhook or a command. Each
+  destination has its own thread and queue. An urgent alert goes out for every held order ("DON'T
+  TRUST YET", with the amount, the shop, when the hold ends and why, and a reminder to cancel it
+  with the passkey if it wasn't you), and for money that left the escrow without an order. Only
+  steps already on disk raise alerts, never `reopen`; an order paid at once raises none.
+  `https://` only, and with `pq_only` nothing goes over anything but X25519MLKEM768.
+- **A standby copy.** On the leader, serve the log read-only with
+  `zv-logship --log orders.log --token token.txt --tls-cert … --tls-key … --pq-only`. On the
+  standby, `checkout::store::standby(path, "https://leader:8443", token, true, ca)` gives a copy
+  whose `step` fetches new lines and re-checks each one exactly as `reopen` does (the hash chain,
+  the rules, every passkey signature) before writing and flushing it. A line that doesn't verify
+  stops the copying for good and is never written. To take over, stop the old leader, then call
+  `Service::reopen(&standby.promote(), &mut escrow)`.
+
 ## Run it
 
 ```bash
@@ -89,6 +106,15 @@ released, and checks the balances. Its header says what it needs.
   871 were released and 532 refunded, and after each the money was where Lean says. 7,069 forged or
   unfunded payments that Lean refused were tried anyway and refused too. CI exports the traces from
   Lean on every push. Eight things broken on purpose were all caught.
+- `tests/net.rs`: 4 tests over post-quantum HTTPS.
+  - A standby copies, survives its own restart and promotes into a working service with every order
+    and receipt.
+  - A forged step (right hashes, another key's signature on a cancel) stops it before it's written;
+    a wrong token is refused.
+  - `kill -9` of the standby mid-copy, 3 times, plus a torn half-line: it recovers to a byte-for-byte
+    copy.
+  - Held orders raise urgent alerts to the post-quantum receiver, never a classical-only one, and an
+    order paid at once raises none.
 - `tests/attacks.rs`: 20,000 rounds over 14 strategies (`CHECKOUT_ATTACKS` sets the count). After
   each one, every cent is accounted for and nothing has reached the attacker.
 - Ten checks broken on purpose (passkeys, fee cap, who may capture, quoted terms, hold end, both
@@ -123,10 +149,11 @@ USDC. All four transactions succeeded and used about 0.0000032 test ETH in fees.
 - If the service comes back less than an hour before an escrow expires, there is no room for extra
   time: the shop is paid at once. After it expires, the buyer is refunded. Extra time only covers this
   service being stopped, not the network or the buyer's phone being down.
-- The log is one file on one machine: losing the disk loses it, and buyers then take their money back
-  after 8 days. Someone who can edit the file can cut off its end or change what no passkey signs, such
+- The standby is copied, not synchronous: a step the leader took in its last moments may not have
+  reached the standby. Failover is by hand (stop the leader, then promote). With no standby, losing
+  the disk loses the log, and buyers then take their money back after 8 days. Someone who can edit the file can cut off its end or change what no passkey signs, such
   as deposits; `log_head()`, kept elsewhere, shows if the end was cut off. `kill -9` was tested, a power
   cut wasn't. The settings are fixed when the log is created.
-- No phone alerts, shop plugin, subscriptions or AI agent
-  budgets yet.
+- No shop plugin, subscriptions or AI agent budgets yet. Alerts reach a phone through ntfy or
+  Pushover, not an app of its own.
 - Not audited. Don't use it with real money.

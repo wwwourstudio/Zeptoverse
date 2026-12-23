@@ -510,6 +510,9 @@ zeptoverse --advisor-key advisor.key --alert-ntfy https://ntfy.sh/your-long-rand
   the receiver supports it, and with `--pq-only` an alert is never sent over anything else.
 - Logs name only the host, never the path, because an ntfy topic or a webhook path is a secret.
 - No score is ever sent: a thief who could read scores would learn where the line is.
+- The same code (`zeptoverse::alerts`, behind the crate's `client` feature) sends checkout's and
+  payguard's alerts. `zeptoverse::logship` and the `zv-logship` binary give their logs a standby
+  copy over the same post-quantum HTTPS: see their READMEs.
 
 - The model is a 10 → 64 → 32 → 1 neural net: about 3 µs a call, 27 µs with its features, on the CPU (no GPU).
 - Features (`risk::FEATURES`): an unfamiliar payee (trust is earned over 3 payments and 500 ticks,

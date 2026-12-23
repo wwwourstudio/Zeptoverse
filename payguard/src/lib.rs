@@ -59,31 +59,32 @@ pub struct SupplierRecord {
     pub account: BankAccount,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Supplier {
     name: String,
     account: BankAccount,
     confirmed: Option<N>,
     looks_like: Option<u64>,
+    #[serde(with = "opt_key")]
     key: Option<VerifyingKey>,
     change_seq: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancelReason {
     NoAnswer,
     Refused,
     FlaggedAccount,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Released,
     Held { deadline: u64 },
     Cancelled(CancelReason),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HoldReason {
     /// The account isn't the supplier's confirmed account: new supplier or changed details.
     AccountNotConfirmed,
@@ -93,7 +94,7 @@ pub enum HoldReason {
     SharedAccount(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payment {
     pub id: u64,
     pub supplier: u64,
@@ -151,7 +152,7 @@ pub enum Error {
 }
 
 /// One entry in the receipt log: a hash chain, so removing, reordering or editing an entry is found.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub seq: u64,
     pub prev: String,
@@ -180,6 +181,66 @@ pub fn verify_receipts(r: &[Receipt]) -> Result<(), usize> {
         prev = x.hash.clone();
     }
     Ok(())
+}
+
+/// An Ed25519 key in a snapshot: hex, or null.
+mod opt_key {
+    use ed25519_dalek::VerifyingKey;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(k: &Option<VerifyingKey>, s: S) -> Result<S::Ok, S::Error> {
+        match k {
+            Some(k) => s.serialize_some(&hex::encode(k.to_bytes())),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<VerifyingKey>, D::Error> {
+        let h: Option<String> = Option::deserialize(d)?;
+        h.map(|h| {
+            let b: [u8; 32] = hex::decode(&h).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| serde::de::Error::custom("bad key"))?;
+            VerifyingKey::from_bytes(&b).map_err(serde::de::Error::custom)
+        }).transpose()
+    }
+}
+
+/// Everything a guard holds, for a snapshot.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GuardState {
+    approvers: Vec<store::PasskeySpec>,
+    admin_seq: u64,
+    hold_ticks: u64,
+    suppliers: BTreeMap<u64, Supplier>,
+    payments: Vec<Payment>,
+    flagged: BTreeSet<N>,
+    receipts: Vec<Receipt>,
+}
+
+impl Guard {
+    pub(crate) fn to_state(&self) -> GuardState {
+        GuardState {
+            approvers: self.approvers.iter().map(store::PasskeySpec::from).collect(),
+            admin_seq: self.admin_seq,
+            hold_ticks: self.hold_ticks,
+            suppliers: self.suppliers.clone(),
+            payments: self.payments.clone(),
+            flagged: self.flagged.clone(),
+            receipts: self.receipts.clone(),
+        }
+    }
+
+    /// A guard from a snapshot, after checking what can be checked without the log: at least one
+    /// approver, every passkey readable, payments numbered in order, and an unbroken receipt chain.
+    pub(crate) fn from_state(s: GuardState) -> Result<Guard, String> {
+        let approvers = s.approvers.iter().map(|p| p.passkey()).collect::<Result<Vec<_>, _>>()?;
+        if approvers.is_empty() {
+            return Err("no approvers".into());
+        }
+        if s.payments.iter().enumerate().any(|(i, p)| p.id != i as u64 || !s.suppliers.contains_key(&p.supplier)) {
+            return Err("payments out of order or for unknown suppliers".into());
+        }
+        verify_receipts(&s.receipts).map_err(|i| format!("receipt {i} breaks the receipt chain"))?;
+        Ok(Guard { approvers, admin_seq: s.admin_seq, hold_ticks: s.hold_ticks, suppliers: s.suppliers, payments: s.payments,
+                   flagged: s.flagged, receipts: s.receipts })
+    }
 }
 
 fn fp_hex(f: N) -> String {
