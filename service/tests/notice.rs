@@ -118,6 +118,9 @@ fn a_payment_to_a_new_payee_is_held_until_its_warning_can_be_acted_on() {
     assert_eq!(al["ticksLeft"], "50", "{al}");
     let msg = al["message"].as_str().unwrap();
     assert!(msg.contains("50 ticks left to cancel"), "{msg}");
+    // It isn't on the list of held payees: anyone could smear an address by paying it once.
+    let mut r = ureq::get(format!("{}/v1/alerts?recent=1", s.url)).call().unwrap();
+    assert_eq!(r.body_mut().read_to_string().unwrap(), r#"{"holds":[]}"#);
     // And cancelling works.
     let (st, v) = post(&s, &Event::Cancel { id, sig: sign(&key(1), &cancel_msg(&cfg, id)) });
     assert_eq!(st, 200, "{v}");

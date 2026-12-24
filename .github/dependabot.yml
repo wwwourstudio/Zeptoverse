@@ -26,6 +26,12 @@ updates:
   - package-ecosystem: npm
     directory: /sdk/test/pq
     schedule: { interval: monthly }
+  - package-ecosystem: npm
+    directory: /sdk/test/btc
+    schedule: { interval: monthly }
+  - package-ecosystem: npm
+    directory: /snap
+    schedule: { interval: monthly }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

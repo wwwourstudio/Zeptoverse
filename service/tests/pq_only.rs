@@ -26,11 +26,12 @@ fn deployment(v: Value) -> Deployment {
     serde_json::from_value(v).unwrap()
 }
 
-/// Every classical key there is: Ed25519, a wallet and a passkey.
+/// Every classical key there is: Ed25519, an Ethereum and a Bitcoin wallet, and a passkey.
 fn classical() -> Vec<PublicKey> {
     let g = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
     vec![ed(77).public(),
          PublicKey::from_json(&json!({ "ethAddress": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf" })).unwrap(),
+         PublicKey::from_json(&json!({ "bitcoinAddress": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" })).unwrap(),
          PublicKey::from_json(&json!({ "passkey": { "publicKey": g, "rpId": "localhost", "origins": ["http://localhost"] } })).unwrap()]
 }
 

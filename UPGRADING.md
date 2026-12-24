@@ -11,7 +11,8 @@ used to refuse. Every upgrade goes through the same gates.
 | Lean | `lean-toolchain` | a deliberate edit; one version at a time |
 | Rust | `rust-toolchain.toml` (1.97.0) | a deliberate edit |
 | Rust crates | `service/Cargo.lock`, `sdk/wasm/Cargo.lock`, `--locked` in CI | Dependabot pull requests (weekly) |
-| Test tools (ethers, noble-post-quantum) | `sdk/test/eth/package-lock.json`, `sdk/test/pq/package-lock.json` | Dependabot (monthly) |
+| Test tools (ethers, bip322-js, noble-post-quantum) | `sdk/test/eth/package-lock.json`, `sdk/test/btc/package-lock.json`, `sdk/test/pq/package-lock.json` | Dependabot (monthly) |
+| MetaMask Snap | `snap/package-lock.json` | Dependabot (monthly) |
 | CI actions | version tags | Dependabot (monthly) |
 
 ## The gates (all in CI)
@@ -22,10 +23,12 @@ used to refuse. Every upgrade goes through the same gates.
 3. **Reference engine**: the indexed engine equals the plain-scan reference on 240,000 random
    steps, with extreme windows and sums past u128.
 4. **Crypto known answers** (`tests/kat.rs`, `tests/eth.rs`): RFC 8032 Ed25519 vectors; Ed25519 and
-   P-256 vectors made by OpenSSL; secp256k1 vectors made by ethers.js; NIST's
-   ACVP vectors for ML-DSA-65 and more made by noble-post-quantum; malleated and degenerate
+   P-256 vectors made by OpenSSL; secp256k1 vectors made by ethers.js; the BIP-322 spec's own vectors
+   and ones made by bip322-js; NIST's ACVP vectors for ML-DSA-65 and more made by noble-post-quantum;
+   malleated and degenerate
    signatures that must stay refused.
-5. **End to end**, **load and crash** (`scripts/load.sh`), and the **browser SDK** in headless Chrome.
+5. **End to end**, **load and crash** (`scripts/load.sh`), and the **browser SDK** in headless Chrome,
+   and the **MetaMask Snap** in MetaMask's simulator.
 6. **`cargo deny check`** (advisories, yanked crates, licenses, sources) and **`cargo audit`**.
 
 ## How an upgrade went (December 2026)

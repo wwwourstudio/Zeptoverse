@@ -12,3 +12,6 @@ vectors.jsonl
 zeptoverse.log
 sdk/test/pq/node_modules/
 vectors-pq.jsonl
+sdk/test/btc/node_modules/
+snap/node_modules/
+snap/dist/

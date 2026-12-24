@@ -6,7 +6,7 @@
 //! Run:       cd service && ZV_VECTORS=../vectors.jsonl ZV_VECTORS_PQ=../vectors-pq.jsonl cargo test --release --test conformance
 
 use serde_json::{json, Value};
-use zeptoverse::{crypto::{PublicKey, SecretKey, Sig}, engine::*};
+use zeptoverse::{bip322, crypto::{PublicKey, SecretKey, Sig}, engine::*};
 
 fn n(v: &Value) -> N {
     match v {
@@ -195,28 +195,50 @@ fn replay(path: &str, pq_only: bool) {
 
 /// The Lean model names no key types: signing is one abstract check, "did this id sign this
 /// message?", and one question, "is that signature post-quantum?" (`Auth`). This stands real keys
-/// behind both: ML-DSA-65, or Ed25519 for the ids the trace calls classical where `pqOnly` is on.
+/// behind both: ML-DSA-65, or a classical kind (Ed25519 or Bitcoin) for the ids that hold one.
 /// Every signature in a trace is made for real by the key of the id that signed it, over exactly
 /// what it signed (a genuine approval, a replay, someone else's), and the Rust engine must still
 /// reach Lean's state after every step.
-#[derive(Default)]
 struct RealKeys {
-    classical: Vec<N>,
-    keys: std::cell::RefCell<std::collections::BTreeMap<N, (std::rc::Rc<SecretKey>, PublicKey)>>,
+    kind: Box<dyn Fn(N) -> Kind>,
+    keys: std::cell::RefCell<std::collections::BTreeMap<N, (std::rc::Rc<RealKey>, PublicKey)>>,
+}
+#[derive(Clone, Copy)]
+enum Kind {
+    MlDsa65,
+    Ed25519,
+    Bitcoin,
+}
+enum RealKey {
+    File(SecretKey),
+    Bitcoin(k256::ecdsa::SigningKey, bip322::Kind),
 }
 
 impl RealKeys {
-    fn key(&self, id: N) -> (std::rc::Rc<SecretKey>, PublicKey) {
+    fn key(&self, id: N) -> (std::rc::Rc<RealKey>, PublicKey) {
         self.keys.borrow_mut().entry(id).or_insert_with(|| {
             let seed = blake3::derive_key("zeptoverse test keys", &id.to_be_bytes());
-            let k = if self.classical.contains(&id) { SecretKey::Ed25519(Box::new(ed25519_dalek::SigningKey::from_bytes(&seed))) }
-                    else { SecretKey::MlDsa65(zeptoverse::mldsa::SecretKey::from_seed(&seed)) };
-            let pk = k.public();
+            let file = |k: SecretKey| { let pk = k.public(); (RealKey::File(k), pk) };
+            let (k, pk) = match (self.kind)(id) {
+                Kind::MlDsa65 => file(SecretKey::MlDsa65(zeptoverse::mldsa::SecretKey::from_seed(&seed))),
+                Kind::Ed25519 => file(SecretKey::Ed25519(Box::new(ed25519_dalek::SigningKey::from_bytes(&seed)))),
+                Kind::Bitcoin => {
+                    let k = k256::ecdsa::SigningKey::from_slice(&seed).unwrap();
+                    let kind = if id.is_multiple_of(2) { bip322::Kind::P2wpkh } else { bip322::Kind::P2tr };
+                    let pk = PublicKey::Bitcoin(bip322::address_of(&k, kind));
+                    (RealKey::Bitcoin(k, kind), pk)
+                }
+            };
             (k.into(), pk)
         }).clone()
     }
     fn sign(&self, s: &DemoSig) -> Sig {
-        self.key(s.0).0.sign(&s.1)
+        match &*self.key(s.0).0 {
+            RealKey::File(k) => k.sign(&s.1),
+            // A message no wallet would be shown (the model may sign any list of numbers): a genuine
+            // signature over something else, which must be refused like the model refuses it.
+            RealKey::Bitcoin(k, kind) => Sig::Bitcoin(bip322::sign(k, *kind, &s.1).unwrap_or_else(|| bip322::sign(k, *kind, &[2, 0, 0]).unwrap())),
+        }
     }
     fn event(&self, e: &Event<DemoSig>) -> Event<Sig> {
         let ap = |v: &Vec<(N, DemoSig)>| v.iter().map(|(i, s)| (*i, self.sign(s))).collect::<Vec<_>>();
@@ -244,21 +266,33 @@ impl Auth for RealKeys {
 
 #[test]
 fn ml_dsa_signatures_decide_as_the_model_does() {
-    real_keys("tests/vectors-small.jsonl");
+    real_keys("tests/vectors-small.jsonl", |_| Kind::MlDsa65);
 }
 
 #[test]
-fn mixed_real_keys_decide_as_the_model_does_where_only_ml_dsa_counts() {
-    real_keys("tests/vectors-pq-small.jsonl");
+fn bitcoin_signatures_decide_as_the_model_does() {
+    real_keys("tests/vectors-small.jsonl", |_| Kind::Bitcoin);
 }
 
-fn real_keys(path: &str) {
+/// The ids the trace calls classical hold real classical keys, of either kind.
+#[test]
+fn mixed_real_keys_decide_as_the_model_does_where_only_ml_dsa_counts() {
+    let path = "tests/vectors-pq-small.jsonl";
+    let text = std::fs::read_to_string(path).unwrap();
+    let h: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    for kind in [Kind::Ed25519, Kind::Bitcoin] {
+        let classical = ns(&h["classical"]);
+        assert!(!classical.is_empty());
+        real_keys(path, move |id| if classical.contains(&id) { kind } else { Kind::MlDsa65 });
+    }
+}
+
+fn real_keys(path: &str, kind: impl Fn(N) -> Kind + 'static) {
     let text = std::fs::read_to_string(path).unwrap();
     let mut lines = text.lines();
     let h: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     let (cfg, bal) = header(&h);
-    let classical = if cfg.pq_only { ns(&h["classical"]) } else { vec![] };
-    let keys = RealKeys { classical, ..Default::default() };
+    let keys = RealKeys { kind: Box::new(kind), keys: Default::default() };
     let demo0: State<DemoSig> = State::genesis(cfg.clone(), bal.clone()).unwrap();
     let real0: State<Sig> = State::genesis(cfg, bal).unwrap();
     let (mut demo, mut real) = (demo0.clone(), real0.clone());

@@ -12,6 +12,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use zeptoverse::crypto::{msg_bytes, sign, Deployment, KeyAuth, PublicKey, Sig};
+use zeptoverse::bip322;
 use zeptoverse::eip712;
 use zeptoverse::webauthn::{self, Assertion};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -159,7 +160,7 @@ pub extern "C" fn zv_public_key(ptr: *const u8, len: usize) -> i32 {
     })())
 }
 
-/// `{key: {key}|{key:{mlDsa65}}|{ethAddress}|{passkey:{publicKey,rpId,origins}}}` → `{id}`: the account id that
+/// `{key: {key}|{key:{mlDsa65}}|{ethAddress}|{bitcoinAddress}|{passkey:{publicKey,rpId,origins}}}` → `{id}`: the account id that
 /// key gets when it opens an account (the same derivation as the server's).
 #[no_mangle]
 pub extern "C" fn zv_account_id(ptr: *const u8, len: usize) -> i32 {
@@ -308,6 +309,7 @@ pub extern "C" fn zv_sign(ptr: *const u8, len: usize) -> i32 {
                 Some(pk) if pk == key.public() => {}
                 Some(PublicKey::Eth(_)) => return Err(format!("id {signer} signs with an Ethereum wallet, not a seed")),
                 Some(PublicKey::Passkey(_)) => return Err(format!("id {signer} signs with a passkey, not a seed")),
+                Some(PublicKey::Bitcoin(_)) => return Err(format!("id {signer} signs with a Bitcoin wallet, not a seed")),
                 Some(_) => return Err(format!("this key is not the one the deployment lists for id {signer}")),
                 None => return Err(unknown(signer)),
             }
@@ -336,6 +338,44 @@ pub extern "C" fn zv_typed_data(ptr: *const u8, len: usize) -> i32 {
     })())
 }
 
+/// For Bitcoin wallets, step 1: the text to pass to the wallet's `signMessage` (BIP-322), and the
+/// address that must sign it.   {signer, request} → {text, address}
+#[no_mangle]
+pub extern "C" fn zv_bitcoin_text(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let signer = num(&v, "signer")?;
+        with_dep(|l| {
+            let Some(PublicKey::Bitcoin(addr)) = l.auth.get(signer) else {
+                return Err(format!("id {signer} does not sign with a Bitcoin wallet"));
+            };
+            let (msg, _) = plan(l, signer, v.get("request").ok_or("missing request")?)?;
+            Ok(json!({ "text": bip322::text(&msg).ok_or("no text form")?, "address": addr.to_string() }))
+        })
+    })())
+}
+
+/// A Bitcoin wallet made of a raw key, for tests and tools.
+///   {secret, type: "p2wpkh"|"p2tr"} → {address}; with {message} also {signature} (as wallets return it)
+#[no_mangle]
+pub extern "C" fn zv_bitcoin_key(ptr: *const u8, len: usize) -> i32 {
+    finish((|| {
+        let v = input(ptr, len)?;
+        let b = hex::decode(v.get("secret").and_then(|x| x.as_str()).ok_or("missing secret")?).map_err(|_| "the secret key must be hex")?;
+        let key = k256::ecdsa::SigningKey::from_slice(&b).map_err(|_| "not a secp256k1 secret key")?;
+        let kind = match v.get("type").and_then(|x| x.as_str()) {
+            Some("p2wpkh") => bip322::Kind::P2wpkh,
+            Some("p2tr") => bip322::Kind::P2tr,
+            _ => return Err("type must be p2wpkh or p2tr".into()),
+        };
+        let mut out = json!({ "address": bip322::address_of(&key, kind).to_string() });
+        if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
+            out["signature"] = json!(bip322::sign_bytes(&key, kind, m.as_bytes()).ok_or("can't sign this")?.to_string());
+        }
+        Ok(out)
+    })())
+}
+
 /// For passkeys, step 1: the WebAuthn challenge (base64url of SHA-256 of the exact message) and
 /// the site the passkey belongs to.   {signer, request} → {challenge, rpId}
 #[no_mangle]
@@ -357,7 +397,8 @@ pub extern "C" fn zv_passkey_challenge(ptr: *const u8, len: usize) -> i32 {
 
 /// For wallets, step 2: attach the wallet's signature. Refused unless it really is `signer`'s
 /// wallet signing exactly this request, so nothing wrong is ever sent.
-///   {signer, request, sig} → event or approval
+///   {signer, request, sig} → event or approval, with the signature as `sig` (Ethereum, hex),
+///   `bitcoin` (base64, as the wallet returned it) or `passkey`
 #[no_mangle]
 pub extern "C" fn zv_attach(ptr: *const u8, len: usize) -> i32 {
     finish((|| {
@@ -372,6 +413,9 @@ pub extern "C" fn zv_attach(ptr: *const u8, len: usize) -> i32 {
                 };
                 let a = Assertion { authenticator_data: part("authenticatorData")?, client_data_json: part("clientDataJSON")?, signature: part("signature")? };
                 Sig::from_hex(&hex::encode(a.encode()))? // the same size checks as the wire format
+            }
+            None if v.get("bitcoin").is_some() => {
+                Sig::Bitcoin(bip322::Witness::from_base64(v["bitcoin"].as_str().ok_or("bitcoin must be the wallet's base64 signature")?)?)
             }
             None => Sig::from_hex(v.get("sig").and_then(|x| x.as_str()).ok_or("missing sig")?)?,
         };

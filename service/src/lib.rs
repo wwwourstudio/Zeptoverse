@@ -2,6 +2,7 @@
 //! `journal` makes it durable and tamper-evident.
 #![forbid(unsafe_code)]
 pub mod approver;
+pub mod bip322;
 pub mod chain;
 pub mod crypto;
 pub mod eip712;

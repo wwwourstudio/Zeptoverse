@@ -185,3 +185,21 @@ jobs:
           cmp /tmp/mldsa.json service/tests/mldsa-noble.json
       - name: Browser SDK in headless Chrome against a live ledger on another origin (real CORS, real keys)
         run: ./sdk/test/e2e.sh
+
+  snap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: The ledger the tests run against
+        working-directory: service
+        run: cargo build --release --locked
+      - name: Build, and test in MetaMask's simulator against a real ledger over TLS
+        run: |
+          (cd snap && npm ci --no-audit --no-fund)
+          ./snap/test/run.sh
+      - name: The manifest's hash is the hash of what the source builds
+        run: git diff --exit-code snap/snap.manifest.json

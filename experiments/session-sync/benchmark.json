@@ -1,0 +1,52 @@
+[
+  {
+    "changedParameters": 1,
+    "totalParameters": 256,
+    "updates": 1000,
+    "fullJsonBytes": 1670921,
+    "deltaJsonBytes": 269973,
+    "reductionPct": 83.8428627086499,
+    "adaptiveJsonBytes": 316031,
+    "adaptiveReductionPct": 81.08641880735236
+  },
+  {
+    "changedParameters": 4,
+    "totalParameters": 256,
+    "updates": 1000,
+    "fullJsonBytes": 1672750,
+    "deltaJsonBytes": 304193,
+    "reductionPct": 81.81479599461964,
+    "adaptiveJsonBytes": 349790,
+    "adaptiveReductionPct": 79.08892542220893
+  },
+  {
+    "changedParameters": 16,
+    "totalParameters": 256,
+    "updates": 1000,
+    "fullJsonBytes": 1672478,
+    "deltaJsonBytes": 440924,
+    "reductionPct": 73.63648430652003,
+    "adaptiveJsonBytes": 484465,
+    "adaptiveReductionPct": 71.03310178071102
+  },
+  {
+    "changedParameters": 64,
+    "totalParameters": 256,
+    "updates": 1000,
+    "fullJsonBytes": 1670901,
+    "deltaJsonBytes": 988226,
+    "reductionPct": 40.85669946932823,
+    "adaptiveJsonBytes": 1023607,
+    "adaptiveReductionPct": 38.73921913985329
+  },
+  {
+    "changedParameters": 256,
+    "totalParameters": 256,
+    "updates": 1000,
+    "fullJsonBytes": 1672023,
+    "deltaJsonBytes": 3177023,
+    "reductionPct": -90.01072353669777,
+    "adaptiveJsonBytes": 1700023,
+    "adaptiveReductionPct": -1.6746181123106663
+  }
+]

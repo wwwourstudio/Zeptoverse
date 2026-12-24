@@ -33,6 +33,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bech32"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
+
+[[package]]
 name = "blake3"
 version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,6 +381,7 @@ dependencies = [
  "elliptic-curve",
  "primeorder",
  "sha2 0.11.3",
+ "signature",
  "wnaf",
 ]
 
@@ -525,6 +532,15 @@ checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
  "crypto-bigint",
  "hmac",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dd4211456b4172d7e44261920c25acf07367c4f04bb5f5d54fc21b090d9b159"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -746,12 +762,14 @@ name = "zeptoverse"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bech32",
  "blake3",
  "ed25519-dalek",
  "hex",
  "k256",
  "ml-dsa",
  "p256",
+ "ripemd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -765,6 +783,7 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "hex",
+ "k256",
  "serde_json",
  "zeptoverse",
 ]

@@ -1,0 +1,16 @@
+import {generateKeyPairSync,createHash} from 'node:crypto';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DOMAIN,issuerID,issue,verifyReceipt,createReplayGate,canonical} from './receipt.mjs';
+const e=generateKeyPairSync('ed25519'),p=generateKeyPairSync('ml-dsa-65'),other=generateKeyPairSync('ml-dsa-65');
+const h=x=>createHash('sha256').update(x).digest('hex');
+const intent={domain:DOMAIN,deployment:h('test deployment'),audience:h('test audience'),issuer:issuerID(e.publicKey,p.publicKey),policyHash:h('test policy'),actionHash:h('test action'),nonce:h('nonce1'),issuedAt:1000,expiresAt:60000};
+const receipt=issue(intent,e.privateKey,p.privateKey);
+const context={ed:e.publicKey,pq:p.publicKey,expected:intent,now:12000};
+test('valid hybrid receipt and stable canonical field order',()=>{assert.equal(verifyReceipt(receipt,context),true);assert.deepEqual(canonical(Object.fromEntries(Object.entries(intent).reverse())),canonical(intent))});
+test('every signed field is bound',()=>{for(const k of ['deployment','audience','issuer','policyHash','actionHash','nonce']){const i={...intent,[k]:h('changed')};assert.equal(verifyReceipt({...receipt,intent:i},{...context,expected:i}),false)}});
+test('wrong independent context or wrong key refused',()=>{assert.equal(verifyReceipt(receipt,{...context,expected:{...intent,audience:h('different')}}),false);assert.equal(verifyReceipt(receipt,{...context,pq:other.publicKey}),false)});
+test('signature removal and modification refused',()=>{for(const key of ['ed25519','mlDsa65']){const bad={...receipt};delete bad[key];assert.equal(verifyReceipt(bad,context),false);const changed=Buffer.from(receipt[key],'base64');changed[0]^=1;assert.equal(verifyReceipt({...receipt,[key]:changed.toString('base64')},context),false)}});
+test('expiry and not-yet-valid refused',()=>{assert.equal(verifyReceipt(receipt,{...context,now:999}),false);assert.equal(verifyReceipt(receipt,{...context,now:60000}),false)});
+test('unknown versions and unsigned fields refused',()=>{assert.equal(verifyReceipt({...receipt,intent:{...intent,domain:'v2'}},context),false);assert.equal(verifyReceipt({...receipt,extra:'x'},context),false);assert.throws(()=>canonical({...intent,extra:'x'}))});
+test('replay and backwards clock rejected in bounded local gate',()=>{let use=createReplayGate(1);assert.equal(use(receipt,context),true);assert.equal(use(receipt,context),false);assert.equal(use(receipt,{...context,now:10000}),false);let i={...intent,nonce:h('second')};assert.equal(use(issue(i,e.privateKey,p.privateKey),{...context,expected:i}),false)});

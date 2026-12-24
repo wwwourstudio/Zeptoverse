@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {generateKeyPairSync} from 'node:crypto';
+import {issuerID,DOMAIN,issue} from './receipt.mjs';
+import {DOMAIN_V2,issueEpoch,verifyEpoch} from './epoch-receipt.mjs';
+const ed=generateKeyPairSync('ed25519'),pq=generateKeyPairSync('ml-dsa-65'),ed2=generateKeyPairSync('ed25519'),pq2=generateKeyPairSync('ml-dsa-65');
+const h=n=>n.toString(16).padStart(64,'0');
+const base={domain:DOMAIN_V2,deployment:h(1),audience:h(2),principal:h(3),keyID:issuerID(ed.publicKey,pq.publicKey),keyEpoch:0,policyHash:h(4),actionHash:h(5),nonce:h(6),issuedAt:100,expiresAt:200};
+const current={principal:base.principal,keyEpoch:0,ed:ed.publicKey,pq:pq.publicKey};
+const rotated={principal:base.principal,keyEpoch:1,ed:ed2.publicKey,pq:pq2.publicKey};
+const newIntent={...base,keyEpoch:1,keyID:issuerID(ed2.publicKey,pq2.publicKey)};
+const receipt=issueEpoch(base,ed.privateKey,pq.privateKey),newReceipt=issueEpoch(newIntent,ed2.privateKey,pq2.privateKey);
+test('current exact key epoch accepted',()=>{assert.equal(verifyEpoch(receipt,{current,expected:base,now:150}),true);});
+test('rotation retires even still unexpired old authorization',()=>{assert.equal(verifyEpoch(receipt,{current:rotated,expected:base,now:150}),false);assert.equal(verifyEpoch(newReceipt,{current:rotated,expected:newIntent,now:150}),true);});
+test('old keys cannot sign a new epoch that verifies against new registry',()=>{const stale={...base,keyEpoch:1};assert.equal(verifyEpoch(issueEpoch(stale,ed.privateKey,pq.privateKey),{current:rotated,expected:stale,now:150}),false);});
+test('epoch and principal alterations and expected context rejected',()=>{for(const patch of [{keyEpoch:1},{principal:h(9)},{keyID:h(8)},{actionHash:h(10)}]){const modified={...receipt,intent:{...base,...patch}};assert.equal(verifyEpoch(modified,{current,expected:modified.intent,now:150}),false);}assert.equal(verifyEpoch(receipt,{current,expected:{...base,policyHash:h(7)},now:150}),false);});
+test('unknown fields, missing signature, expiry and v1 fail closed',()=>{assert.equal(verifyEpoch({...receipt,unknown:1},{current,expected:base,now:150}),false);assert.equal(verifyEpoch({intent:base,ed25519:receipt.ed25519},{current,expected:base,now:150}),false);assert.equal(verifyEpoch(receipt,{current,expected:base,now:200}),false);const legacy={domain:DOMAIN,deployment:base.deployment,audience:base.audience,issuer:base.keyID,policyHash:base.policyHash,actionHash:base.actionHash,nonce:base.nonce,issuedAt:100,expiresAt:200};assert.equal(verifyEpoch(issue(legacy,ed.privateKey,pq.privateKey),{current,expected:base,now:150}),false);});
+test('wrong signing key and noninteger or negative epoch rejected',()=>{assert.throws(()=>issueEpoch(base,ed2.privateKey,pq.privateKey));for(const keyEpoch of [-1,1.5,Number.MAX_SAFE_INTEGER+1])assert.throws(()=>issueEpoch({...base,keyEpoch},ed.privateKey,pq.privateKey));});
