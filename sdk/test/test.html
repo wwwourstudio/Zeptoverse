@@ -141,6 +141,69 @@ try {
   const owp = await zv.pay({ key: newWallet, payer: wid, payee: 222, amount: 200 });
   ok('…and pays from it', owp.applied === true && (await zv.settle(owp.id)).applied === true);
 
+  // ---- Bitcoin wallets (BIP-322). The page sees the interfaces Unisat, Xverse and Leather give it;
+  // behind them bip322-js and bitcoinjs-lib sign, in another process. ----
+  const btcWallet = (secret, type) => {
+    const ask = async (how, message) => (await fetch(fx.btc.wallet, { method: 'POST', body: JSON.stringify({ secret, type, message, how }) })).json();
+    return { type, prompts: 0, how: 'bip322', address: async () => (await ask('address')).address, async sign(message) { this.prompts++; return (await ask(this.how, message)).signature; } };
+  };
+  const rpc = (result) => ({ jsonrpc: '2.0', id: '1', result });
+  const refusal = { jsonrpc: '2.0', id: '1', error: { code: -32000, message: 'User rejected request' } };
+  await throws('no Bitcoin wallet installed: a plain message', () => Z.BitcoinWallet.connect(), 'no Bitcoin wallet found');
+
+  const erin = btcWallet(fx.btc.erin, 'p2wpkh'), erinTr = btcWallet(fx.btc.erin, 'p2tr');
+  let refuseBtc = false;
+  globalThis.XverseProviders = { BitcoinProvider: { async request(method, p) {
+    if (refuseBtc) return refusal;
+    if (method === 'getAccounts') return rpc([{ address: await erin.address(), purpose: 'payment', addressType: 'p2wpkh' }, { address: await erinTr.address(), purpose: 'ordinals', addressType: 'p2tr' }]);
+    if (method !== 'signMessage' || p.protocol !== 'BIP322') throw new Error('unexpected ' + method + ' ' + p.protocol);
+    return rpc({ address: p.address, protocol: 'BIP322', messageHash: '', signature: await (p.address === await erin.address() ? erin : erinTr).sign(p.message) });
+  } } };
+  const xv = await Z.BitcoinWallet.connect();
+  ok('Xverse connects (its bc1q… address)', xv.wallet === 'xverse' && xv.address === await erin.address(), xv.address);
+  const bp = await zv.pay({ key: xv, payer: 555, payee: 222, amount: 1700 });
+  ok('Bitcoin-signed transfer accepted by the server', bp.applied === true, `${bp.event.sig.length} hex chars`);
+  ok('verify(): the Bitcoin signature checks out offline', zv.verify(bp.event).valid === true && zv.verify({ ...bp.event, amount: '1701' }).valid === false);
+  ok('…and settles', (await zv.settle(bp.id)).applied === true);
+  const cancelMe = await zv.pay({ key: xv, payer: 555, payee: 222, amount: 3 });
+  ok('…and cancels', (await zv.cancel({ key: xv, payer: 555, id: cancelMe.id })).applied === true);
+  const asked = erin.prompts + erinTr.prompts;
+  await throws('the same person\'s other address is refused before the wallet is asked', async () => zv.pay({ key: await Z.BitcoinWallet.connect({ type: 'p2tr' }), payer: 555, payee: 222, amount: 1 }), 'signs with Bitcoin address');
+  await throws("an Ed25519 key can't sign for a Bitcoin account", () => zv.pay({ key: K.alice, payer: 555, payee: 222, amount: 1 }), 'signs with a Bitcoin wallet');
+  ok('…it was never asked', erin.prompts + erinTr.prompts === asked);
+  erin.how = 'legacy';
+  await throws('a wallet that answers with the old signmessage format is refused', () => zv.pay({ key: xv, payer: 555, payee: 222, amount: 1 }), 'old signmessage');
+  erin.how = 'cheat';
+  await throws('a wallet that signs another text is caught before sending', () => zv.pay({ key: xv, payer: 555, payee: 222, amount: 1 }), 'not from id 555');
+  erin.how = 'bip322';
+  refuseBtc = true;
+  await throws('refused in the wallet: nothing is sent', () => zv.pay({ key: xv, payer: 555, payee: 222, amount: 1 }), 'refused in the wallet');
+  refuseBtc = false;
+  const raw = await Z.BitcoinWallet.fromKey(fx.btc.erin, 'p2wpkh');
+  ok('a raw key gives the wallet\'s address, and signs for it', raw.address === xv.address && (await zv.pay({ key: raw, payer: 555, payee: 222, amount: 9 })).applied === true);
+  ok('Bitcoin wallets redact their key', !JSON.stringify(raw).includes(fx.btc.erin) && !String(raw).includes(fx.btc.erin) && !Object.values(raw).includes(fx.btc.erin));
+
+  const fred = btcWallet(fx.btc.fred, 'p2tr'), gina = btcWallet(fx.btc.gina, 'p2wpkh');
+  globalThis.unisat = { requestAccounts: async () => [await fred.address()], signMessage: async (m, how) => { if (how !== 'bip322-simple') throw new Error('asked for ' + how); return fred.sign(m); } };
+  await throws('two wallets installed: the page must choose', () => Z.BitcoinWallet.connect(), 'several Bitcoin wallets');
+  globalThis.LeatherProvider = { async request(method, p) {
+    if (method === 'getAddresses') return rpc({ addresses: [{ symbol: 'STX', address: 'SP000' }, { symbol: 'BTC', type: 'p2wpkh', address: await gina.address() }] });
+    if (method !== 'signMessage' || p.type !== 'bip322' || p.paymentType !== 'p2wpkh') throw new Error('unexpected request');
+    return rpc({ address: await gina.address(), message: p.message, signature: await gina.sign(p.message) });
+  } };
+  for (const [name, w] of [['unisat', fred], ['leather', gina]]) {
+    const key = await Z.BitcoinWallet.connect({ wallet: name });
+    const bid = await Z.accountId(key);
+    const o = await zv.open(await zv.approveOpen({ request: await zv.requestOpen({ key }), key: K.ap1, approver: 1 }));
+    ok(`${name}, ${w.type}: opens an account`, o.applied === true && o.account === bid, key.address);
+    const f = await zv.pay({ key: K.alice, payer: 111, payee: bid, amount: 800 });
+    ok('…gets funded', (await zv.settle(f.id)).applied === true && (await zv.account(bid)).balance === '800');
+    const p = await zv.pay({ key, payer: bid, payee: 222, amount: 300 });
+    ok('…and pays', p.applied === true && (await zv.settle(p.id)).applied === true && (await zv.account(bid)).balance === '500');
+  }
+  globalThis.unisat = { requestAccounts: async () => ['tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx'] };
+  await throws('a testnet or old-style address is refused at connect', () => Z.BitcoinWallet.connect({ wallet: 'unisat' }), 'bc1');
+
   const pid = await Z.accountId(fresh);
   const pop = await zv.open(await zv.approveOpen({ request: await zv.requestOpen({ key: fresh }), key: K.ap3, approver: 3 }));
   ok('a passkey opens an account (WebAuthn signature)', pop.applied === true && pop.account === pid, JSON.stringify(pop).slice(0, 90));

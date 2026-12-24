@@ -3,10 +3,11 @@
 //! Every command that makes an event prints it as JSON, ready to POST:
 //!   zv pay ... | curl -sS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/v1/events
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use zeptoverse::{
+    bip322,
     crypto::{account_id, load_signing_key, sign, Deployment, PublicKey, Sig},
     engine::{self, Event, N},
     gpujob::{self, Matrix},
@@ -20,26 +21,41 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Which kind of key a key file holds (Ed25519 if neither is given).
+#[derive(Args, Clone, Copy)]
+struct KeyKind {
+    /// The key is an Ethereum wallet's (secp256k1), signing EIP-712
+    #[arg(long, conflicts_with = "bitcoin")]
+    wallet: bool,
+    /// The key is a Bitcoin wallet's (secp256k1), signing BIP-322 for its bc1q… (p2wpkh) or bc1p… (p2tr) address
+    #[arg(long, value_enum)]
+    bitcoin: Option<BitcoinKind>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BitcoinKind {
+    P2wpkh,
+    P2tr,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Make a key pair: writes NAME.key (secret, owner-only) and prints the public key
+    /// Make a key pair: writes NAME.key (secret, owner-only) and prints the public key (or a wallet's address)
     Keygen {
         name: String,
-        /// An Ethereum wallet key (secp256k1) instead: prints its address
-        #[arg(long)] wallet: bool,
+        #[command(flatten)] kind: KeyKind,
     },
     /// Print the account id a key opens (derived from the public key)
     AccountId {
         #[arg(long)] key: String,
-        /// KEY is an Ethereum wallet key (secp256k1), signing EIP-712
-        #[arg(long)] wallet: bool,
+        #[command(flatten)] kind: KeyKind,
     },
     /// Open an account after genesis: signs as the new key, co-signs as an approver
     Open {
         #[arg(long, default_value = "deployment.json")] deployment: String,
         /// The new account's secret key
         #[arg(long)] key: String,
-        #[arg(long)] wallet: bool,
+        #[command(flatten)] kind: KeyKind,
         #[arg(long)] approver_key: String,
         #[arg(long)] approver: N,
     },
@@ -49,7 +65,7 @@ enum Cmd {
     Pay {
         #[arg(long, default_value = "deployment.json")] deployment: String,
         #[arg(long)] key: String,
-        #[arg(long)] wallet: bool,
+        #[command(flatten)] kind: KeyKind,
         #[arg(long)] payer: N,
         #[arg(long)] payee: N,
         #[arg(long)] amount: N,
@@ -59,7 +75,7 @@ enum Cmd {
     Cancel {
         #[arg(long, default_value = "deployment.json")] deployment: String,
         #[arg(long)] key: String,
-        #[arg(long)] wallet: bool,
+        #[command(flatten)] kind: KeyKind,
         #[arg(long)] id: N,
     },
     /// Settle transfer ID (no signature: anyone may trigger it)
@@ -133,39 +149,49 @@ fn deployment(path: &str) -> (Deployment, engine::Config) {
     (d, c)
 }
 
-/// A secret key: Ed25519, or an Ethereum wallet's (signing EIP-712, as the wallet would).
+/// A secret key: Ed25519, or an Ethereum or Bitcoin wallet's (signing as the wallet would).
 enum Signer {
     Ed(SigningKey),
     Eth(k256::ecdsa::SigningKey),
+    Btc(k256::ecdsa::SigningKey, bip322::Kind),
 }
 
 impl Signer {
-    fn load(path: &str, wallet: bool) -> Signer {
-        if !wallet {
+    fn load(path: &str, kind: KeyKind) -> Signer {
+        if !kind.wallet && kind.bitcoin.is_none() {
             return Signer::Ed(load_signing_key(path).unwrap_or_else(|e| die(e)));
         }
         let s = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
         let b = hex::decode(s.trim()).unwrap_or_else(|e| die(format!("{path}: bad hex: {e}")));
-        Signer::Eth(k256::ecdsa::SigningKey::from_slice(&b).unwrap_or_else(|_| die(format!("{path}: not a secp256k1 secret key"))))
+        Signer::secp256k1(k256::ecdsa::SigningKey::from_slice(&b).unwrap_or_else(|_| die(format!("{path}: not a secp256k1 secret key"))), kind)
+    }
+    fn secp256k1(k: k256::ecdsa::SigningKey, kind: KeyKind) -> Signer {
+        match kind.bitcoin {
+            Some(BitcoinKind::P2wpkh) => Signer::Btc(k, bip322::Kind::P2wpkh),
+            Some(BitcoinKind::P2tr) => Signer::Btc(k, bip322::Kind::P2tr),
+            None => Signer::Eth(k),
+        }
     }
     fn public(&self) -> PublicKey {
         match self {
             Signer::Ed(k) => PublicKey::Ed25519(k.verifying_key()),
             Signer::Eth(k) => PublicKey::Eth(zeptoverse::eip712::address_of(k.verifying_key())),
+            Signer::Btc(k, kind) => PublicKey::Bitcoin(bip322::address_of(k, *kind)),
         }
     }
     fn sign(&self, msg: &[N]) -> Sig {
         match self {
             Signer::Ed(k) => sign(k, msg),
             Signer::Eth(k) => Sig::Eth(zeptoverse::eip712::sign(k, msg).unwrap_or_else(|| die("a wallet can't sign this message"))),
+            Signer::Btc(k, kind) => Sig::Bitcoin(bip322::sign(k, *kind, msg).unwrap_or_else(|| die("a wallet can't sign this message"))),
         }
     }
 }
 
 /// Refuse to sign with a key that isn't the one the deployment lists for that id, or (for an
 /// account opened after genesis) whose account id isn't `id`.
-fn signer_for(d: &Deployment, path: &str, wallet: bool, id: N) -> Signer {
-    let k = Signer::load(path, wallet);
+fn signer_for(d: &Deployment, path: &str, kind: KeyKind, id: N) -> Signer {
+    let k = Signer::load(path, kind);
     let reg = d.registry().unwrap_or_else(|e| die(e));
     match reg.get(&id) {
         Some(pk) if *pk == k.public() => k,
@@ -176,9 +202,9 @@ fn signer_for(d: &Deployment, path: &str, wallet: bool, id: N) -> Signer {
 }
 
 fn key_for(d: &Deployment, path: &str, id: N) -> SigningKey {
-    match signer_for(d, path, false, id) {
+    match signer_for(d, path, KeyKind { wallet: false, bitcoin: None }, id) {
         Signer::Ed(k) => k,
-        Signer::Eth(_) => unreachable!(),
+        Signer::Eth(_) | Signer::Btc(..) => unreachable!(),
     }
 }
 
@@ -200,10 +226,14 @@ fn parse_approvals(xs: &[String]) -> Vec<(N, Sig)> {
 
 fn main() {
     match Cli::parse().cmd {
-        Cmd::Keygen { name, wallet } => {
+        Cmd::Keygen { name, kind } => {
             let k = SigningKey::from_bytes(&{ use rand::RngCore; let mut b = [0u8; 32]; rand::rngs::OsRng.fill_bytes(&mut b); b });
             // A random 32-byte scalar is a valid secp256k1 key except with negligible probability.
-            let eth = wallet.then(|| k256::ecdsa::SigningKey::from_slice(&k.to_bytes()).unwrap_or_else(|_| die("unlucky key; run again")));
+            let signer = if kind.wallet || kind.bitcoin.is_some() {
+                Signer::secp256k1(k256::ecdsa::SigningKey::from_slice(&k.to_bytes()).unwrap_or_else(|_| die("unlucky key; run again")), kind)
+            } else {
+                Signer::Ed(k.clone())
+            };
             let path = format!("{name}.key");
             // Created owner-only and only if new: no window where the secret is readable by
             // others, and never overwriting an existing key.
@@ -217,15 +247,16 @@ fn main() {
             let mut f = o.open(&path).unwrap_or_else(|e| die(format!("{path}: {e} (not overwriting a key)")));
             use std::io::Write;
             f.write_all(hex::encode(k.to_bytes()).as_bytes()).and_then(|_| f.sync_all()).unwrap_or_else(|e| die(e));
-            match eth {
-                Some(e) => println!("0x{}", zeptoverse::eip712::checksum(&zeptoverse::eip712::address_of(e.verifying_key()))),
-                None => println!("{}", hex::encode(k.verifying_key().to_bytes())),
+            match signer.public() {
+                PublicKey::Eth(a) => println!("0x{}", zeptoverse::eip712::checksum(&a)),
+                PublicKey::Bitcoin(a) => println!("{a}"),
+                _ => println!("{}", hex::encode(k.verifying_key().to_bytes())),
             }
         }
-        Cmd::AccountId { key, wallet } => println!("{}", account_id(&Signer::load(&key, wallet).public())),
-        Cmd::Open { deployment: p, key, wallet, approver_key, approver } => {
+        Cmd::AccountId { key, kind } => println!("{}", account_id(&Signer::load(&key, kind).public())),
+        Cmd::Open { deployment: p, key, kind, approver_key, approver } => {
             let (d, c) = deployment(&p);
-            let owner = Signer::load(&key, wallet);
+            let owner = Signer::load(&key, kind);
             let pk = owner.public();
             let id = account_id(&pk);
             let ap = key_for(&d, &approver_key, approver);
@@ -239,18 +270,18 @@ fn main() {
             let (_, c) = deployment(&p);
             println!("{:032x}", c.fingerprint);
         }
-        Cmd::Pay { deployment: p, key, wallet, payer, payee, amount, nonce } => {
+        Cmd::Pay { deployment: p, key, kind, payer, payee, amount, nonce } => {
             let (d, c) = deployment(&p);
-            let k = signer_for(&d, &key, wallet, payer);
+            let k = signer_for(&d, &key, kind, payer);
             let sig = k.sign(&engine::pay_msg(&c, payer, payee, amount, nonce));
             print_event(&Event::Submit { payer, payee, amount, nonce, sig });
         }
-        Cmd::Cancel { deployment: p, key, wallet, id } => {
+        Cmd::Cancel { deployment: p, key, kind, id } => {
             let (d, c) = deployment(&p);
-            let sk = Signer::load(&key, wallet);
+            let sk = Signer::load(&key, kind);
             let reg = d.registry().unwrap_or_else(|e| die(e));
             // A deployment's key, or (for an opened account) any key: the server knows the rest.
-            if !wallet && !reg.values().any(|pk| *pk == sk.public()) && d.max_accounts == 0 {
+            if matches!(sk, Signer::Ed(_)) && !reg.values().any(|pk| *pk == sk.public()) && d.max_accounts == 0 {
                 die(format!("{key} is not a key in this deployment"));
             }
             print_event(&Event::Cancel { id, sig: sk.sign(&engine::cancel_msg(&c, id)) });

@@ -20,12 +20,15 @@ start() { "$SRV" --deployment deployment.json --log zeptoverse.log --listen "127
 stop()  { kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; }
 
 for k in alice bob mallory carol ap1 ap2 ap3 clock advisor; do eval "PK_$k=$($ZV keygen $k)"; done
+BTC_bea=$($ZV keygen bea --bitcoin p2wpkh); BTC_ben=$($ZV keygen ben --bitcoin p2tr)
 cat > deployment.json <<J
 { "salt": "$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')",
   "accounts": [ {"id": 111, "key": "$PK_alice",   "balance": "1000000000"},
                 {"id": 222, "key": "$PK_bob",     "balance": 0},
                 {"id": 666, "key": "$PK_mallory", "balance": "1000000000"},
-                {"id": 777, "key": "$PK_carol",   "balance": 0} ],
+                {"id": 777, "key": "$PK_carol",   "balance": 0},
+                {"id": 555, "bitcoinAddress": "$BTC_bea", "balance": "5000000"},
+                {"id": 556, "bitcoinAddress": "$BTC_ben", "balance": "5000000"} ],
   "approvers": [ {"id": 1, "key": "$PK_ap1"}, {"id": 2, "key": "$PK_ap2"}, {"id": 3, "key": "$PK_ap3"} ],
   "clock": {"id": 9000, "key": "$PK_clock"}, "advisor": {"id": 8000, "key": "$PK_advisor"}, "maxAdvice": 50,
   "maxQueued": 3, "windowLen": 500, "freezeLen": 300 }
@@ -57,6 +60,17 @@ expect "…it can't settle yet" 422 "$($ZV settle --id $PID)"
 expect "a second piece of advice can't extend the hold" 422 "$($ZV advise --key advisor.key --id $PID --extra 50)"
 expect "the clock passes the pause and the hold" 200 "$($ZV tick --key clock.key --time 260)"
 expect "…then it settles" 200 "$($ZV settle --id $PID)"
+
+echo "— Bitcoin wallets (BIP-322)"
+expect "Bea (bc1q…) pays Bob" 200 "$($ZV pay --key bea.key --bitcoin p2wpkh --payer 555 --payee 222 --amount 40 --nonce 1)"
+expect "Ben (bc1p…) pays Bob" 200 "$($ZV pay --key ben.key --bitcoin p2tr --payer 556 --payee 222 --amount 40 --nonce 1)"
+BID=$(curl -sS $URL/v1/accounts/556 | python3 -c 'import json,sys; print(json.load(sys.stdin)["queue"][0]["id"])')
+expect "Bea can't cancel Ben's transfer" 422 "$($ZV cancel --key bea.key --bitcoin p2wpkh --id $BID)"
+expect "…Ben can" 200 "$($ZV cancel --key ben.key --bitcoin p2tr --id $BID)"
+expect "an altered amount is refused" 422 "$($ZV pay --key bea.key --bitcoin p2wpkh --payer 555 --payee 222 --amount 41 --nonce 2 | sed 's/"amount":"41"/"amount":"42"/')"
+$ZV pay --key bea.key --bitcoin p2tr --payer 555 --payee 222 --amount 1 --nonce 2 >/dev/null 2>btc.err && bad "zv signed for the other address type" || ok "zv won't sign as the key's other address: $(cat btc.err)"
+LEGACY="1f$(printf '%0128d' 7)"
+expect "65 bytes of an old signmessage signature are refused" 422 "{\"t\":\"submit\",\"payer\":\"555\",\"payee\":\"222\",\"amount\":\"1\",\"nonce\":\"2\",\"sig\":\"$LEGACY\"}"
 
 echo "— GPU work: paid only when the result checks out"
 C0=$(bal 777)
@@ -222,6 +236,13 @@ sleep 0.5
 [ "$(grep -c '"type":"hold"' alerts.jsonl 2>/dev/null)" = "2" ] && ok "the alert command got both alerts" || bad "alert command: $(cat alerts.jsonl 2>/dev/null)"
 grep -q "DON'T TRUST" alerts.jsonl && grep -q "never held any money" alerts.jsonl && ok "…saying DON'T TRUST, and why" || bad "alert text"
 wait $SSE 2>/dev/null; [ "$(grep -c '^event: alert' sse.txt)" = "2" ] && ok "GET /v1/alerts streamed both, live" || bad "SSE: $(head -c 300 sse.txt)"
+curl -sS --max-time 5 "$URL/v1/alerts?recent=1" > recent.json
+python3 - "$T2" <<'P' && ok "GET /v1/alerts?recent=1 lists the newest hold per payee, with its address, why, and no score" || bad "recent holds: $(head -c 600 recent.json)"
+import json, sys
+h = json.load(open('recent.json'))['holds']; a = [x for x in json.load(open('adv.json'))['accounts'] if str(x['id']) == h[0]['payee']][0]
+assert len(h) == 1 and h[0]['id'] == sys.argv[1] and h[0]['type'] == 'hold' and h[0]['payeeAddress'] == (a.get('key') or a.get('ethAddress')) and h[0]['reasons'], h
+assert 'score' not in json.dumps(h).lower()
+P
 expect "the owner cancels the second one too" 200 "$($ZV cancel --deployment adv.json --key dave.key --id $T2)"
 expect "Dave pays a little to someone new" 200 "$($ZV pay --deployment adv.json --key dave.key --payer 333 --payee 777 --amount 500 --nonce 12)"
 N3=$(python3 -c "import json; print(json.load(open('body.json'))['id'])"); sleep 0.5

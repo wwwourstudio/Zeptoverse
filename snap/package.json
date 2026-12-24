@@ -1,0 +1,39 @@
+{
+  "name": "zeptoverse-snap",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Warns in MetaMask when a payment goes to an address a Zeptoverse ledger has held a transfer to",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wwwourstudio/Zeptoverse.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist/",
+    "images/",
+    "snap.manifest.json"
+  ],
+  "main": "./dist/bundle.js",
+  "scripts": {
+    "build": "mm-snap build",
+    "check": "tsc --noEmit",
+    "test": "./test/run.sh"
+  },
+  "dependencies": {
+    "@metamask/snaps-sdk": "13.0.1",
+    "@noble/hashes": "2.5.1"
+  },
+  "devDependencies": {
+    "@metamask/snaps-cli": "8.4.1",
+    "@metamask/snaps-jest": "10.2.4",
+    "@swc/core": "1.16.32",
+    "@swc/jest": "0.2.39",
+    "@types/jest": "29.5.14",
+    "@types/node": "22.20.8",
+    "jest": "29.7.0",
+    "typescript": "7.1.2"
+  }
+}

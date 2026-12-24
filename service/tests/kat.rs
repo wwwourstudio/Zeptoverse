@@ -101,3 +101,162 @@ fn p256_openssl() {
         assert!(vk.verify(&bad, &sig).is_err(), "P-256 vector {i}: altered message refused");
     }
 }
+
+/* ---------- Bitcoin: BIP-322 "simple" ---------- */
+
+use zeptoverse::bip322::{self, Address, Kind, Witness};
+use zeptoverse::engine::N;
+
+fn bip322_spec() -> Value {
+    serde_json::from_str(include_str!("bip322-vectors.json")).unwrap()
+}
+/// What the checker says about a (message, address, base64 signature) triple, as text all the way.
+fn bip322_accepts(message: &str, address: &str, signature: &str) -> bool {
+    match (bip322::parse_address(address), Witness::from_base64(signature)) {
+        (Ok(a), Ok(w)) => bip322::verify_bytes(&a, message.as_bytes(), &w),
+        _ => false,
+    }
+}
+
+#[test]
+fn bip322_spec_message_and_transaction_hashes() {
+    let rev = |mut b: [u8; 32]| { b.reverse(); hex::encode(b) }; // transaction ids are shown reversed
+    let v = bip322_spec();
+    let all = v["tx_hashes"].as_array().unwrap();
+    assert_eq!(all.len(), 3);
+    for x in all {
+        let s = |k: &str| x[k].as_str().unwrap();
+        let a = bip322::parse_address(s("address")).unwrap();
+        assert_eq!(a.to_string(), s("address"));
+        assert_eq!(hex::encode(bip322::message_hash(s("message").as_bytes())), s("message_hash"));
+        let (to_spend, to_sign) = bip322::virtual_txids(s("message").as_bytes(), &a);
+        assert_eq!((rev(to_spend).as_str(), rev(to_sign).as_str()), (s("to_spend_tx_hash"), s("to_sign_tx_hash")));
+    }
+}
+
+/// Every valid signature in the spec by one key for a P2WPKH or P2TR address is accepted, and
+/// nothing else is: scripts (P2WSH, tapscript) are valid Bitcoin but not one person's one key.
+#[test]
+fn bip322_spec_valid_signatures() {
+    let v = bip322_spec();
+    let (mut accepted, mut scripts) = (0, 0);
+    for x in v["valid"].as_array().unwrap() {
+        let s = |k: &str| x[k].as_str().unwrap();
+        let ok = bip322_accepts(s("message"), s("address"), s("signature"));
+        let script = s("description").contains("wsh") || s("description").contains("P2WSH") || s("description").contains("tapscript");
+        assert_eq!(ok, !script, "{} {}", s("description"), s("address"));
+        if script { scripts += 1 } else { accepted += 1 }
+        assert!(!bip322_accepts(&format!("{} ", s("message")), s("address"), s("signature")), "altered message: {}", s("description"));
+    }
+    eprintln!("BIP-322 valid vectors: {accepted} accepted, {scripts} script spends refused by design");
+    assert!(accepted >= 8 && scripts >= 6, "{accepted} accepted, {scripts} scripts");
+}
+
+#[test]
+fn bip322_spec_bad_signatures_are_refused() {
+    let v = bip322_spec();
+    let all = v["refused"].as_array().unwrap();
+    assert_eq!(all.len(), 108);
+    for x in all {
+        let s = |k: &str| x[k].as_str().unwrap();
+        assert!(!bip322_accepts(s("message"), s("address"), s("signature")), "accepted: {}", s("description"));
+    }
+}
+
+fn btc_vectors() -> Vec<Value> {
+    serde_json::from_str(include_str!("btc-vectors.json")).unwrap()
+}
+fn btc_msg(v: &Value) -> Vec<N> {
+    v["msg"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().parse().unwrap()).collect()
+}
+
+/// Signatures made by bip322-js over the same text we build from the numbers.
+#[test]
+fn bip322_js_signatures_verify() {
+    let all = btc_vectors();
+    assert_eq!(all.len(), 42);
+    for v in &all {
+        let m = btc_msg(v);
+        let a = bip322::parse_address(v["address"].as_str().unwrap()).unwrap();
+        assert_eq!(bip322::text(&m).unwrap(), v["text"].as_str().unwrap(), "same text as a wallet shows");
+        let w = Witness::from_base64(v["sig"].as_str().unwrap()).unwrap();
+        assert!(bip322::verify(&a, &m, &w), "{}", v["text"]);
+        assert_eq!(Witness::decode(&w.encode()).unwrap(), w, "hex form round-trips");
+        // Our own signer makes the same address, and signatures bip322-js's address accepts.
+        let k = k256::ecdsa::SigningKey::from_slice(&h(v["secret"].as_str().unwrap())).unwrap();
+        let kind = if v["type"] == "p2tr" { Kind::P2tr } else { Kind::P2wpkh };
+        assert_eq!(bip322::address_of(&k, kind), a);
+        assert!(bip322::verify(&a, &m, &bip322::sign(&k, kind, &m).unwrap()));
+        // The old signmessage format carries no witness: refused, whatever it signs.
+        assert!(Witness::from_base64(v["legacy"].as_str().unwrap()).is_err(), "legacy signmessage refused");
+        // Every changed field, and the same key's other address type, is refused.
+        for i in 0..m.len() {
+            let mut t = m.clone();
+            t[i] = if i == 0 { [0, 5, 7, 4, 3, 2, 0, 2][m[0] as usize] } else { t[i].wrapping_add(1) };
+            assert!(!bip322::verify(&a, &t, &w), "field {i} changed");
+        }
+        let other = bip322::address_of(&k, if kind == Kind::P2tr { Kind::P2wpkh } else { Kind::P2tr });
+        assert!(!bip322::verify(&other, &m, &w), "a signature for the other address type");
+    }
+}
+
+#[test]
+fn bip322_only_one_encoding_of_a_signature() {
+    let n: k256::U256 = *<k256::Secp256k1 as k256::elliptic_curve::Curve>::ORDER;
+    for v in btc_vectors() {
+        let (m, a) = (btc_msg(&v), bip322::parse_address(v["address"].as_str().unwrap()).unwrap());
+        let good = Witness::from_base64(v["sig"].as_str().unwrap()).unwrap().encode();
+        let accepts = |b: &[u8]| Witness::decode(b).is_ok_and(|w| bip322::verify(&a, &m, &w));
+        assert!(accepts(&good));
+        for bad in [[&good[..], &[0]].concat(), good[..good.len() - 1].to_vec(), good[1..].to_vec(), vec![], vec![4], [&[4, 0xfd, good[1], 0][..], &good[2..]].concat()] {
+            assert!(!accepts(&bad), "{}", hex::encode(bad));
+        }
+        for i in 0..good.len() {
+            let mut b = good.clone();
+            b[i] ^= 1;
+            assert!(!accepts(&b), "bit flipped in byte {i}");
+        }
+        if let Address::P2wpkh(_) = a {
+            // tag, 2 items, length, then the DER signature and its sighash byte; the high-s twin
+            // is valid for the curve but a copy anyone can make.
+            let der = &good[3..3 + good[2] as usize - 1];
+            let s = k256::ecdsa::Signature::from_der(der).unwrap();
+            let twin = n.wrapping_sub(&k256::U256::from_be_slice(&s.to_bytes()[32..]));
+            let hs = k256::ecdsa::Signature::from_slice(&[&s.to_bytes()[..32], &twin.to_be_bytes()[..]].concat()).unwrap();
+            let der = hs.to_der();
+            let key = &good[3 + good[2] as usize..];
+            let bad = [&[4, 2, der.as_bytes().len() as u8 + 1][..], der.as_bytes(), &[1], key].concat();
+            assert!(!accepts(&bad), "high-s accepted");
+        }
+    }
+}
+
+/// Another type of address, network or version, a typo, or a program that is no key: refused.
+#[test]
+fn bitcoin_addresses() {
+    let vs = btc_vectors();
+    for v in &vs {
+        let a = v["address"].as_str().unwrap();
+        assert_eq!(bip322::parse_address(&a.to_uppercase()).unwrap().to_string(), a, "QR codes use capitals");
+        let mut typo = a.as_bytes().to_vec();
+        let i = typo.len() - 9;
+        typo[i] = if typo[i] == b'q' { b'p' } else { b'q' };
+        assert!(bip322::parse_address(std::str::from_utf8(&typo).unwrap()).is_err(), "typo in {a}");
+    }
+    for (why, a) in [
+        ("empty", ""),
+        ("P2PKH", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"),
+        ("P2SH", "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"),
+        ("P2WSH", "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"),
+        ("testnet", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"),
+        ("version 0 with bech32m", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh"),
+        ("mixed case", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7KV8F3T4"),
+    ] {
+        assert!(bip322::parse_address(a).is_err(), "{why}: {a}");
+    }
+    assert!(bip322::parse_address("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_ok(), "BIP-173's own example");
+    // BIP-340's own example of an x that is on no point of the curve: money sent there is nobody's.
+    let nobody = Address::P2tr(a32("eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34"));
+    assert!(bip322::parse_address(&nobody.to_string()).is_err(), "a P2TR address that is no key");
+    assert!(Address::from_script(&nobody.script()).is_none());
+}
