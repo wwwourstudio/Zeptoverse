@@ -1,0 +1,226 @@
+{
+  "schema": "epoch-wire-tests-v1",
+  "cases": [
+    {
+      "name": "node canonical",
+      "pass": true
+    },
+    {
+      "name": "python canonical",
+      "source": "python",
+      "pass": true
+    },
+    {
+      "name": "rotated canonical",
+      "source": "rotated",
+      "pass": true
+    },
+    {
+      "name": "duplicate outer",
+      "replace": [
+        "{\"intent\":",
+        "{\"ed25519\":\"41Ql35axvrDjslMJUPkQieWs3d4HH/SEQIQR3NwPcIFAYkEqjAUePH6f0tzpBz70sNiec3T/dCsRAKyxfs9oBQ==\",\"intent\":"
+      ],
+      "pass": false
+    },
+    {
+      "name": "duplicate intent",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":0,\"keyEpoch\":0"
+      ],
+      "pass": false
+    },
+    {
+      "name": "escaped duplicate",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":0,\"key\\u0045poch\":0"
+      ],
+      "pass": false
+    },
+    {
+      "name": "overwritten duplicate",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":1,\"keyEpoch\":0"
+      ],
+      "pass": false
+    },
+    {
+      "name": "unsigned added field",
+      "replace": [
+        "{\"intent\":",
+        "{\"extra\":0,\"intent\":"
+      ],
+      "pass": false
+    },
+    {
+      "name": "intent reordered",
+      "replace": [
+        "\"issuedAt\":1000,\"expiresAt\":61000",
+        "\"expiresAt\":61000,\"issuedAt\":1000"
+      ],
+      "pass": false
+    },
+    {
+      "name": "integral decimal",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":0.0"
+      ],
+      "pass": false
+    },
+    {
+      "name": "exponent",
+      "replace": [
+        "\"issuedAt\":1000",
+        "\"issuedAt\":1e3"
+      ],
+      "pass": false
+    },
+    {
+      "name": "negative zero",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":-0"
+      ],
+      "pass": false
+    },
+    {
+      "name": "leading zero",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":00"
+      ],
+      "pass": false
+    },
+    {
+      "name": "unsafe integer",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":9007199254740993"
+      ],
+      "pass": false
+    },
+    {
+      "name": "boolean",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":false"
+      ],
+      "pass": false
+    },
+    {
+      "name": "NaN",
+      "replace": [
+        "\"keyEpoch\":0",
+        "\"keyEpoch\":NaN"
+      ],
+      "pass": false
+    },
+    {
+      "name": "escaped ASCII",
+      "replace": [
+        "zeptoverse.authorization.test.v2",
+        "\\u007aeptoverse.authorization.test.v2"
+      ],
+      "pass": false
+    },
+    {
+      "name": "digest newline",
+      "replace": [
+        "\"nonce\":\"b93f04eba1513e887852166f931fd9e71a5c4bc620ac579092e8a3bd3131c1aa\"",
+        "\"nonce\":\"b93f04eba1513e887852166f931fd9e71a5c4bc620ac579092e8a3bd3131c1aa\\n\""
+      ],
+      "pass": false
+    },
+    {
+      "name": "spaced",
+      "replace": [
+        "{\"intent\":",
+        "{ \"intent\":"
+      ],
+      "pass": false
+    },
+    {
+      "name": "trailing newline",
+      "appendHex": "0a",
+      "pass": false
+    },
+    {
+      "name": "BOM",
+      "prependHex": "efbbbf",
+      "pass": false
+    },
+    {
+      "name": "invalid UTF8",
+      "prependHex": "ff",
+      "pass": false
+    },
+    {
+      "name": "NUL",
+      "appendHex": "00",
+      "pass": false
+    },
+    {
+      "name": "at cap",
+      "padTo": 8192,
+      "pass": false
+    },
+    {
+      "name": "over cap",
+      "padTo": 8193,
+      "pass": false
+    },
+    {
+      "name": "empty",
+      "empty": true,
+      "pass": false
+    },
+    {
+      "name": "deep json",
+      "repeat": 4000,
+      "pass": false
+    },
+    {
+      "name": "tampered canonical action",
+      "replace": [
+        "8a5f165ba5264b5a36986f19f8e0a7d20688dd9cd6da19eb8f5e6df4becbb3dd",
+        "0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "pass": false
+    },
+    {
+      "name": "tampered canonical signature",
+      "replace": [
+        "41Ql35axvrDjslMJUPkQieWs3d4HH/SEQIQR3NwPcIFAYkEqjAUePH6f0tzpBz70sNiec3T/dCsRAKyxfs9oBQ==",
+        "A1Ql35axvrDjslMJUPkQieWs3d4HH/SEQIQR3NwPcIFAYkEqjAUePH6f0tzpBz70sNiec3T/dCsRAKyxfs9oBQ=="
+      ],
+      "pass": false
+    },
+    {
+      "name": "reserved object member",
+      "replace": [
+        "{\"intent\":",
+        "{\"__proto__\":{},\"intent\":"
+      ],
+      "pass": false
+    },
+    {
+      "name": "expired",
+      "context": "expired",
+      "pass": false
+    },
+    {
+      "name": "retired",
+      "context": "retired",
+      "pass": false
+    },
+    {
+      "name": "outer reordered true",
+      "reorderOuter": true,
+      "pass": false
+    }
+  ]
+}

@@ -59,6 +59,30 @@ def verify_epoch(receipt,current,expected,now):
         ed.verify(b64(receipt["ed25519"],64),payload);pq.verify(b64(receipt["mlDsa65"],3309),payload)
         return True
     except (ValueError,TypeError,KeyError,InvalidSignature,UnsupportedAlgorithm,OverflowError):return False
+MAX_EPOCH_WIRE_BYTES=8192
+def encode_epoch_wire(receipt):
+    if type(receipt) is not dict or set(receipt)!={"intent","ed25519","mlDsa65"}:raise ValueError("receipt")
+    i=receipt["intent"]
+    canon(i)
+    b64(receipt["ed25519"],64);b64(receipt["mlDsa65"],3309)
+    intent={k:uint(i[k]) if k in ("keyEpoch","issuedAt","expiresAt") else i[k] for k in FIELDS}
+    raw=json.dumps({"intent":intent,"ed25519":receipt["ed25519"],"mlDsa65":receipt["mlDsa65"]},ensure_ascii=False,separators=(",",":")).encode("utf-8")
+    if len(raw)>MAX_EPOCH_WIRE_BYTES:raise ValueError("wire cap")
+    return raw
+def verify_epoch_wire(raw,current,expected,now):
+    try:
+        if type(raw) is not bytes or not 0<len(raw)<=MAX_EPOCH_WIRE_BYTES:return False
+        def pairs(items):
+            result={}
+            for k,v in items:
+                if k in result:raise ValueError("duplicate member")
+                result[k]=v
+            return result
+        def non_integer(_):raise ValueError("non-integer lexical form")
+        receipt=json.loads(raw.decode("utf-8","strict"),object_pairs_hook=pairs,parse_float=non_integer,parse_constant=non_integer)
+        return raw==encode_epoch_wire(receipt) and verify_epoch(receipt,current,expected,now)
+    except (ValueError,TypeError,KeyError,UnicodeError,RecursionError,OverflowError):return False
+
 def materialize(f,c):
     r=copy.deepcopy(f["receipts"][c.get("receipt","old")])
     expected={**f["expected"][c.get("expected","old")],**c.get("expectedPatch",{})}
