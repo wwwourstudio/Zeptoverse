@@ -187,3 +187,25 @@ fn kill_9_while_writing_loses_nothing_acknowledged() {
         assert!(verify(&path).is_ok());
     }
 }
+
+/// A child process being started holds a copy of every open file until it runs its program. Closing
+/// a log must free it anyway, or a restart that happens then is refused as a second writer.
+#[test]
+fn a_closed_log_can_be_opened_again_while_other_processes_start() {
+    let path = tmp();
+    setup(&path);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let busy = std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::process::Command::new("true").current_dir("/").status().unwrap();
+                }
+            });
+        }
+        let busy = (0..3000).filter(|_| Store::open(&path).is_err()).count();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        busy
+    });
+    assert_eq!(busy, 0, "of 3000 restarts refused as a second writer");
+}

@@ -65,6 +65,44 @@ from it. (`Service::new` keeps everything in memory, for tests and demos.)
   stops the copying for good and is never written. To take over, stop the old leader, then call
   `Service::reopen(&standby.promote(), &mut escrow)`.
 
+## The hold contract
+
+`contracts/CheckoutHold.sol` keeps the waiting period on the chain, so a stolen service key can't skip
+it. **It is built and tested on a local chain only. The service doesn't use it yet, so the limit about a
+stolen key below still stands.**
+
+It takes our key's place as the payment's "operator", the one address Coinbase's escrow lets pay the shop
+or refund the buyer. Our key then only sends transactions, which anyone else could send too.
+
+| Action | Who | When |
+|---|---|---|
+| Put a payment in | Anyone, with the buyer's signature | Until the quote runs out |
+| Pay the shop | Anyone | Once the hold has ended |
+| Pay the shop early | The buyer's wallet | During the hold |
+| Cancel | The buyer's wallet or passkey, or their guardian's passkey | During the hold |
+| Take the money back | The buyer's wallet, from Coinbase's contract | After the escrow expires, within 30 days |
+
+- It works out the hold itself: 7 days for a first order from a shop, 24 hours over $500 or over the daily
+  limit, otherwise none. It has no owner, can't be changed or paused, and never holds money.
+- A passkey can only cancel, never pay a shop. A checkout page that was broken into could name its own
+  passkey in the terms, and this way that passkey can only send the money back.
+- A shop becomes familiar only once a whole hold has gone by. Paying early doesn't count, unlike in this
+  service, so a thief can't buy something small, confirm it, and then buy something big.
+- The daily limit fills up with each order and drains evenly over 24 hours, so midnight is no use to
+  anyone. Two orders from a familiar shop that together stay under the limit are still paid at once.
+- A shop's deposit doesn't shorten a hold, and an outage doesn't lengthen one: the contract can't check
+  either.
+- Terms it accepts: our token, our fee exactly, at least 12 hours left after the hold to pay the shop, and
+  an expiry at most 30 days away.
+
+Measured on the local chain, in gas (Coinbase's contract alone in brackets): pay in 161,000 (119,000),
+pay the shop 116,000 (101,000), cancel from a wallet 108,000 or with a passkey 84,000 (98,000), pay in and
+pay the shop at once 172,000.
+
+What it doesn't fix: a broken-into checkout page that names its own shop (the buyer has 7 days to notice),
+a shop that becomes familiar through tiny honest orders and then cheats, a stolen wallet, and mistakes in the contract itself. It hasn't been audited, and it can't be changed once
+it is live, so it needs an outside audit before real money.
+
 ## Run it
 
 ```bash
@@ -101,6 +139,14 @@ released, and checks the balances. Its header says what it needs.
   on the model, and compares every answer and balance. One kills the service with
   `kill -9` 20 times in the middle of payments, then finds every payment ended once and every cent
   accounted for.
+- `tests/hold.rs`: 21 tests of the hold contract in front of Coinbase's, with our service's key in the
+  attacker's hands. Eleven are attacks: paying the shop a second early, paying twice, refunding without the
+  buyer, going straight to Coinbase's contract, changed terms, reused signatures, faked familiarity, split
+  orders and midnight, paying with a passkey, calling back in while money moves, and paying in too late.
+  One takes 1,500 random steps (`HOLD_STEPS`) and compares every answer and balance with the rules written
+  out plainly. The contract was also broken on purpose 41 ways, one rule at a time: the tests notice 38.
+  The other three each remove one re-entry lock and change nothing, because a payment's record is cleared
+  before money moves and Coinbase's contract has a lock of its own.
 - `tests/traces.rs`: the proved Lean machine's traces, replayed as purchases through this service, on
   the model and on Coinbase's contract. All 300 (60,000 steps) pass: 1,630 payments went into escrow,
   871 were released and 532 refunded, and after each the money was where Lean says. 7,069 forged or
@@ -136,8 +182,8 @@ USDC. All four transactions succeeded and used about 0.0000032 test ETH in fees.
 ## Limits
 
 - The Lean traces check who can move money, where it goes and that it moves once. They don't check
-  this service's own hold lengths, which differ from Lean's and aren't proved. The contract has no
-  holds: only this service keeps the operator key from releasing early.
+  this service's own hold lengths, which differ from Lean's and aren't proved. Coinbase's contract has no
+  holds: until the hold contract is in use, only this service keeps the operator key from releasing early.
 - One public run, two purchases. The attack tests and the Lean traces run on a local chain, on the
   same contract compiled from source, with our own test dollar.
 - One confirmation counts as final. Each step waits up to 60 seconds, one order at a time.
