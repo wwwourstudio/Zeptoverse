@@ -52,3 +52,19 @@ Implement a minimal open protocol before requiring adoption of any centralized a
 - [ ] Continue deterministic sync benchmarks as a separate optional layer after safety/authorization correctness.
 
 Refresh this block once each Central day, replacing completed or obsolete items with evidence-backed next steps. Individual half-hour checkpoints select one item, record test/benchmark and commit; carry blockers without guessing or redundant commits.
+
+## Launch readiness scorecard — protected send (real money)
+Engineering estimate at 2026-12-24: 35% (qualitative, not a test-derived percentage). Report actual gates separately; do not inflate progress based on number of commits. Each checkpoint chooses the highest-priority unfinished dependency and tests one bounded change.
+
+| Gate | Status | Acceptance evidence |
+|---|---|---|
+| Hybrid post-quantum intent authorization | Prototype | Canonical envelope spec, external standard vectors, two independent implementations, no downgrade/legacy replay regression; audited key generation, custody and rotation; 7 receipt and 12 cross-runtime fixture decisions passed so far |
+| Durable replay, recovery and revocation | Prototype | Formal key/revocation/nonce invariants, external rollback witness, atomic authorization/outbox, crash recovery, concurrent attempts, key retirement and recovery, fresh checkpoint; six local replay tests passed, production properties open |
+| Safe production boundary | Open | Fail-closed deployment profile, confidential authenticated reads, audited access and key management, rate/resource controls, dependency and privacy audits; no secret exposure |
+| Wallet connection and exact transfer preview | Open | On testnets or local emulators, independently confirm chain, asset, recipient, amount, gas/network fee, disclosed platform fee and expiry; explicit wallet approval; no key custody; simulations verify correct and rejected transfers |
+| Protected send/request links | Open | Signed expiring intent and recipient challenge, no bearer authority; sender approves exact destination; cancellation, expiry, retry, duplicate, address changes and pending/final receipts verified |
+| Ledger, settlement and failure reconciliation | Open | Test-only complete wallet-to-wallet workflow; independently reconciled chain confirmations and receipt, fee and amount conservation, reorg/outage recovery, idempotency, no double settlement; no actual assets |
+| Independent security and commercial review | Open | Outside qualified review of crypto implementation, contracts and operational controls; legal/payment/custody, fee, consumer privacy, terms and consent review; fix findings and rerun tests |
+| Live launch | Blocked by gates | Owner's explicit authorization after gates, approved deployment and monitoring/rollback; no actual movement, mint, trade, spend or launch as an unattended scheduled task |
+
+Developer workflow: maintain one canonical plan, test locally and in isolated test environments, record verified evidence against the gates, push tested changes to main with no force. At each first Central checkpoint of a day replace the daily list rather than duplicate it. Re-estimate readiness only after evidence and include limitations. Separate sandbox-ready versus real-money-ready.
