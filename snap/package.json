@@ -23,7 +23,7 @@
     "test": "./test/run.sh"
   },
   "dependencies": {
-    "@metamask/snaps-sdk": "13.0.1",
+    "@metamask/snaps-sdk": "13.1.0",
     "@noble/hashes": "2.5.1"
   },
   "devDependencies": {
