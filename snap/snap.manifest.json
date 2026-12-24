@@ -7,7 +7,7 @@
     "url": "https://github.com/wwwourstudio/Zeptoverse.git"
   },
   "source": {
-    "shasum": "l4tvihudCrW/51EMDlzXuUhOzNag/lkbLrc5gPWMnT8=",
+    "shasum": "jTb29bwqIIWH2hSysGh8Hu0AgevIcFrtnesaK8bTcqE=",
     "location": {
       "npm": {
         "filePath": "dist/bundle.js",
@@ -23,6 +23,6 @@
     "endowment:transaction-insight": {},
     "snap_manageState": {}
   },
-  "platformVersion": "13.0.1",
+  "platformVersion": "13.1.0",
   "manifestVersion": "0.1"
 }
