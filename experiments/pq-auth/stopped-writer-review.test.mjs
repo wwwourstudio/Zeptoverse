@@ -7,6 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {issueEpoch,encodeEpochWire} from './epoch-receipt.mjs';
 import {stoppedWriterReviewIntents,verifyStoppedWriterReview} from './stopped-writer-review.mjs';
+import {reviewStoppedFixtureExclusively,withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
 const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKeyPairSync('ed25519'),pq:generateKeyPairSync('ml-dsa-65')});
 const S=keys(),R=keys(),F=keys();
 const scope=(name,k)=>({deployment:h('fixture'),audience:h(name+' audience'),policyHash:h(name+' policy'),current:{principal:h(name),keyEpoch:0,ed:k.ed.publicKey,pq:k.pq.publicKey}});
@@ -54,4 +55,12 @@ test('artifact alteration, same-byte replacement lock, and partial journal never
  renameSync(f.lock,f.lock+'.original');writeFileSync(f.lock,'');
  denied(verifyStoppedWriterReview(q));assert.throws(()=>stoppedWriterReviewIntents(q));
  assert.ok(existsSync(f.lock));assert.ok(existsSync(f.lock+'.original'));
+});
+
+test('independent signatures verify inside cooperative OS lease; no repair authority',t=>{
+ const f=fixture(t),q=f.approvals();
+ assert.deepEqual(reviewStoppedFixtureExclusively(q),{status:'coordinated-review-only',digest:stoppedWriterReviewIntents(q).digest});
+ denied(reviewStoppedFixtureExclusively({...q,now:200}));
+ assert.deepEqual(withCooperativeFixtureLease(q.outboxPath,()=>{denied(reviewStoppedFixtureExclusively(q));return {status:'checked'};}),{status:'checked'});
+ assert.ok(existsSync(f.lock));assert.equal(readFileSync(f.journal,'utf8'),'{"inert":true}');
 });
