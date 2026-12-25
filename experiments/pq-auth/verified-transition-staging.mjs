@@ -2,7 +2,7 @@
 // idempotent partial role advancement. Never executes, transfers or signs.
 // Caller supplies independent latest pin, current payer context and explicit
 // role approvals; no remote authority or externally fresh clock is supplied here.
-import {realpathSync,statSync,openSync,closeSync,unlinkSync,writeFileSync,readSync,fsyncSync,fstatSync,constants} from 'node:fs';
+import {realpathSync,statSync,lstatSync,openSync,closeSync,unlinkSync,writeFileSync,readSync,fsyncSync,fstatSync,constants} from 'node:fs';
 import {dirname} from 'node:path';
 import {releaseOwnedStageLock} from './stage-lock.mjs';
 import {createHash,createPublicKey} from 'node:crypto';
@@ -12,6 +12,8 @@ import {captureTransitionSnapshot,snapshotDigest,planAppendTransition} from './e
 import {verifyEpochWire} from './epoch-receipt.mjs';
 import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
 import {openVerifiedTransitionHead} from './verified-transition-head.mjs';
+import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
+import {verifyStoppedWriterReview} from './stopped-writer-review.mjs';
 
 const DOMAIN='zeptoverse.verified-transition-journal.test.v1',GENESIS='0'.repeat(64),CAP=4*1024*1024;
 const hex=x=>typeof x==='string'&&x.length===64&&/^[a-f0-9]{64}$/.test(x);
@@ -229,5 +231,52 @@ export function finalizeVerifiedTransitionStage(args={}){
    syncDirectory(ctx.journalPath);
   }
   return {status:'finalized',pin:ctx.head};
+ });
+}
+
+// TEST ONLY: exact post-append, predecessor-pinned interrupted stage review.
+// This is an advisory-cooperative read, never a repair or permission to
+// unlink/restart. Pre-append, successor-pinned/finalizer and partial files
+// have different recovery semantics and remain blocked here.
+export function reviewCooperativeVerifiedStage(args={}){
+ return withCooperativeFixtureLease(args?.outboxPath,()=>{
+  const {outboxPath,witnessPath,anchorPath,witnessScope,anchorScope,genesisDigest,pin,now,review,payerContext,issuedAt,expiresAt}=args;
+  if(!uint(now)||!validPin(pin)||!hex(genesisDigest)||pin.sequence===Number.MAX_SAFE_INTEGER||
+     (pin.sequence===0&&pin.snapshotDigest!==genesisDigest)||review?.outboxPath!==outboxPath||review.now!==now||review.archivePin!==undefined)return blocked();
+  const stamped=verifyStoppedWriterReview(review);
+  if(stamped.status!=='authenticated-review-only')return blocked();
+  let w,a;
+  try{
+   // Pin the independent review roles apart from the existing transition roles
+   // and payer. Same deployment, distinct principals and both public keys.
+   const authorities=[witnessScope.current,anchorScope.current,payerContext.current,review.supervisorScope.current,review.reviewerScope.current];
+   const deployments=[witnessScope.deployment,anchorScope.deployment,payerContext.expected.deployment,review.supervisorScope.deployment,review.reviewerScope.deployment];
+   if(new Set(deployments).size!==1||new Set(authorities.map(x=>x.principal)).size!==5||
+      ['ed','pq'].some(k=>new Set(authorities.map(x=>x[k].export({type:'spki',format:'der'}).toString('base64'))).size!==5))return blocked();
+   const paths=[outboxPath,witnessPath,anchorPath];
+   const fileID=p=>{if(realpathSync(p)!==p)throw Error('Exact path required');const st=lstatSync(p,{bigint:true});if(!st.isFile()||st.nlink!==1n)throw Error('Single-link file required');return st.dev+':'+st.ino;};
+   const ids=paths.map(fileID);
+   if(new Set(paths).size!==3||new Set(ids).size!==3)return blocked();
+   w=openVerifiedTransitionHead(paths[1],'witness',witnessScope,anchorScope,genesisDigest);
+   a=openVerifiedTransitionHead(paths[2],'anchor',witnessScope,anchorScope,genesisDigest);
+   const ctx={path:paths[0],journalPath:paths[0]+'.transition-journal',scope:scopeID(witnessScope,anchorScope,genesisDigest),head:{...pin},w,a,filesUnchanged:()=>paths.every((p,i)=>fileID(p)===ids[i])};
+   const wire=wireCopy(args.receiptWire),j=readJournal(ctx.journalPath);
+   if(!j||!same(j.head,ctx.head)||!proofFor(j,ctx,wire,payerContext,args)||payerContext.now>now||!archivedPrior(ctx,args))return blocked();
+   const proof=verifyTransitionApprovals({prior:j.prior,receiptWire:wire,nextDigest:j.nextDigest,issuedAt,expiresAt,witnessWire:wireCopy(args.witnessWire),anchorWire:wireCopy(args.anchorWire),now,head:j.head,payerContext,witnessScope,anchorScope});
+   if(!proof||snapshotDigest(captureTransitionSnapshot(ctx.path))!==j.nextDigest)return blocked();
+   const target={sequence:proof.sequence,actionHash:proof.actionHash,snapshotDigest:proof.snapshotDigest};
+   const inspectRoles=()=>[w,a].map(role=>roleMatches(role,j.head,now)?'prior':roleMatches(role,target,now)?'target':'blocked');
+   const roles=inspectRoles();
+   if(roles.includes('blocked'))return blocked();
+   // Re-read exact signed marker/journal fingerprints after the authenticated
+   // append, role/head and snapshot checks. This still does not prove a fresh
+   // external retained pin or power-loss durability; cooperative domain only.
+   const final=verifyStoppedWriterReview(review);
+   if(final.status!=='authenticated-review-only'||final.digest!==stamped.digest||!ctx.filesUnchanged()||
+      JSON.stringify(readJournal(ctx.journalPath))!==JSON.stringify(j)||snapshotDigest(captureTransitionSnapshot(ctx.path))!==j.nextDigest||
+      JSON.stringify(inspectRoles())!==JSON.stringify(roles)||!archivedPrior(ctx,args))return blocked();
+   return {status:'verified-stage-review-only',digest:stamped.digest,roles};
+  }catch{return blocked();}
+  finally{try{a?.close();}finally{w?.close();}}
  });
 }

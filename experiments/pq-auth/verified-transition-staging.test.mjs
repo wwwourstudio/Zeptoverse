@@ -17,6 +17,9 @@ import {transitionApprovalIntents} from './transition-approval.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
+import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
+import {stoppedWriterReviewIntents} from './stopped-writer-review.mjs';
+import {stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage} from './cooperative-transition-fixture.mjs';
 
 const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKeyPairSync('ed25519'),pq:generateKeyPairSync('ml-dsa-65')});
 const P=keys(),W=keys(),A=keys();
@@ -186,4 +189,40 @@ test('lock release cannot remove a replacement already present at the original p
  const replacement=reviewStageLock(path);assert.notDeepEqual(own,replacement);
  assert.equal(releaseOwnedStageLock(path,fd),false);assert.deepEqual(reviewStageLock(path),replacement);
  assert.equal(readFileSync(path,'utf8'),'replacement');
+});
+
+test('named cooperative stage/recover/read/finalize share the same exclusive descriptor domain',t=>{
+ const f=fixture(t);
+ assert.deepEqual(withCooperativeFixtureLease(f.outboxPath,()=>{
+   for(const op of [stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage])denied(op(f.q));
+   return {status:'checked'};
+ }),{status:'checked'});
+ assert.equal(rows(f.outboxPath).length,0);assert.equal(existsSync(f.journal),false);
+ const s=stageCooperativeTransition(f.q);assert.equal(s.status,'staged');
+ const q=approvals(f,s),r=recoverCooperativeTransition(q);assert.equal(r.status,'awaiting-retained-pin');
+ assert.equal(readCooperativeTransitionPending({...f.common,pin:r.pin,now:202}).pending[0].id,s.proposal.id);
+ assert.equal(finalizeCooperativeTransition({...q,pin:r.pin}).status,'finalized');
+ assert.equal(existsSync(f.journal),false);
+});
+test('cooperative post-append interrupted review checks signed marker, full append proof, heads, pin and current snapshot without repair',t=>{
+ const f=fixture(t),s=stageCooperativeTransition(f.q),q=approvals(f,s),lock=f.outboxPath+'.stage.lock';
+ const url=new URL('./cooperative-fixture-lease.mjs',import.meta.url).href;
+ const child=spawnSync(process.execPath,['--input-type=module','-e',`import {withCooperativeFixtureLease as l} from ${JSON.stringify(url)};import {openSync,fstatSync,writeSync} from 'node:fs';const p=process.argv[1];l(p,()=>{const fd=openSync(p+'.stage.lock','wx',0o600);const st=fstatSync(fd,{bigint:true});writeSync(1,JSON.stringify({pid:process.pid,lockIdentity:{device:String(st.dev),inode:String(st.ino)}}));process.kill(process.pid,'SIGKILL');});`,f.outboxPath],{encoding:'utf8',timeout:10000});
+ assert.equal(child.error,undefined);assert.equal(child.signal,'SIGKILL');const actual=JSON.parse(child.stdout);assert.equal(actual.pid,child.pid);
+ const S=keys(),R=keys(),supervisorScope=scope('supervisor-test',S),reviewerScope=scope('reviewer-test',R);
+ const review={outboxPath:f.outboxPath,writer:{fixtureId:h(f.dir),pid:child.pid,signal:child.signal,lockIdentity:actual.lockIdentity},supervisorScope,reviewerScope,issuedAt:201,expiresAt:300,now:202};
+ const i=stoppedWriterReviewIntents(review),signed={...review,supervisorWire:wire(i.supervisor,S),reviewerWire:wire(i.reviewer,R)};
+ const args={...q,review:signed};const watched=[f.outboxPath,f.witnessPath,f.anchorPath,f.journal,lock],before=watched.map(path=>readFileSync(path));
+ assert.deepEqual(reviewCooperativeTransitionStage(args),{status:'verified-stage-review-only',digest:i.digest,roles:['prior','prior']});
+ assert.deepEqual(watched.map(path=>readFileSync(path)),before);
+ denied(recoverCooperativeTransition(q));assert.deepEqual(watched.map(path=>readFileSync(path)),before);
+ denied(reviewCooperativeTransitionStage({...args,witnessWire:q.anchorWire}));
+ denied(reviewCooperativeTransitionStage({...args,pin:{...q.pin,snapshotDigest:h('wrong retained pin')}}));
+ denied(reviewCooperativeTransitionStage({...args,review:{...signed,reviewerWire:signed.supervisorWire}}));
+ denied(reviewCooperativeTransitionStage({...args,review:{...signed,now:203}}));
+ // Exact signed review cannot validate altered (even canonical) journal bytes.
+ const j=JSON.parse(before[3]);writeFileSync(f.journal,JSON.stringify({...j,id:h('fake')}));
+ denied(reviewCooperativeTransitionStage(args));assert.equal(JSON.parse(readFileSync(f.journal)).id,h('fake'));
+ writeFileSync(f.journal,before[3]);assert.deepEqual(reviewCooperativeTransitionStage(args),{status:'verified-stage-review-only',digest:i.digest,roles:['prior','prior']});
+ assert.ok(existsSync(lock));assert.deepEqual(watched.map(path=>readFileSync(path)),before);
 });
