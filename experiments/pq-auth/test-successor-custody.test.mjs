@@ -168,3 +168,60 @@ test('actual kill after durable dispatch reservation before inert local append l
  assert.deepEqual(readFileSync(f.local),old);assert.deepEqual(inspectTestRepairAdmission(f.a),prior);
  assert.equal(f.reconcile(f.head,201).status,'test-only-dispatched-intent-outcome-unknown');blocked(recordTestRepairIntentAfterReview(req));blocked(recordTestRepairIntentAfterReview(f.request('fork after killed dispatch',201)));assert.equal(inspectTestRepairAdmission(f.a).count,0);f.intact();
 });
+
+import {initializeTestIndependentIssuer,retainTestIndependentIssuerIntent,retainTestIndependentIssuerCheckpoint,readTestIndependentIssuer} from './test-independent-issuer.mjs';
+function independentIssuerFixture(f){
+ const dir=join(f.custodyPath,'..','..','issuer-domain');mkdirSync(dir);
+ const a={issuerPath:join(dir,'retained.test-independent-issuer.sqlite'),issuerScope:f.a.issuerScope,initialHeadDigest:f.head.digest};
+ const init=initializeTestIndependentIssuer(a);assert.equal(init.status,'test-only-independent-issuer-retained');return {a,init};
+}
+function retainedCheckpoint(f,i,now,progressFloor='intent-retained',challenge=h('issuer durable checkpoint '+now)){
+ const c={progressFloor,challenge,observedAt:now,expiresAt:now+10};
+ return {...c,wire:wire(testRepairPreAckCheckpointIntent({...c,intent:i,issuerScope:f.a.issuerScope,expectedHeadDigest:i.head.digest}),f.W)};
+}
+test('separate issuer retains exact signed intent before delivery, monotonic checkpoint and no reissue',t=>{
+ const f=fixture(t),{a,init}=independentIssuerFixture(f),empty=readFileSync(a.issuerPath),q=f.request('issuer original',200),fork=f.request('issuer fork',200),i=q.dispatchIntent;
+ const local=readFileSync(f.local),custody=readFileSync(f.custodyPath);
+ assert.equal(init.count,0);blocked(initializeTestIndependentIssuer(a));
+ blocked(retainTestIndependentIssuerIntent({...a,expectedDigest:init.digest,now:201,intent:i}));
+ const first=retainTestIndependentIssuerIntent({...a,expectedDigest:init.digest,now:200,intent:i});assert.equal(first.count,1);
+ assert.equal(first.intent.wire,Buffer.from(i.wire).toString('base64'));blocked(retainTestIndependentIssuerIntent({...a,expectedDigest:init.digest,now:200,intent:fork.dispatchIntent}));blocked(retainTestIndependentIssuerIntent({...a,expectedDigest:first.digest,now:200,intent:fork.dispatchIntent}));blocked(readTestIndependentIssuer({...a,expectedDigest:init.digest,now:200}));
+ const c={...q.dispatchCheckpoint,progressFloor:'intent-retained'};
+ const pending=retainTestIndependentIssuerCheckpoint({...a,expectedDigest:first.digest,now:200,checkpoint:c});assert.equal(pending.count,2);
+ assert.equal(pending.checkpoint.wire,Buffer.from(c.wire).toString('base64'));
+ blocked(retainTestIndependentIssuerCheckpoint({...a,expectedDigest:pending.digest,now:200,checkpoint:c}));
+ blocked(retainTestIndependentIssuerCheckpoint({...a,expectedDigest:pending.digest,now:200,checkpoint:{...c,wire:fork.dispatchCheckpoint.wire}}));
+ assert.deepEqual(readTestIndependentIssuer({...a,expectedDigest:pending.digest,now:201,requireFresh:true,challenge:c.challenge}),pending);
+ blocked(readTestIndependentIssuer({...a,expectedDigest:pending.digest,now:211,requireFresh:true,challenge:c.challenge}));
+ // Existing guarded recorder still needs independent local/companion evidence; this store never dispatches.
+ assert.deepEqual(readFileSync(f.local),local);assert.deepEqual(readFileSync(f.custodyPath),custody);
+ assert.deepEqual(recordTestRepairIntentAfterReview(q),{status:'test-repair-intent-recorded-only'});
+ const later=retainedCheckpoint(f,i,220,'successor-retained'),advanced=retainTestIndependentIssuerCheckpoint({...a,expectedDigest:pending.digest,now:220,checkpoint:later});assert.equal(advanced.count,3);
+ const stale=retainedCheckpoint(f,i,221,'intent-retained');
+ blocked(retainTestIndependentIssuerCheckpoint({...a,expectedDigest:advanced.digest,now:221,checkpoint:stale}));
+ blocked(retainTestIndependentIssuerCheckpoint({...a,expectedDigest:advanced.digest,now:219,checkpoint:later}));
+ blocked(readTestIndependentIssuer({...a,expectedDigest:pending.digest,now:220}));
+ assert.deepEqual(readTestIndependentIssuer({...a,expectedDigest:advanced.digest,now:400}),advanced);
+ const bytes=readFileSync(a.issuerPath);
+ for(const sql of ["UPDATE journal SET binding='{}' WHERE ordinal=1","DELETE FROM journal WHERE ordinal=3","UPDATE journal SET observed_at=201 WHERE ordinal=2"]){const db=new DatabaseSync(a.issuerPath);db.exec(sql);db.close();blocked(readTestIndependentIssuer({...a,expectedDigest:advanced.digest,now:400}));writeFileSync(a.issuerPath,bytes);}
+ // Independent caller retains latest digest, detects even valid old DB restoration.
+ writeFileSync(a.issuerPath,empty);blocked(readTestIndependentIssuer({...a,expectedDigest:advanced.digest,now:400}));
+ // Entire old trusting context remains an explicit negative control; no production antirollback guarantee.
+ assert.deepEqual(readTestIndependentIssuer({...a,expectedDigest:init.digest,now:199}),init);
+ writeFileSync(a.issuerPath,bytes);f.intact();
+});
+test('issuer SIGKILL after retention commit before reply, same/fork retry fail closed',t=>{
+ const f=fixture(t),{a,init}=independentIssuerFixture(f),q=f.request('issuer lost reply',200),fork=f.request('issuer competitor',200),i=q.dispatchIntent;
+ const key=k=>k.export({type:'spki',format:'der'}).toString('base64'),input=JSON.stringify({...a,expectedDigest:init.digest,now:200,intent:{...i,wire:Buffer.from(i.wire).toString('base64')},issuerScope:{...a.issuerScope,current:{...a.issuerScope.current,ed:key(a.issuerScope.current.ed),pq:key(a.issuerScope.current.pq)}}});
+ const url=new URL('./test-independent-issuer.mjs',import.meta.url).href;
+ const code=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {retainTestIndependentIssuerIntent as retain} from ${JSON.stringify(url)};const a=JSON.parse(readFileSync(0,'utf8')),key=x=>createPublicKey({key:Buffer.from(x,'base64'),type:'spki',format:'der'});a.issuerScope.current.ed=key(a.issuerScope.current.ed);a.issuerScope.current.pq=key(a.issuerScope.current.pq);a.intent.wire=Buffer.from(a.intent.wire,'base64');const r=retain(a);if(r.status==='test-only-independent-issuer-retained')process.kill(process.pid,'SIGKILL');console.log(JSON.stringify(r));`;
+ const child=spawnSync(process.execPath,['--input-type=module','-e',code],{input,encoding:'utf8',timeout:15000});
+ assert.equal(child.error,undefined);assert.equal(child.signal,'SIGKILL');assert.equal(child.stdout,'');
+ for(const intent of [i,fork.dispatchIntent])blocked(retainTestIndependentIssuerIntent({...a,expectedDigest:init.digest,now:200,intent}));
+ blocked(readTestIndependentIssuer({...a,expectedDigest:init.digest,now:200}));
+ // Independently reconstruct prospective journal pin from the preimage retained before child dispatch.
+ const hashJSON=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+ const digest=hashJSON(['zeptoverse.test-independent-issuer-retention.v1','step',init.digest,'intent',1,JSON.stringify({...i,wire:Buffer.from(i.wire).toString('base64')})]);
+ const recovered=readTestIndependentIssuer({...a,expectedDigest:digest,now:201});assert.equal(recovered.count,1);assert.equal(recovered.intent.wire,Buffer.from(i.wire).toString('base64'));
+ blocked(retainTestIndependentIssuerIntent({...a,expectedDigest:digest,now:200,intent:fork.dispatchIntent}));f.intact();
+});
