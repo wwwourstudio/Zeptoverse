@@ -7,7 +7,8 @@ import {openSync,closeSync,fsyncSync,lstatSync,realpathSync,constants} from 'nod
 import {dirname,resolve} from 'node:path';
 import {issuerID} from './receipt.mjs';
 import {DOMAIN_V2,verifyEpochWire} from './epoch-receipt.mjs';
-import {withTestRepairAdmissionTransitionForCustody} from './test-repair-admission.mjs';
+import {withTestRepairAdmissionTransitionForCustody,recordTestRepairIntentAfterReview} from './test-repair-admission.mjs';
+import {withTestRetainedIssuerGuard} from './test-independent-issuer.mjs';
 const D='zeptoverse.test-successor-custody.v1', SNAP='verified-local-replay-snapshot-only', HEAD='test-only-successor-custody-head';
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const wh=x=>{if(!(x instanceof Uint8Array)||!x.byteLength||x.byteLength>8192)throw Error('wire');return createHash('sha256').update(x).digest('hex');};
@@ -51,7 +52,8 @@ export function initializeTestRepairSuccessorCustody(a={}){try{const cfg=pathCon
 // Read only. The exact externally retained latest/prospective head is required.
 export function reconcileTestRepairSuccessorCustody(a={}){return access(a,false,(_db,obs,h,pending)=>reconcile(obs,h,pending));}
 // Append independent signed observation only. Never grants any admission/repair.
-export function recordTestRepairSuccessorAcknowledgement(a={}){return access(a,true,(db,obs,h,dispatch)=>{if(a.observedAt!==a.now||!(a.wire instanceof Uint8Array))return blocked();const pending=reconcile(obs,h,dispatch);if(pending.status!=='test-only-awaiting-successor-acknowledgement')return blocked();const args={transition:pending.transition,head:h,challenge:a.challenge,observedAt:a.observedAt,expiresAt:a.expiresAt,ackScope:a.ackScope},newHead=nextHead(args,a.wire);db.prepare('INSERT INTO acknowledgements VALUES(?,?,?,?,?,?,?)').run(newHead.snapshot.count,a.challenge,a.observedAt,a.expiresAt,JSON.stringify(transition(pending.transition)),Buffer.from(a.wire).toString('base64'),newHead.digest);return aligned(newHead);});}
+export function recordTestRepairSuccessorAcknowledgement(a={}){return recordAcknowledgement(a,null);}
+function recordAcknowledgement(a,issuerIntent,checkpoints){return access(a,true,(db,obs,h,dispatch)=>{if(issuerIntent&&!sameRetainedDispatch(dispatch,issuerIntent,checkpoints))return blocked();if(a.observedAt!==a.now||!(a.wire instanceof Uint8Array))return blocked();const pending=reconcile(obs,h,dispatch);if(pending.status!=='test-only-awaiting-successor-acknowledgement')return blocked();const args={transition:pending.transition,head:h,challenge:a.challenge,observedAt:a.observedAt,expiresAt:a.expiresAt,ackScope:a.ackScope},newHead=nextHead(args,a.wire);db.prepare('INSERT INTO acknowledgements VALUES(?,?,?,?,?,?,?)').run(newHead.snapshot.count,a.challenge,a.observedAt,a.expiresAt,JSON.stringify(transition(pending.transition)),Buffer.from(a.wire).toString('base64'),newHead.digest);return aligned(newHead);});}
 
 // Internal TEST ONLY guard. Caller already holds the local admission writer
 // transaction and supplies its exact validated predecessor. Take custody's
@@ -182,4 +184,36 @@ function readDispatch(db,h,a,seen){
  if(!verifyWire(c.wire,expected,a.issuerScope,c.observedAt))throw Error('dispatch history signature');
  seen.add(i.challenge);seen.add(c.challenge);
  return {transition:i.transition,binding:row.binding};
+}
+
+// Explicit test-only retained-issuer protocol. The older exported recorder and
+// ack functions remain lower-level fixtures; they are not this protocol.
+function sameRetainedDispatch(dispatch,i,checkpoints){
+ if(!dispatch)return false;
+ const b=JSON.parse(dispatch.binding);
+ return eq(b.slice(0,6),[head(i.head),transition(i.transition),i.challenge,i.observedAt,i.expiresAt,Buffer.from(i.wire).toString('base64')])&&checkpoints.some(c=>c.progressFloor==='intent-retained'&&eq(b.slice(6),[c.challenge,c.observedAt,c.expiresAt,Buffer.from(c.wire).toString('base64')]));
+}
+export function recordTestRepairIntentWithIndependentIssuer(a={}){
+ return withTestRetainedIssuerGuard(a,'intent-retained',()=>recordTestRepairIntentAfterReview(a));
+}
+export function recordTestRepairSuccessorWithIndependentIssuer(a={}){
+ return withTestRetainedIssuerGuard(a,'successor-retained',(i,checkpoints)=>{
+  if(i.head.digest!==a.expectedHeadDigest)return blocked();
+  return recordAcknowledgement(a,i,checkpoints);
+ });
+}
+// After an ack response is lost, independently retain its exact proposed
+// successor head (existing expectedTestRepairSuccessorHead) before dispatch.
+// Read only: verify actual local row, actual historic ack and exact original
+// dispatch intent while the current issuer checkpoint is held. No reissue.
+export function reconcileTestRepairAcknowledgedIssuerHandoff(a={}){
+ return withTestRetainedIssuerGuard(a,'successor-retained',(i,checkpoints)=>access(a,false,(db,obs,h,pending)=>{
+  if(pending||!obs.transition||!eq(transition(obs.transition),transition(i.transition))||
+   !eq(snap(obs.snapshot),snap(h.snapshot)))return blocked();
+  const historical=readHistory(db,pathConfig(a).config,a,true);
+  if(!historical.previous||!eq(head(historical.previous),head(i.head)))return blocked();
+  const dispatched=readDispatch(db,historical.previous,a,new Set());
+  if(!sameRetainedDispatch(dispatched,i,checkpoints))return blocked();
+  return {status:'test-only-independent-issuer-acknowledged-handoff',head:h,issuerDigest:a.expectedIssuerDigest};
+ }));
 }

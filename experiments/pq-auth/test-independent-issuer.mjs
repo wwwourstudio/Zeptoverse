@@ -3,6 +3,7 @@
 // repair, retry, acknowledgement, network or payment authority is present.
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {lstatSync,realpathSync,openSync,closeSync,fsyncSync,constants} from 'node:fs';
 import {dirname,resolve} from 'node:path';
 import {issuerID} from './receipt.mjs';
@@ -33,17 +34,17 @@ function checkProgress(c,i,a,now){
 function history(db,a,cfg){
  const s=db.prepare('SELECT * FROM settings WHERE id=1').get();
  if(!s||s.config!==cfg.id||s.version!==1||db.prepare('SELECT COUNT(*) AS n FROM settings').get().n!==1)throw Error('config');
- let digest=hash([D,'genesis',cfg.id]),i=null,c=null,count=0,seen=new Set();
+ let digest=hash([D,'genesis',cfg.id]),i=null,c=null,count=0,seen=new Set(),checkpoints=[];
  const rows=db.prepare('SELECT * FROM journal ORDER BY ordinal').iterate();
  for(const r of rows){
   if(++count!==r.ordinal||count>10000||seen.has(r.challenge))throw Error('ordinal/challenge');
   const x=decoded(r.binding);
   if(r.challenge!==x.challenge||r.observed_at!==x.observedAt)throw Error('metadata');
   if(count===1){if(r.kind!=='intent')throw Error('intent required');checkIntent(x,a,x.observedAt);i=x;}
-  else{if(r.kind!=='checkpoint'||x.observedAt<(c??i).observedAt||(c?.progressFloor==='successor-retained'&&x.progressFloor!=='successor-retained'))throw Error('progress rollback');checkProgress(x,i,a,x.observedAt);c=x;}
+  else{if(r.kind!=='checkpoint'||x.observedAt<(c??i).observedAt||(c?.progressFloor==='successor-retained'&&x.progressFloor!=='successor-retained'))throw Error('progress rollback');checkProgress(x,i,a,x.observedAt);c=x;checkpoints.push(x);}
   digest=hash([D,'step',digest,r.kind,r.ordinal,r.binding]);if(digest!==r.digest)throw Error('digest');seen.add(r.challenge);
  }
- return {digest,i,c,count,seen};
+ return {digest,i,c,count,seen,checkpoints};
 }
 function result(v){return {status:'test-only-independent-issuer-retained',digest:v.digest,count:v.count,intent:v.i?JSON.parse(encoded(v.i)):null,checkpoint:v.c?JSON.parse(encoded(v.c)):null};}
 function insert(db,v,kind,x){const binding=encoded(x),digest=hash([D,'step',v.digest,kind,v.count+1,binding]);db.prepare('INSERT INTO journal VALUES(?,?,?,?,?,?)').run(v.count+1,kind,x.challenge,x.observedAt,binding,digest);}
@@ -72,3 +73,29 @@ export function retainTestIndependentIssuerCheckpoint(a={}){return access(a,true
 // signatures still validate after expiry; expired latest evidence is not fresh.
 export function readTestIndependentIssuer(a={}){return access(a,false,(_db,v)=>{
  if(a.requireFresh===true&&(!v.c||v.c.challenge!==a.challenge||a.now>=v.c.expiresAt))return blocked();return result(v);});}
+
+// Internal synchronous guard for the explicit retained-issuer dispatch protocol.
+// Lock order: issuer first, then local, then custody. No store function acquires
+// local/custody while holding an issuer lock except this explicit read guard.
+// The writer reservation excludes cooperating issuer writes even though this
+// guard never changes issuer history. Failure after a downstream commit is
+// ambiguous, never authorization to retry.
+export function withTestRetainedIssuerGuard(a,floor,observe){
+ const {issuerPath,expectedIssuerDigest,issuerChallenge,expectedHeadDigest,now,issuerScope}=a;
+ if(typeof observe!=='function'||!['intent-retained','successor-retained'].includes(floor))return blocked();
+ const args={issuerPath,issuerScope,initialHeadDigest:a.issuerInitialHeadDigest,expectedDigest:expectedIssuerDigest,now};
+ return access(args,true,(_db,v,cfg)=>{
+  if(!v.i||!v.c||v.c.progressFloor!==floor||v.c.challenge!==issuerChallenge||now>=v.c.expiresAt)return blocked();
+  // Do not accidentally acquire the same file under another role.
+  const protectedPaths=[...a.paths,a.paths[0]+'.test-repair-admission.sqlite',a.custodyPath];
+  if(protectedPaths.includes(cfg.p)||protectedPaths.some(p=>eq(fileID(p),fileID(cfg.p))))return blocked();
+  if(floor==='intent-retained'){
+   const expectedCheckpoint={...a.dispatchCheckpoint,progressFloor:floor};
+   const wireEqual=(x,y)=>x instanceof Uint8Array&&y instanceof Uint8Array&&Buffer.from(x).equals(Buffer.from(y));
+   const same=(x,y)=>wireEqual(x?.wire,y?.wire)&&isDeepStrictEqual({...x,wire:null},{...y,wire:null});
+   if(v.i.head.digest!==expectedHeadDigest||!same(v.i,a.dispatchIntent)||!same(v.c,expectedCheckpoint))return blocked();
+  }
+  const out=observe(v.i,v.checkpoints);
+  return out&&typeof out.then!=='function'?out:blocked();
+ });
+}

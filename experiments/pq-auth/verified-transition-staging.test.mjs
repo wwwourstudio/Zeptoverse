@@ -16,7 +16,8 @@ import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
 import {externalPinReviewIntent,verifyExternalPinReview} from './external-pin-review.mjs';
 import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot,recordTestRepairIntentAfterReview,expectedTestRepairAdmissionTransition} from './test-repair-admission.mjs';
-import {initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead,testRepairPreAckIntent,testRepairPreAckCheckpointIntent} from './test-successor-custody.mjs';
+import {initializeTestIndependentIssuer,retainTestIndependentIssuerIntent,retainTestIndependentIssuerCheckpoint} from './test-independent-issuer.mjs';
+import {recordTestRepairSuccessorWithIndependentIssuer,reconcileTestRepairAcknowledgedIssuerHandoff,initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead,testRepairPreAckIntent,testRepairPreAckCheckpointIntent} from './test-successor-custody.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
@@ -294,6 +295,16 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  assert.equal(prospective.status,'test-only-prospective-admission-transition');
  const pre={transition:prospective.transition,head:genesisHead,challenge:h('dispatch intent'),observedAt:q.now,expiresAt:q.now+10};const dispatchIntent={...pre,wire:wire(testRepairPreAckIntent({...pre,issuerScope}),issuerKeys)};
  const cp={challenge:h('dispatch checkpoint'),observedAt:q.now,expiresAt:q.now+5};const dispatchCheckpoint={...cp,wire:wire(testRepairPreAckCheckpointIntent({...cp,intent:dispatchIntent,issuerScope,expectedHeadDigest:genesisHead.digest,progressFloor:'intent-retained'}),issuerKeys)};rargs={...rargs,dispatchIntent,dispatchCheckpoint};const initialCustody=readFileSync(custodyPath);
+ denied(recordCooperativeTestRepairIntent(rargs)); // signed bytes alone no longer authorize named wrapper
+ const issuerPath=paths[0]+'.test-independent-issuer.sqlite',issuerArgs={issuerPath,issuerScope,initialHeadDigest:genesisHead.digest};
+ const issuerGenesis=initializeTestIndependentIssuer(issuerArgs);assert.equal(issuerGenesis.count,0);
+ const issuerIntent=retainTestIndependentIssuerIntent({...issuerArgs,expectedDigest:issuerGenesis.digest,now:q.now,intent:dispatchIntent});
+ const issuerRetained=retainTestIndependentIssuerCheckpoint({...issuerArgs,expectedDigest:issuerIntent.digest,now:q.now,checkpoint:{...dispatchCheckpoint,progressFloor:'intent-retained'}});
+ assert.equal(issuerRetained.count,2);
+ rargs={...rargs,issuerPath,issuerInitialHeadDigest:genesisHead.digest,expectedIssuerDigest:issuerRetained.digest,issuerChallenge:cp.challenge};
+ denied(recordCooperativeTestRepairIntent({...rargs,expectedIssuerDigest:issuerIntent.digest}));
+ const issuerWriter=new DatabaseSync(issuerPath);try{issuerWriter.exec('BEGIN IMMEDIATE');denied(recordCooperativeTestRepairIntent(rargs));}finally{issuerWriter.exec('ROLLBACK');issuerWriter.close();}
+
  for(const bad of [{...rargs,successorAckScope:reviewerScope},{...rargs,successorAckScope:repairScope},{...rargs,expectedSuccessorHeadDigest:h('foreign head')},{...rargs,successorCustodyPath:custodyPath+'.missing'}])denied(recordCooperativeTestRepairIntent(bad));
  const custodyWriter=new DatabaseSync(custodyPath);try{custodyWriter.exec('BEGIN IMMEDIATE');denied(recordCooperativeTestRepairIntent(rargs));}finally{custodyWriter.exec('ROLLBACK');custodyWriter.close();}
  assert.equal(reconcileTestRepairSuccessorCustody({...custodyArgs,expectedHeadDigest:genesisHead.digest,now:q.now}).status,'test-only-successor-acknowledged');
@@ -416,7 +427,13 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  assert.equal(pending.status,'test-only-awaiting-successor-acknowledgement');
  const ackArgs={...custodyArgs,transition:pending.transition,head:genesisHead,expectedHeadDigest:genesisHead.digest,challenge:h('acknowledge exact repair successor'),observedAt:q.now+1,expiresAt:q.now+20,now:q.now+1};
  const ackWire=wire(testRepairSuccessorAckIntent(ackArgs),ackKeys),ackHead=expectedTestRepairSuccessorHead({...ackArgs,wire:ackWire});
- assert.deepEqual(recordTestRepairSuccessorAcknowledgement({...ackArgs,wire:ackWire}),{status:'test-only-successor-acknowledged',head:ackHead});
+ const progress={challenge:h('independent retained actual successor'),observedAt:q.now+1,expiresAt:q.now+10,progressFloor:'successor-retained'};
+ const progressWire=wire(testRepairPreAckCheckpointIntent({...progress,intent:dispatchIntent,issuerScope,expectedHeadDigest:genesisHead.digest}),issuerKeys);
+ const advanced=retainTestIndependentIssuerCheckpoint({...issuerArgs,expectedDigest:issuerRetained.digest,now:q.now+1,checkpoint:{...progress,wire:progressWire}});
+ assert.equal(advanced.count,3);
+ const issuerPin={issuerPath,issuerInitialHeadDigest:genesisHead.digest,expectedIssuerDigest:advanced.digest,issuerChallenge:progress.challenge};
+ assert.deepEqual(recordTestRepairSuccessorWithIndependentIssuer({...ackArgs,wire:ackWire,...issuerPin}),{status:'test-only-successor-acknowledged',head:ackHead});
+ assert.deepEqual(reconcileTestRepairAcknowledgedIssuerHandoff({...custodyArgs,...issuerPin,expectedHeadDigest:ackHead.digest,now:q.now+1}),{status:'test-only-independent-issuer-acknowledged-handoff',head:ackHead,issuerDigest:advanced.digest});
  writeFileSync(ledger,initialLedger);
  denied(recordCooperativeTestRepairIntent({...rargs,expectedSuccessorHeadDigest:ackHead.digest}));
  denied(recordCooperativeTestRepairIntent(rargs)); // stale trusted head conflicts with retained companion

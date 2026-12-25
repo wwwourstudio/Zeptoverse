@@ -16,7 +16,8 @@ import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
 import {verifyStoppedWriterReview} from './stopped-writer-review.mjs';
 import {withReviewWriterExclusion} from './review-writer-exclusion.mjs';
 import {verifyExternalPinReview} from './external-pin-review.mjs';
-import {recordTestRepairIntentAfterReview,testRepairStageKey} from './test-repair-admission.mjs';
+import {testRepairStageKey} from './test-repair-admission.mjs';
+import {recordTestRepairIntentWithIndependentIssuer} from './test-successor-custody.mjs';
 
 const DOMAIN='zeptoverse.verified-transition-journal.test.v1',GENESIS='0'.repeat(64),CAP=4*1024*1024;
 const hex=x=>typeof x==='string'&&x.length===64&&/^[a-f0-9]{64}$/.test(x);
@@ -302,9 +303,9 @@ function reviewCheckedStage(args,requireExternal,consumeRepair=false){
      // Record only after exact fresh signed evidence has been independently
      // revalidated, while the original flock and protected writer slots remain.
      const stageKey=testRepairStageKey({paths,stagedId:j.id,targetPin:target});
-     return recordTestRepairIntentAfterReview({paths,stagedId:j.id,stageKey,reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,
+     return recordTestRepairIntentWithIndependentIssuer({paths,stagedId:j.id,stageKey,reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,
        externalWire,externalChallenge:args.externalChallenge,externalExpiresAt:args.externalExpiresAt,
-       repairChallenge:args.repairChallenge,scope:args.repairScope,externalScope:args.externalScope,pinScope:args.replayPinScope,pinChallenge:args.replayPinChallenge,pinObservedAt:args.replayPinObservedAt,pinExpiresAt:args.replayPinExpiresAt,pinWire:args.replayPinWire,custodyPath:args.successorCustodyPath,ackScope:args.successorAckScope,expectedHeadDigest:args.expectedSuccessorHeadDigest,issuerScope:args.issuerScope,dispatchIntent:args.dispatchIntent,dispatchCheckpoint:args.dispatchCheckpoint,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
+       repairChallenge:args.repairChallenge,scope:args.repairScope,externalScope:args.externalScope,pinScope:args.replayPinScope,pinChallenge:args.replayPinChallenge,pinObservedAt:args.replayPinObservedAt,pinExpiresAt:args.replayPinExpiresAt,pinWire:args.replayPinWire,custodyPath:args.successorCustodyPath,ackScope:args.successorAckScope,expectedHeadDigest:args.expectedSuccessorHeadDigest,issuerScope:args.issuerScope,dispatchIntent:args.dispatchIntent,dispatchCheckpoint:args.dispatchCheckpoint,issuerPath:args.issuerPath,issuerInitialHeadDigest:args.issuerInitialHeadDigest,expectedIssuerDigest:args.expectedIssuerDigest,issuerChallenge:args.issuerChallenge,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
     }
     return {status:'externally-attested-stage-review-only',digest:stamped.digest,roles};
    }
