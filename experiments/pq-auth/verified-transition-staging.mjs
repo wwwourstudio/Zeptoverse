@@ -16,6 +16,7 @@ import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
 import {verifyStoppedWriterReview} from './stopped-writer-review.mjs';
 import {withReviewWriterExclusion} from './review-writer-exclusion.mjs';
 import {verifyExternalPinReview} from './external-pin-review.mjs';
+import {recordTestRepairIntentAfterReview,testRepairStageKey} from './test-repair-admission.mjs';
 
 const DOMAIN='zeptoverse.verified-transition-journal.test.v1',GENESIS='0'.repeat(64),CAP=4*1024*1024;
 const hex=x=>typeof x==='string'&&x.length===64&&/^[a-f0-9]{64}$/.test(x);
@@ -243,7 +244,9 @@ export function finalizeVerifiedTransitionStage(args={}){
 export function reviewCooperativeVerifiedStage(args={}){return reviewCheckedStage(args,false);}
 // Explicit entry point; never falls back to a legacy review on missing proof.
 export function reviewExternallyAttestedVerifiedStage(args={}){return reviewCheckedStage(args,true);}
-function reviewCheckedStage(args,requireExternal){
+// Test-only one-use record, not permission or capability to repair.
+export function recordExternallyAttestedTestRepairIntent(args={}){return reviewCheckedStage(args,true,true);}
+function reviewCheckedStage(args,requireExternal,consumeRepair=false){
  return withCooperativeFixtureLease(args?.outboxPath,()=>withReviewWriterExclusion([args?.outboxPath,args?.witnessPath,args?.anchorPath],()=>{
   const {outboxPath,witnessPath,anchorPath,witnessScope,anchorScope,genesisDigest,pin,now,review,payerContext,issuedAt,expiresAt}=args;
   if(!uint(now)||!validPin(pin)||!hex(genesisDigest)||pin.sequence===Number.MAX_SAFE_INTEGER||
@@ -257,6 +260,10 @@ function reviewCheckedStage(args,requireExternal){
    const authorities=[witnessScope.current,anchorScope.current,payerContext.current,review.supervisorScope.current,review.reviewerScope.current];
    const deployments=[witnessScope.deployment,anchorScope.deployment,payerContext.expected.deployment,review.supervisorScope.deployment,review.reviewerScope.deployment];
    if(requireExternal){authorities.push(args.externalScope.current);deployments.push(args.externalScope.deployment);}
+   if(consumeRepair){
+    authorities.push(args.repairScope.current);deployments.push(args.repairScope.deployment);
+    if([witnessScope,anchorScope,payerContext.expected,review.supervisorScope,review.reviewerScope,args.externalScope].some(x=>x.audience===args.repairScope.audience||x.policyHash===args.repairScope.policyHash))return blocked();
+   }
    if(new Set(deployments).size!==1||new Set(authorities.map(x=>x.principal)).size!==authorities.length||
       ['ed','pq'].some(k=>new Set(authorities.map(x=>x[k].export({type:'spki',format:'der'}).toString('base64'))).size!==authorities.length))return blocked();
    const paths=[outboxPath,witnessPath,anchorPath];
@@ -285,7 +292,16 @@ function reviewCheckedStage(args,requireExternal){
     // The independently pinned signer must bind the exact revalidated prior,
     // successor, signed stopped-writer digest, role states, expected challenge
     // and supplied current time while flock and SQLite writer slots are held.
-    if(!verifyExternalPinReview({reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,challenge:args.externalChallenge,scope:args.externalScope,observedAt:now,expiresAt:args.externalExpiresAt,now,wire:args.externalWire}))return blocked();
+    const externalWire=wireCopy(args.externalWire);
+    if(!verifyExternalPinReview({reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,challenge:args.externalChallenge,scope:args.externalScope,observedAt:now,expiresAt:args.externalExpiresAt,now,wire:externalWire}))return blocked();
+    if(consumeRepair){
+     // Record only after exact fresh signed evidence has been independently
+     // revalidated, while the original flock and protected writer slots remain.
+     const stageKey=testRepairStageKey({paths,stagedId:j.id,targetPin:target});
+     return recordTestRepairIntentAfterReview({paths,stagedId:j.id,stageKey,reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,
+       externalWire,externalChallenge:args.externalChallenge,externalExpiresAt:args.externalExpiresAt,
+       repairChallenge:args.repairChallenge,scope:args.repairScope,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
+    }
     return {status:'externally-attested-stage-review-only',digest:stamped.digest,roles};
    }
    return {status:'verified-stage-review-only',digest:stamped.digest,roles};
