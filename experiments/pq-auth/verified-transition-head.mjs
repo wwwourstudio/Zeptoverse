@@ -125,12 +125,16 @@ export function openVerifiedTransitionHead(path,role,witnessScope,anchorScope,ge
    db.exec('COMMIT');return true;
   }catch(e){try{db.exec('ROLLBACK')}catch{}throw e;}
  }
- function latest(now){
-  if(!uint(now))return null;
+ // Explicitly distinguish an initialized, correctly scoped empty genesis
+ // from expired/corrupt/unavailable evidence. Genesis is not a signed head.
+ function inspect(now){
+  if(!uint(now))return {status:'blocked'};
   try{
    db.exec('BEGIN');const old=persisted();db.exec('COMMIT');
-   return old&&now>=old.record.observedAt&&now<old.record.expiresAt?old.pin:null;
-  }catch{try{db.exec('ROLLBACK')}catch{}return null;}
+   if(!old)return {status:'genesis',pin:{...c.genesis}};
+   return now>=old.record.observedAt&&now<old.record.expiresAt?{status:'ready',pin:old.pin}:{status:'blocked'};
+  }catch{try{db.exec('ROLLBACK')}catch{}return {status:'blocked'};}
  }
- return {advance,latest,close:()=>db.close()};
+ function latest(now){const state=inspect(now);return state.status==='ready'?state.pin:null;}
+ return {advance,latest,inspect,close:()=>db.close()};
 }

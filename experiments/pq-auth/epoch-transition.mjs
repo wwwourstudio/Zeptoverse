@@ -38,9 +38,9 @@ export function captureTransitionSnapshot(path){
 /** The independent verifier must supply its trusted prior digest and current payer
  * context (from an authenticated registry, not from client or receipt). Canonical
  * wire is validated first. Returns null rather than signing an invalid transition. */
-export function verifyAppendTransition({prior,trustedPriorDigest,receiptWire,context,nextDigest}={}){
+export function planAppendTransition({prior,trustedPriorDigest,receiptWire,context}={}){
  try{
-  if(!hex(trustedPriorDigest)||!hex(nextDigest)||!(receiptWire instanceof Uint8Array)||receiptWire.byteLength===0||receiptWire.byteLength>8192||!uint(context?.now))return null;
+  if(!hex(trustedPriorDigest)||!(receiptWire instanceof Uint8Array)||receiptWire.byteLength===0||receiptWire.byteLength>8192||!uint(context?.now))return null;
   const wire=Buffer.from(receiptWire);
   if(snapshotDigest(prior)!==trustedPriorDigest||!verifyEpochWire(wire,context))return null;
   const i=JSON.parse(wire.toString('utf8')).intent;
@@ -49,7 +49,14 @@ export function verifyAppendTransition({prior,trustedPriorDigest,receiptWire,con
   if(key&&(i.keyEpoch<key[2]||(i.keyEpoch===key[2]&&i.keyID!==key[3]))||prior.rows.some(r=>r[1]===i.deployment&&r[2]===i.principal&&r[3]===i.audience&&r[4]===i.nonce))return null;
   const id=hash(['zeptoverse.outbox.test.v1',i.deployment,i.principal,i.audience,i.nonce,i.keyEpoch,i.keyID,i.policyHash,i.actionHash,i.issuedAt,i.expiresAt]);
   const next={version:1,cap:prior.cap,clock:context.now,keys:[...prior.keys.filter(k=>k[0]!==i.deployment||k[1]!==i.principal),[i.deployment,i.principal,i.keyEpoch,i.keyID]].sort(keySort),rows:[...prior.rows,[id,i.deployment,i.principal,i.audience,i.nonce,i.keyEpoch,i.keyID,i.policyHash,i.actionHash,context.now,null]].sort(rowSort)};
-  if(snapshotDigest(next)!==nextDigest)return null;
-  return {id,priorDigest:trustedPriorDigest,nextDigest,receiptSha256:createHash('sha256').update(wire).digest('hex')};
+  return {id,priorDigest:trustedPriorDigest,nextDigest:snapshotDigest(next),receiptSha256:createHash('sha256').update(wire).digest('hex')};
  }catch{return null;}
+}
+
+/** Verify a supplied exact successor digest. Planning cannot substitute a signed
+ * approval or authorize any action. */
+export function verifyAppendTransition(args={}){
+ if(!hex(args?.nextDigest))return null;
+ const planned=planAppendTransition(args);
+ return planned?.nextDigest===args.nextDigest?planned:null;
 }

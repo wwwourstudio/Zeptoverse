@@ -1,0 +1,103 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createHash,generateKeyPairSync} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {issuerID} from './receipt.mjs';
+import {DOMAIN_V2,issueEpoch,encodeEpochWire} from './epoch-receipt.mjs';
+import {initializeEpochOutbox,openEpochOutbox} from './epoch-outbox.mjs';
+import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
+import {transitionApprovalIntents} from './transition-approval.mjs';
+import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
+import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
+import {stageVerifiedTransition,recoverVerifiedTransitionStage} from './verified-transition-staging.mjs';
+
+const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKeyPairSync('ed25519'),pq:generateKeyPairSync('ml-dsa-65')});
+const P=keys(),W=keys(),A=keys();
+const scope=(name,k)=>({deployment:h('deploy'),audience:h(name+' audience'),policyHash:h(name+' policy'),current:{principal:h(name),keyEpoch:0,ed:k.ed.publicKey,pq:k.pq.publicKey}});
+const ps=scope('payer',P),ws=scope('witness',W),as=scope('anchor',A);
+const wire=(i,k)=>encodeEpochWire(issueEpoch(i,k.ed.privateKey,k.pq.privateKey));
+const denied=x=>assert.deepEqual(x,{status:'blocked'});
+function request(nonce,now=200,payer=ps,k=P){
+ const intent={domain:DOMAIN_V2,deployment:payer.deployment,audience:payer.audience,principal:payer.current.principal,keyEpoch:payer.current.keyEpoch,keyID:issuerID(payer.current.ed,payer.current.pq),policyHash:payer.policyHash,actionHash:h('inert '+nonce),nonce:h(nonce),issuedAt:100,expiresAt:900};
+ return {receiptWire:wire(intent,k),payerContext:{current:payer.current,expected:intent,now},now};
+}
+function fixture(t){
+ const dir=mkdtempSync(join(tmpdir(),'zv-verified-stage-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const outboxPath=join(dir,'outbox.db'),witnessPath=join(dir,'w.db'),anchorPath=join(dir,'a.db');initializeEpochOutbox(outboxPath,12);
+ const genesisDigest=snapshotDigest(captureTransitionSnapshot(outboxPath)),pin={sequence:0,actionHash:'0'.repeat(64),snapshotDigest:genesisDigest};
+ initializeVerifiedTransitionHead(witnessPath,'witness',ws,as,genesisDigest);initializeVerifiedTransitionHead(anchorPath,'anchor',ws,as,genesisDigest);
+ const common={outboxPath,witnessPath,anchorPath,witnessScope:ws,anchorScope:as,genesisDigest,pin},q={...common,...request('first')};
+ const inspect=(role,now=202)=>{const x=openVerifiedTransitionHead(role==='witness'?witnessPath:anchorPath,role,ws,as,genesisDigest);try{return x.inspect(now);}finally{x.close();}};
+ const read=(p,now=202)=>readVerifiedTransitionPending({...common,pin:p,now});
+ return {q,common,dir,journal:outboxPath+'.transition-journal',outboxPath,witnessPath,anchorPath,pin,inspect,read};
+}
+function approvals(f,staged,now=202){
+ assert.equal(staged.status,'staged');const {head,prior,nextDigest,receiptWire}=staged.proposal;
+ const issuedAt=201,expiresAt=350;
+ const i=transitionApprovalIntents({head,prior,nextDigest,receiptWire,payerContext:f.q.payerContext,witnessScope:ws,anchorScope:as,issuedAt,expiresAt});
+ return {...f.q,now,issuedAt,expiresAt,witnessWire:wire(i.witness,W),anchorWire:wire(i.anchor,A)};
+}
+function rows(path){return captureTransitionSnapshot(path).rows;}
+function sql(path,s){const d=new DatabaseSync(path);try{d.exec(s);}finally{d.close();}}
+test('journaled genesis stage is canonical and retry is idempotent; independently retained new pin still required',t=>{
+ const f=fixture(t);assert.equal(f.inspect('witness').status,'genesis');
+ const first=stageVerifiedTransition(f.q);assert.equal(first.status,'staged');assert.equal(rows(f.outboxPath).length,1);assert.ok(existsSync(f.journal));
+ const second=stageVerifiedTransition({...f.q,now:201});assert.deepEqual(second,first);assert.equal(rows(f.outboxPath).length,1);
+ denied(f.read(f.pin));
+ const req=approvals(f,first),r=recoverVerifiedTransitionStage(req);assert.equal(r.status,'awaiting-retained-pin');
+ assert.deepEqual(recoverVerifiedTransitionStage(req),r);assert.equal(f.inspect('witness').status,'ready');assert.equal(f.inspect('anchor').status,'ready');
+ denied(f.read(f.pin));assert.equal(f.read(r.pin).pending[0].id,first.proposal.id);
+ assert.deepEqual(recoverVerifiedTransitionStage({...req,pin:r.pin}),{status:'anchored',pin:r.pin});
+ assert.ok(existsSync(f.journal));denied(stageVerifiedTransition({...f.common,pin:r.pin,...request('second',260)}));
+});
+test('failure before the append leaves durable journal; same-time retry can safely append once',t=>{
+ const f=fixture(t);sql(f.outboxPath,"CREATE TRIGGER fail_append BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT,'injected'); END;");
+ denied(stageVerifiedTransition(f.q));assert.ok(existsSync(f.journal));assert.equal(rows(f.outboxPath).length,0);const saved=readFileSync(f.journal);
+ sql(f.outboxPath,'DROP TRIGGER fail_append');
+ // Wall-clock moved before acceptance: do not backdate a fresh append.
+ denied(stageVerifiedTransition({...f.q,now:201}));assert.equal(rows(f.outboxPath).length,0);
+ const ok=stageVerifiedTransition(f.q);assert.equal(ok.status,'staged');assert.equal(rows(f.outboxPath).length,1);assert.deepEqual(readFileSync(f.journal),saved);
+ denied(stageVerifiedTransition({...f.common,...request('different')}));assert.equal(rows(f.outboxPath).length,1);
+});
+test('partial role commit recovers only with the exact dual approvals, without replaying an already advanced role',t=>{
+ const f=fixture(t),staged=stageVerifiedTransition(f.q),req=approvals(f,staged);
+ sql(f.anchorPath,"CREATE TRIGGER fail_role BEFORE INSERT ON head BEGIN SELECT RAISE(ABORT,'injected'); END;");
+ denied(recoverVerifiedTransitionStage(req));const first=f.inspect('witness');assert.equal(first.status,'ready');assert.equal(f.inspect('anchor').status,'genesis');denied(f.read(first.pin));
+ sql(f.anchorPath,'DROP TRIGGER fail_role');
+ denied(recoverVerifiedTransitionStage({...req,pin:first.pin}));assert.equal(f.inspect('anchor').status,'genesis');
+ denied(recoverVerifiedTransitionStage({...req,witnessWire:req.anchorWire}));assert.equal(f.inspect('anchor').status,'genesis');
+ denied(recoverVerifiedTransitionStage({...req,now:350}));assert.equal(f.inspect('anchor').status,'genesis');
+ const ok=recoverVerifiedTransitionStage(req);assert.deepEqual(ok,{status:'awaiting-retained-pin',pin:first.pin});assert.deepEqual(f.inspect('witness'),first);
+ assert.equal(f.read(ok.pin).pending.length,1);assert.deepEqual(recoverVerifiedTransitionStage(req),ok);assert.equal(rows(f.outboxPath).length,1);
+});
+test('wrong scope, unauthenticated or mismatched receipts and invalid predecessor fail closed before journal creation',t=>{
+ const f=fixture(t);
+ denied(stageVerifiedTransition({...f.q,pin:{...f.pin,snapshotDigest:h('wrong')}}));
+ denied(stageVerifiedTransition({...f.q,receiptWire:Buffer.from('invalid')}));
+ denied(stageVerifiedTransition({...f.q,payerContext:{...f.q.payerContext,now:201}}));
+ denied(stageVerifiedTransition({...f.common,...request('role as payer',200,ws,W)}));
+ assert.equal(existsSync(f.journal),false);assert.equal(rows(f.outboxPath).length,0);
+ // Expired/corrupt evidence must not masquerade as initialized empty genesis.
+ sql(f.witnessPath,"UPDATE settings SET scope='tamper'");
+ denied(stageVerifiedTransition(f.q));assert.equal(existsSync(f.journal),false);
+});
+test('missing, corrupt or substituted journal and raw outbox mutation cannot trigger fresh append or recovery',t=>{
+ const f=fixture(t),staged=stageVerifiedTransition(f.q),req=approvals(f,staged),journal=readFileSync(f.journal);
+ writeFileSync(f.journal,'{}');
+ denied(stageVerifiedTransition(f.q));denied(recoverVerifiedTransitionStage(req));
+ writeFileSync(f.journal,journal);
+ const edit=JSON.parse(journal.toString());edit.nextDigest=h('fake');writeFileSync(f.journal,JSON.stringify(edit));
+ denied(recoverVerifiedTransitionStage(req));assert.equal(f.inspect('witness').status,'genesis');
+ writeFileSync(f.journal,journal);
+ const raw=openEpochOutbox(f.outboxPath);try{assert.equal(raw.acknowledgeTest(staged.proposal.id,h('inert ack')),true);}finally{raw.close();}
+ denied(recoverVerifiedTransitionStage(req));denied(stageVerifiedTransition(f.q));
+ assert.equal(rows(f.outboxPath).length,1);assert.equal(f.inspect('anchor').status,'genesis');
+ rmSync(f.journal);denied(stageVerifiedTransition(f.q));assert.equal(existsSync(f.journal),false);denied(recoverVerifiedTransitionStage(req));
+});
+test('foreign stage lock is retained and no journal or append is created',t=>{
+ const f=fixture(t),path=f.outboxPath+'.stage.lock';writeFileSync(path,'another writer',{flag:'wx'});
+ denied(stageVerifiedTransition(f.q));assert.equal(readFileSync(path,'utf8'),'another writer');assert.equal(rows(f.outboxPath).length,0);assert.equal(existsSync(f.journal),false);
+});
