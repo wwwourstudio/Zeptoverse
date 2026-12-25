@@ -300,7 +300,7 @@ function reviewCheckedStage(args,requireExternal,consumeRepair=false){
      const stageKey=testRepairStageKey({paths,stagedId:j.id,targetPin:target});
      return recordTestRepairIntentAfterReview({paths,stagedId:j.id,stageKey,reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,
        externalWire,externalChallenge:args.externalChallenge,externalExpiresAt:args.externalExpiresAt,
-       repairChallenge:args.repairChallenge,scope:args.repairScope,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
+       repairChallenge:args.repairChallenge,scope:args.repairScope,externalScope:args.externalScope,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
     }
     return {status:'externally-attested-stage-review-only',digest:stamped.digest,roles};
    }

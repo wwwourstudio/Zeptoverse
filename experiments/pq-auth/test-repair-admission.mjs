@@ -8,8 +8,9 @@ import {openSync,closeSync,fsyncSync,lstatSync,realpathSync,constants} from 'nod
 import {dirname} from 'node:path';
 import {issuerID} from './receipt.mjs';
 import {DOMAIN_V2,verifyEpochWire} from './epoch-receipt.mjs';
+import {verifyExternalPinReview} from './external-pin-review.mjs';
 const DOMAIN='zeptoverse.test-repair-admission.v1';
-const SCHEMA=1;
+const SCHEMA=2;
 const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const uint=x=>Number.isSafeInteger(x)&&x>=0;
 const exact=(x,k)=>x!==null&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).length===k.length&&k.every(y=>Object.hasOwn(x,y));
@@ -78,9 +79,95 @@ export function initializeTestRepairAdmission({paths,scope,cap=4096}={}){
  closeSync(openSync(p,'wx',0o600));
  const db=connect(p);
  try{
-  db.exec('BEGIN IMMEDIATE; CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, config TEXT NOT NULL, cap INTEGER NOT NULL, clock INTEGER NOT NULL); CREATE TABLE consumed(stage_key TEXT PRIMARY KEY, challenge TEXT NOT NULL UNIQUE, nonce TEXT NOT NULL UNIQUE, action_hash TEXT NOT NULL, review_digest TEXT NOT NULL, external_wire_hash TEXT NOT NULL, repair_wire TEXT NOT NULL, consumed_at INTEGER NOT NULL) WITHOUT ROWID;');
+  db.exec('BEGIN IMMEDIATE; CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, config TEXT NOT NULL, cap INTEGER NOT NULL, clock INTEGER NOT NULL); CREATE TABLE consumed(stage_key TEXT PRIMARY KEY, challenge TEXT NOT NULL UNIQUE, nonce TEXT NOT NULL UNIQUE, action_hash TEXT NOT NULL, review_digest TEXT NOT NULL, external_wire_hash TEXT NOT NULL, repair_wire TEXT NOT NULL, consumed_at INTEGER NOT NULL, binding TEXT NOT NULL) WITHOUT ROWID;');
   db.prepare('INSERT INTO settings VALUES(1,?,?,?,-1)').run(SCHEMA,cfg,cap);db.exec('COMMIT');syncDir(p);
  }catch(e){try{db.exec('ROLLBACK')}catch{}throw e;}finally{db.close();}
+}
+// Canonical historical binding: persist the exact signed intent preimage,
+/* including the separately signed external wire. No key material in SQLite. */
+function binding(a){
+ return JSON.stringify([a.stagedId,a.retainedPin,a.targetPin,a.roles,Buffer.from(a.externalWire).toString('base64'),
+  a.externalChallenge,a.externalExpiresAt,a.observedAt,a.expiresAt]);
+}
+function decodeWire(x){
+ if(typeof x!=='string'||x.length>10924)throw Error('Invalid stored wire');
+ const bytes=Buffer.from(x,'base64');if(bytes.toString('base64')!==x)throw Error('Noncanonical wire');wireHash(bytes);return bytes;
+}
+function validatedSnapshot(db,paths,scope,externalScope,cfg){
+ authority(externalScope);
+ const s=db.prepare('SELECT version,config,cap,clock FROM settings WHERE id=1').get();
+ const count=db.prepare('SELECT COUNT(*) AS n FROM consumed').get().n;
+ if(!s||s.version!==SCHEMA||s.config!==cfg||!uint(s.cap)||s.cap<1||s.cap>1_000_000||
+ !Number.isSafeInteger(s.clock)||s.clock< -1||!uint(count)||count>s.cap)throw Error('Invalid stored ledger');
+ const digest=createHash('sha256');digest.update(JSON.stringify([DOMAIN,'snapshot-v2',cfg,s.cap,s.clock,count])+'\n');
+ let latest=-1,seen=0;const challenges=new Set(),nonces=new Set();
+ for(const row of db.prepare('SELECT * FROM consumed ORDER BY stage_key').iterate()){
+  if(typeof row.binding!=='string'||row.binding.length>14000)throw Error('Invalid stored binding');
+  const v=JSON.parse(row.binding);
+  if(!Array.isArray(v)||v.length!==9||JSON.stringify(v)!==row.binding)throw Error('Noncanonical binding');
+  const [stagedId,retainedPin,targetPin,roles,external,externalChallenge,externalExpiresAt,observedAt,expiresAt]=v;
+  const externalWire=decodeWire(external),wire=decodeWire(row.repair_wire);
+  const a={paths,stagedId,stageKey:row.stage_key,reviewDigest:row.review_digest,retainedPin,targetPin,roles,externalWire,
+   externalChallenge,externalExpiresAt,repairChallenge:row.challenge,scope,observedAt,expiresAt};
+  if(testRepairStageKey(a)!==row.stage_key||row.consumed_at!==observedAt||row.external_wire_hash!==wireHash(externalWire)||
+   observedAt>s.clock||challenges.has(row.challenge)||nonces.has(row.nonce))throw Error('Historical binding mismatch');
+  const expected=testRepairAdmissionIntent(a);
+  if(expected.nonce!==row.nonce||expected.actionHash!==row.action_hash||
+   !verifyEpochWire(wire,{current:scope.current,expected,now:observedAt})||
+   !verifyExternalPinReview({reviewDigest:row.review_digest,retainedPin,targetPin,roles,challenge:externalChallenge,
+     scope:externalScope,observedAt,expiresAt:externalExpiresAt,now:observedAt,wire:externalWire}))throw Error('Historical signature mismatch');
+  challenges.add(row.challenge);nonces.add(row.nonce);
+  latest=Math.max(latest,observedAt);seen++;
+  digest.update(JSON.stringify([row.stage_key,row.challenge,row.nonce,row.action_hash,row.review_digest,
+   row.external_wire_hash,row.repair_wire,row.consumed_at,row.binding])+'\n');
+ }
+ if(seen!==count||latest!==s.clock)throw Error('Replay clock mismatch');
+ return {cap:s.cap,clock:s.clock,count,digest:digest.digest('hex')};
+}
+/** Read-only local evidence; caller must independently retain and authenticate
+ * expectedDigest if used for rollback detection. A local digest is not
+ * an independent witness and is not repair permission. */
+export function inspectTestRepairAdmission({paths,scope,externalScope,expectedDigest}={}){
+ let db,begun=false;
+ try{
+  const p=ledgerPath(paths),cfg=config(paths,scope);
+  if(expectedDigest!==undefined&&!hex(expectedDigest)||!sidecarsAbsent(p))return blocked();
+  const id=identity(p);if(domain(paths).some(x=>x.slice(1).join(':')===id.join(':')))return blocked();
+  const intact=()=>JSON.stringify(identity(p))===JSON.stringify(id)&&config(paths,scope)===cfg;
+  db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=0; BEGIN');begun=true;
+  if(db.prepare('PRAGMA journal_mode').get()?.journal_mode!=='delete'||!intact()||!sidecarsAbsent(p))return blocked();
+  const snapshot=validatedSnapshot(db,paths,scope,externalScope,cfg);
+  if(!intact()||!sidecarsAbsent(p)||expectedDigest!==undefined&&snapshot.digest!==expectedDigest)return blocked();
+  db.exec('COMMIT');begun=false;
+  return {status:'verified-local-replay-snapshot-only',...snapshot};
+ }catch{return blocked();}
+ finally{if(db){if(begun)try{db.exec('ROLLBACK');}catch{}db.close();}}
+}
+// Separately trusted snapshot signer; no signatures/keys are generated here.
+// A caller must retain its signed observation and independent challenge/time.
+export function testRepairReplaySnapshotIntent({snapshot,challenge,pinScope,observedAt,expiresAt}={}){
+ const id=authority(pinScope);
+ if(!exact(snapshot,['status','cap','clock','count','digest'])||snapshot.status!=='verified-local-replay-snapshot-only'||
+ !uint(snapshot.cap)||snapshot.cap<1||snapshot.cap>1_000_000||!uint(snapshot.count)||snapshot.count>snapshot.cap||
+ !Number.isSafeInteger(snapshot.clock)||snapshot.clock< -1||!hex(snapshot.digest)||!hex(challenge)||
+ !uint(observedAt)||!uint(expiresAt)||expiresAt<=observedAt||expiresAt-observedAt>300000)throw Error('Invalid replay snapshot intent');
+ const actionHash=hash([DOMAIN,'independent-local-replay-snapshot-only',snapshot.digest,snapshot.cap,snapshot.clock,snapshot.count,challenge,observedAt,expiresAt,id]);
+ return {domain:DOMAIN_V2,deployment:id[0],audience:id[1],policyHash:id[2],principal:id[3],keyEpoch:id[4],keyID:id[5],actionHash,
+ nonce:hash([DOMAIN,'snapshot-challenge',challenge,actionHash]),issuedAt:observedAt,expiresAt};
+}
+export function verifyTestRepairReplaySnapshot({paths,scope,externalScope,pinScope,challenge,observedAt,expiresAt,now,wire}={}){
+ try{
+  if(!uint(now)||observedAt!==now)return blocked();
+  const a=authority(scope),b=authority(externalScope),c=authority(pinScope);
+  if(a[0]!==c[0]||b[0]!==c[0]||c[3]===a[3]||c[3]===b[3])return blocked();
+  const key=k=>k.export({type:'spki',format:'der'}).toString('base64');
+  if([scope,externalScope].some(x=>key(x.current.ed)===key(pinScope.current.ed)||key(x.current.pq)===key(pinScope.current.pq)))return blocked();
+  const snapshot=inspectTestRepairAdmission({paths,scope,externalScope});
+  if(snapshot.status!=='verified-local-replay-snapshot-only'||snapshot.clock>now)return blocked();
+  const expected=testRepairReplaySnapshotIntent({snapshot,challenge,pinScope,observedAt,expiresAt});
+  if(!verifyEpochWire(wire,{current:pinScope.current,expected,now}))return blocked();
+  return {status:'independently-attested-replay-snapshot-only',digest:snapshot.digest,count:snapshot.count};
+ }catch{return blocked();}
 }
 /** Internal test-only recorder. The caller must have revalidated the full
  * external signed review while holding the cooperative and SQLite guards.
@@ -89,10 +176,10 @@ export function initializeTestRepairAdmission({paths,scope,cap=4096}={}){
 export function recordTestRepairIntentAfterReview(args={}){
  let db,begun=false;
  try{
-  const {paths,stagedId,targetPin,scope,now,wire}=args;
+  const {paths,stagedId,targetPin,scope,externalScope,now,wire}=args;
   if(!uint(now)||args.observedAt!==now||testRepairStageKey({paths,stagedId,targetPin})!==args.stageKey)return blocked();
   wireHash(wire);const raw=Buffer.from(wire),expected=testRepairAdmissionIntent(args);
-  if(!verifyEpochWire(raw,{current:scope.current,expected,now}))return blocked();
+  if(!verifyEpochWire(raw,{current:scope.current,expected,now})||!verifyExternalPinReview({reviewDigest:args.reviewDigest,retainedPin:args.retainedPin,targetPin,roles:args.roles,challenge:args.externalChallenge,scope:externalScope,observedAt:now,expiresAt:args.externalExpiresAt,now,wire:args.externalWire}))return blocked();
   const p=ledgerPath(paths),cfg=config(paths,scope);
   if(!sidecarsAbsent(p))return blocked();
   const id=identity(p),protectedIDs=domain(paths).map(x=>x.slice(1).join(':'));
@@ -102,12 +189,10 @@ export function recordTestRepairIntentAfterReview(args={}){
   db=connect(p);
   if(!intact()||!sidecarsAbsent(p))return blocked();
   db.exec('BEGIN IMMEDIATE');begun=true;
-  const s=db.prepare('SELECT version,config,cap,clock FROM settings WHERE id=1').get();
-  const count=db.prepare('SELECT COUNT(*) AS n FROM consumed').get().n;
-  if(!s||s.version!==SCHEMA||s.config!==cfg||!uint(s.cap)||s.cap<1||s.cap>1_000_000||
-    !Number.isSafeInteger(s.clock)||s.clock< -1||s.clock>now||!uint(count)||count>=s.cap||
+  const s=validatedSnapshot(db,paths,scope,externalScope,cfg);
+  if(s.clock>now||s.count>=s.cap||
     db.prepare('SELECT 1 FROM consumed WHERE stage_key=? OR challenge=? OR nonce=?').get(args.stageKey,args.repairChallenge,expected.nonce)||!intact())return blocked();
-  db.prepare('INSERT INTO consumed VALUES(?,?,?,?,?,?,?,?)').run(args.stageKey,args.repairChallenge,expected.nonce,expected.actionHash,args.reviewDigest,wireHash(args.externalWire),raw.toString('base64'),now);
+  db.prepare('INSERT INTO consumed VALUES(?,?,?,?,?,?,?,?,?)').run(args.stageKey,args.repairChallenge,expected.nonce,expected.actionHash,args.reviewDigest,wireHash(args.externalWire),raw.toString('base64'),now,binding(args));
   db.prepare('UPDATE settings SET clock=? WHERE id=1').run(now);
   db.exec('COMMIT');begun=false;
   if(!intact()||!sidecarsAbsent(p))return blocked();

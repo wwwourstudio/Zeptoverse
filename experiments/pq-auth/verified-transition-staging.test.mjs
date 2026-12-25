@@ -15,7 +15,7 @@ import {initializeEpochOutbox,openEpochOutbox} from './epoch-outbox.mjs';
 import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
 import {externalPinReviewIntent,verifyExternalPinReview} from './external-pin-review.mjs';
-import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent} from './test-repair-admission.mjs';
+import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot} from './test-repair-admission.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
@@ -273,6 +273,10 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  initializeTestRepairAdmission({paths,scope:repairScope,cap:2});
  assert.throws(()=>initializeTestRepairAdmission({paths,scope:repairScope,cap:2}));
  const inspectLedger=()=>{const db=new DatabaseSync(ledger,{readOnly:true});try{return db.prepare('SELECT * FROM consumed').all();}finally{db.close();}};
+ const snapshotArgs={paths,scope:repairScope,externalScope};
+ const initialSnapshot=inspectTestRepairAdmission(snapshotArgs);
+ assert.equal(initialSnapshot.status,'verified-local-replay-snapshot-only');assert.equal(initialSnapshot.count,0);
+ const initialLedger=readFileSync(ledger);
  assert.equal(inspectLedger().length,0);
  // Old review cannot consume even when handed a valid repair signature.
  assert.deepEqual(reviewExternallyAttestedCooperativeStage(rargs),result);assert.equal(inspectLedger().length,0);
@@ -320,12 +324,14 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  for(const k of ['supervisorScope','reviewerScope'])a.review[k]=scope(a.review[k]);
  for(const k of ['supervisorWire','reviewerWire'])a.review[k]=Buffer.from(a.review[k],'base64');
  for(const k of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire'])a[k]=Buffer.from(a[k],'base64');
- console.log(JSON.stringify(recordCooperativeTestRepairIntent(a)));`;
- const attempt=()=>new Promise((resolve,reject)=>{
-  const c=spawn(process.execPath,['--input-type=module','-e',childCode],{stdio:['pipe','pipe','pipe']});let out='',err='';
+ const result=recordCooperativeTestRepairIntent(a);
+ if(process.env.TEST_CRASH_AFTER_COMMIT==='1'&&result.status==='test-repair-intent-recorded-only')process.kill(process.pid,'SIGKILL');
+ console.log(JSON.stringify(result));`;
+ const attempt=(crash=false)=>new Promise((resolve,reject)=>{
+  const c=spawn(process.execPath,['--input-type=module','-e',childCode],{stdio:['pipe','pipe','pipe'],env:{...process.env,TEST_CRASH_AFTER_COMMIT:crash?'1':'0'}});let out='',err='';
   const timer=setTimeout(()=>{c.kill('SIGKILL');reject(Error('fixture child timeout'));},15000);
   c.stdout.on('data',x=>out+=x);c.stderr.on('data',x=>err+=x);c.on('error',reject);
-  c.on('close',code=>{clearTimeout(timer);try{assert.equal(code,0,err);resolve(JSON.parse(out));}catch(e){reject(e);}});
+  c.on('close',(code,signal)=>{clearTimeout(timer);try{if(crash){assert.equal(signal,'SIGKILL');assert.equal(out,'');resolve({status:'killed-before-reply'});}else{assert.equal(code,0,err);resolve(JSON.parse(out));}}catch(e){reject(e);}});
   c.stdin.end(JSON.stringify(serial));
  });
  const races=await Promise.all([attempt(),attempt()]);
@@ -333,6 +339,43 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  let records=inspectLedger();assert.equal(records.length,1);assert.equal(records[0].stage_key,stageKey);assert.equal(records[0].review_digest,i.digest);
  assert.equal(records[0].challenge,repairChallenge);assert.equal(records[0].repair_wire,Buffer.from(repairWire).toString('base64'));
  assert.equal(records[0].consumed_at,q.now);
+ const snapshot=inspectTestRepairAdmission(snapshotArgs);
+ assert.equal(snapshot.count,1);assert.equal(snapshot.clock,q.now);assert.notEqual(snapshot.digest,initialSnapshot.digest);
+ const retainedLedger=readFileSync(ledger),pinKeys=keys(),pinScope=scope('independent-replay-pin',pinKeys);
+ const pinArgs={...snapshotArgs,pinScope,challenge:h('separate replay witness challenge'),observedAt:q.now+1,expiresAt:q.now+20,now:q.now+1};
+ const pinWire=wire(testRepairReplaySnapshotIntent({...pinArgs,snapshot}),pinKeys);
+ const attested={...pinArgs,wire:pinWire};
+ assert.deepEqual(verifyTestRepairReplaySnapshot(attested),{status:'independently-attested-replay-snapshot-only',digest:snapshot.digest,count:1});
+ denied(verifyTestRepairReplaySnapshot({...attested,now:q.now+2}));denied(verifyTestRepairReplaySnapshot({...attested,challenge:h('wrong')}));
+ denied(verifyTestRepairReplaySnapshot({...attested,pinScope:repairScope}));
+ assert.deepEqual(readFileSync(ledger),retainedLedger);
+ // Stored historical signatures cannot be silently accepted as fresh
+ // permission. Detect mutation of either signed wire, exact binding, clock.
+ for(const statement of ["UPDATE consumed SET repair_wire='YQ=='","UPDATE consumed SET binding='[]'","UPDATE consumed SET external_wire_hash='"+h('foreign')+"'","UPDATE settings SET clock=clock+1","UPDATE settings SET version=1","DELETE FROM consumed"]){
+  sql(ledger,statement);
+  denied(inspectTestRepairAdmission(snapshotArgs));denied(verifyTestRepairReplaySnapshot(attested));
+  writeFileSync(ledger,retainedLedger);
+ }
+ // The external attestation is retained as an exact canonical wire too;
+ // a changed wire with a matching recomputed hash still cannot verify.
+ const replacedBinding=JSON.parse(records[0].binding);replacedBinding[4]=Buffer.from('foreign external').toString('base64');
+ const edit=new DatabaseSync(ledger);try{edit.prepare('UPDATE consumed SET binding=?,external_wire_hash=?').run(JSON.stringify(replacedBinding),h('foreign external'));}finally{edit.close();}
+ denied(inspectTestRepairAdmission(snapshotArgs));denied(verifyTestRepairReplaySnapshot(attested));writeFileSync(ledger,retainedLedger);
+ // Restore a valid older ledger into the SAME inode: local verification
+ // alone cannot distinguish rollback. A separately retained signed snapshot
+ // rejects it. This is read-only evidence, not an integrated admission pin.
+ writeFileSync(ledger,initialLedger);
+ assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),initialSnapshot);
+ denied(inspectTestRepairAdmission({...snapshotArgs,expectedDigest:snapshot.digest}));
+ denied(verifyTestRepairReplaySnapshot(attested));
+ // Deliberately invoke the unpinned old admission interface on this isolated
+ // restored fixture: it cannot resist rollback yet. Kill child AFTER commit
+ // before it sends any reply; reopening must find exact consumed evidence.
+ assert.deepEqual(await attempt(true),{status:'killed-before-reply'});
+ assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),snapshot);
+ denied(recordCooperativeTestRepairIntent(rargs));
+ assert.deepEqual(verifyTestRepairReplaySnapshot(attested),{status:'independently-attested-replay-snapshot-only',digest:snapshot.digest,count:1});
+
  // New process or freshly signed nonce cannot consume the same stage twice.
  denied(recordCooperativeTestRepairIntent(rargs));assert.deepEqual(await attempt(),{status:'blocked'});
  const fresh={...repair,repairChallenge:h('fresh but same stage')};
