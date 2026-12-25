@@ -4,6 +4,7 @@
 // role approvals; no remote authority or externally fresh clock is supplied here.
 import {realpathSync,statSync,openSync,closeSync,unlinkSync,writeFileSync,readSync,fsyncSync,fstatSync,constants} from 'node:fs';
 import {dirname} from 'node:path';
+import {releaseOwnedStageLock} from './stage-lock.mjs';
 import {createHash,createPublicKey} from 'node:crypto';
 import {issuerID} from './receipt.mjs';
 import {openEpochOutbox} from './epoch-outbox.mjs';
@@ -83,7 +84,7 @@ function locked(args,fn){
  finally{
   try{if(a)a.close();}catch{result=blocked();}
   try{if(w)w.close();}catch{result=blocked();}
-  if(fd!==undefined){try{try{closeSync(fd);}finally{unlinkSync(lockPath);}}catch{result=blocked();}}
+  if(fd!==undefined&&!releaseOwnedStageLock(lockPath,fd))result=blocked();
  }
  return result;
 }

@@ -2,7 +2,8 @@
 // Independent retained pin + two separately verified durable transition heads
 // must agree with the exact SQLite snapshot being disclosed. The old raw and
 // single-witness test APIs are intentionally separate; do not use them as this gate.
-import {realpathSync,statSync,openSync,closeSync,unlinkSync} from 'node:fs';
+import {realpathSync,statSync,openSync} from 'node:fs';
+import {releaseOwnedStageLock} from './stage-lock.mjs';
 import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {openVerifiedTransitionHead} from './verified-transition-head.mjs';
 
@@ -49,9 +50,7 @@ export function readVerifiedTransitionPending(args={}){
   // Cleanup failure must not return a successful result.
   try{if(anchor)anchor.close();}catch{result=blocked();}
   try{if(witness)witness.close();}catch{result=blocked();}
-  if(fd!==undefined){
-   try{try{closeSync(fd);}finally{unlinkSync(lockPath);}}catch{result=blocked();}
-  }
+  if(fd!==undefined&&!releaseOwnedStageLock(lockPath,fd))result=blocked();
  }
  return result;
 }

@@ -1,8 +1,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,existsSync,readFileSync,writeFileSync,openSync,renameSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {reviewStageLock,releaseOwnedStageLock} from './stage-lock.mjs';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {issuerID} from './receipt.mjs';
@@ -136,4 +139,42 @@ test('conflicting or truncated archive and stale or foreign finalization never o
  rmSync(path);denied(finalizeVerifiedTransitionStage({...q,now:350}));assert.equal(existsSync(path),false);
  const lock=f.outboxPath+'.stage.lock';writeFileSync(lock,'foreign',{flag:'wx'});denied(finalizeVerifiedTransitionStage(q));assert.equal(readFileSync(lock,'utf8'),'foreign');assert.deepEqual(readFileSync(f.journal),j);
  rmSync(lock);assert.equal(finalizeVerifiedTransitionStage(q).status,'finalized');
+});
+
+function crashAt(op,target,args){
+ const serial=JSON.parse(JSON.stringify({...args,payerContext:undefined,witnessScope:undefined,anchorScope:undefined,receiptWire:undefined,witnessWire:undefined,anchorWire:undefined}));
+ for(const role of ['payerContext','witnessScope','anchorScope']){
+  const c=args[role].current,encode=k=>k.export({type:'spki',format:'der'}).toString('base64');
+  serial[role]={...args[role],current:{...c,ed:encode(c.ed),pq:encode(c.pq)}};
+ }
+ for(const field of ['receiptWire','witnessWire','anchorWire'])if(args[field])serial[field]=Buffer.from(args[field]).toString('base64');
+ const child=spawnSync(process.execPath,[fileURLToPath(new URL('./verified-transition-crash-child.mjs',import.meta.url))],{input:JSON.stringify({op,target,args:serial}),timeout:10000});
+ assert.equal(child.error,undefined);assert.equal(child.signal,'SIGKILL',String(child.stderr));
+}
+test('actual killed child leaves durable journal and lock; explicit stopped-fixture review before exact resume',t=>{
+ const f=fixture(t),path=f.outboxPath+'.stage.lock';
+ crashAt('stage',f.journal,f.q);
+ assert.equal(rows(f.outboxPath).length,0);assert.ok(existsSync(f.journal));
+ const review=reviewStageLock(path);assert.equal(review.status,'review-required');
+ denied(stageVerifiedTransition(f.q));assert.deepEqual(reviewStageLock(path),review);
+ // Parent has reaped this known, isolated test child; no other writers exist.
+ // This is manual fixture cleanup only, not production lock recovery.
+ rmSync(path);assert.equal(stageVerifiedTransition(f.q).status,'staged');assert.equal(rows(f.outboxPath).length,1);
+});
+test('actual killed finalizer retains archive and active journal; exact resume after manual stopped-fixture review',t=>{
+ const f=fixture(t),s=stageVerifiedTransition(f.q),a=approvals(f,s),r=recoverVerifiedTransitionStage(a),q={...a,pin:r.pin};
+ const path=f.journal+'.archive-'+r.pin.sequence+'-'+r.pin.actionHash,lock=f.outboxPath+'.stage.lock';
+ crashAt('finalize',path,q);assert.ok(existsSync(path));assert.ok(existsSync(f.journal));
+ const archived=readFileSync(path),review=reviewStageLock(lock);assert.equal(review.status,'review-required');
+ denied(finalizeVerifiedTransitionStage(q));assert.deepEqual(reviewStageLock(lock),review);
+ // Child reaped, isolated test only. Never auto-remove unknown writer's lock.
+ rmSync(lock);assert.equal(finalizeVerifiedTransitionStage(q).status,'finalized');
+ assert.equal(existsSync(f.journal),false);assert.deepEqual(readFileSync(path),archived);
+});
+test('lock release cannot remove a replacement already present at the original pathname',t=>{
+ const f=fixture(t),path=f.outboxPath+'.stage.lock',fd=openSync(path,'wx',0o600);
+ const own=reviewStageLock(path);renameSync(path,path+'.original');writeFileSync(path,'replacement',{flag:'wx'});
+ const replacement=reviewStageLock(path);assert.notDeepEqual(own,replacement);
+ assert.equal(releaseOwnedStageLock(path,fd),false);assert.deepEqual(reviewStageLock(path),replacement);
+ assert.equal(readFileSync(path,'utf8'),'replacement');
 });
