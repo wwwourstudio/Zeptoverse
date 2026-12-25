@@ -1,8 +1,8 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {createHash,generateKeyPairSync} from 'node:crypto';import {mkdtempSync,mkdirSync,rmSync,writeFileSync,readFileSync,existsSync,realpathSync,symlinkSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';import {spawn,spawnSync} from 'node:child_process';import {DatabaseSync} from 'node:sqlite';
 import {issueEpoch,encodeEpochWire} from './epoch-receipt.mjs';import {externalPinReviewIntent} from './external-pin-review.mjs';
-import {initializeTestRepairAdmission,inspectTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,testRepairReplaySnapshotIntent,recordTestRepairIntentAfterReview,withTestRepairAdmissionTransitionForCustody} from './test-repair-admission.mjs';
-import {initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead} from './test-successor-custody.mjs';
+import {initializeTestRepairAdmission,inspectTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,testRepairReplaySnapshotIntent,recordTestRepairIntentAfterReview,withTestRepairAdmissionTransitionForCustody,expectedTestRepairAdmissionTransition} from './test-repair-admission.mjs';
+import {initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead,testRepairPreAckIntent,testRepairPreAckCheckpointIntent,reconcileTestRepairPreAckWitness} from './test-successor-custody.mjs';
 const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKeyPairSync('ed25519'),pq:generateKeyPairSync('ml-dsa-65')});
 const scope=(n,k)=>({deployment:h('isolated fixture'),audience:h(n+' audience'),policyHash:h(n+' policy'),current:{principal:h(n),keyEpoch:0,ed:k.ed.publicKey,pq:k.pq.publicKey}});
 const wire=(i,k)=>encodeEpochWire(issueEpoch(i,k.ed.privateKey,k.pq.privateKey));const blocked=r=>assert.deepEqual(r,{status:'blocked'});
@@ -74,4 +74,67 @@ test('companion writer in independent process blocks local commit; pending succe
  assert.deepEqual(recordTestRepairIntentAfterReview({...second,expectedHeadDigest:a.next.digest}),{status:'test-repair-intent-recorded-only'});
  assert.equal(f.reconcile(a.next,204).status,'test-only-awaiting-successor-acknowledgement');
  f.intact();
+});
+
+test('independently retained prospective intent distinguishes pre-ack exact commit, ambiguity, rollback and acknowledgement',t=>{
+ const f=fixture(t),W=keys(),issuerScope=scope('independent external witness fixture',W);
+ const req=f.request('pre-ack crash',200),predecessor=inspectTestRepairAdmission(f.a);
+ const prospective=expectedTestRepairAdmissionTransition({...req,predecessor});
+ assert.equal(prospective.status,'test-only-prospective-admission-transition');
+ blocked(expectedTestRepairAdmissionTransition({...req,predecessor:{...predecessor,digest:h('foreign predecessor')}}));
+ blocked(expectedTestRepairAdmissionTransition({...req,predecessor,wire:Buffer.from('mismatch')}));
+ const transition=prospective.transition,base={transition,head:f.head,challenge:h('independently retained before dispatch'),observedAt:200,expiresAt:220};
+ const intent={...base,wire:wire(testRepairPreAckIntent({...base,issuerScope}),W)};
+ const a={...f.a,issuerScope,intent};
+ function checkpoint(progressFloor,head,now,challenge=h('fresh issuer challenge '+now+' '+progressFloor)){
+  const c={...a,progressFloor,expectedHeadDigest:head.digest,challenge,observedAt:now,expiresAt:now+20,now};
+  return {...c,wire:wire(testRepairPreAckCheckpointIntent(c),W)};
+ }
+ const before=checkpoint('intent-retained',f.head,201),oldLocal=readFileSync(f.local),oldCustody=readFileSync(f.custodyPath);
+ assert.deepEqual(reconcileTestRepairPreAckWitness(before),{status:'test-only-retained-intent-outcome-unknown',head:f.head});
+ blocked(reconcileTestRepairPreAckWitness({...before,now:202}));blocked(reconcileTestRepairPreAckWitness({...before,challenge:h('wrong')}));
+ blocked(reconcileTestRepairPreAckWitness({...before,issuerScope:f.a.ackScope}));
+ blocked(reconcileTestRepairPreAckWitness({...before,progressFloor:'successor-retained'}));
+ blocked(reconcileTestRepairPreAckWitness({...before,intent:{...intent,transition:{...transition,successor:{...transition.successor,digest:h('tamper')}}}}));
+ assert.deepEqual(readFileSync(f.local),oldLocal);assert.deepEqual(readFileSync(f.custodyPath),oldCustody);
+ // Actual full lower-level inert recorder process commits, then is killed
+ // before sending any response. The signed prospective intent was retained first.
+ const key=k=>k.export({type:'spki',format:'der'}).toString('base64'),ser={...req};
+ for(const n of ['scope','externalScope','pinScope','ackScope'])ser[n]={...ser[n],current:{...ser[n].current,ed:key(ser[n].current.ed),pq:key(ser[n].current.pq)}};
+ for(const n of ['wire','externalWire','pinWire'])ser[n]=Buffer.from(ser[n]).toString('base64');
+ const url=new URL('./test-repair-admission.mjs',import.meta.url).href;
+ const code=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordTestRepairIntentAfterReview} from ${JSON.stringify(url)};
+ const a=JSON.parse(readFileSync(0,'utf8'));const key=x=>createPublicKey({type:'spki',format:'der',key:Buffer.from(x,'base64')});
+ for(const n of ['scope','externalScope','pinScope','ackScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
+ for(const n of ['wire','externalWire','pinWire'])a[n]=Buffer.from(a[n],'base64');
+ const result=recordTestRepairIntentAfterReview(a);if(result.status==='test-repair-intent-recorded-only')process.kill(process.pid,'SIGKILL');console.log(JSON.stringify(result));`;
+ const killed=spawnSync(process.execPath,['--input-type=module','-e',code],{input:JSON.stringify(ser),encoding:'utf8',timeout:15000});
+ assert.equal(killed.error,undefined);assert.equal(killed.signal,'SIGKILL');assert.equal(killed.stdout,'');
+ const postCommit=readFileSync(f.local),pending=f.reconcile(f.head,201);
+ assert.equal(pending.status,'test-only-awaiting-successor-acknowledgement');assert.deepEqual(pending.transition,transition);
+ // Verify historical intent even after its original validity window; the
+ // separately signed current checkpoint must use genuinely trusted fresh time.
+ const known=checkpoint('successor-retained',f.head,230);
+ assert.deepEqual(reconcileTestRepairPreAckWitness(known),{status:'test-only-retained-intent-committed-awaiting-acknowledgement',head:f.head,transition});
+ assert.deepEqual(readFileSync(f.local),postCommit);assert.deepEqual(readFileSync(f.custodyPath),oldCustody);
+ blocked(reconcileTestRepairPreAckWitness(checkpoint('acknowledged',f.head,230)));
+ // Rollback before ack is not proof of nonexecution: if issuer has retained
+ // the observed successor, fail closed instead of authorizing re-dispatch.
+ writeFileSync(f.local,oldLocal);blocked(reconcileTestRepairPreAckWitness(known));
+ assert.deepEqual(reconcileTestRepairPreAckWitness(checkpoint('intent-retained',f.head,231)),{status:'test-only-retained-intent-outcome-unknown',head:f.head});
+ // A different exact, otherwise valid inert stage under the old local
+ // predecessor is a fork relative to the independently retained intent.
+ const alternate=f.request('fork after local pre-ack rollback',231);
+ assert.equal(recordTestRepairIntentAfterReview(alternate).status,'test-repair-intent-recorded-only');
+ blocked(reconcileTestRepairPreAckWitness(checkpoint('successor-retained',f.head,232)));
+ writeFileSync(f.local,postCommit);
+ // Only explicit independently signed acknowledgement changes companion.
+ const ack=f.ack(f.reconcile(f.head,232),233);
+ blocked(reconcileTestRepairPreAckWitness(checkpoint('acknowledged',ack.next,233)));
+ assert.deepEqual(recordTestRepairSuccessorAcknowledgement(ack.args),{status:'test-only-successor-acknowledged',head:ack.next});
+ const final=checkpoint('acknowledged',ack.next,234);
+ assert.deepEqual(reconcileTestRepairPreAckWitness(final),{status:'test-only-retained-intent-acknowledged',head:ack.next,transition});
+ const custodyCommitted=readFileSync(f.custodyPath);blocked(reconcileTestRepairPreAckWitness(known));
+ writeFileSync(f.custodyPath,oldCustody);blocked(reconcileTestRepairPreAckWitness(final));writeFileSync(f.custodyPath,custodyCommitted);
+ assert.deepEqual(reconcileTestRepairPreAckWitness(final),{status:'test-only-retained-intent-acknowledged',head:ack.next,transition});f.intact();
 });

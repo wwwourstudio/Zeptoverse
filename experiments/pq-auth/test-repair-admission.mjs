@@ -108,6 +108,37 @@ function verifiedPin(snapshot,{pinScope,pinChallenge,pinExpiresAt,now,pinWire}) 
  const expected=testRepairReplaySnapshotIntent({snapshot,challenge:pinChallenge,pinScope,observedAt:now,expiresAt:pinExpiresAt});
  return verifyEpochWire(pinWire,{current:pinScope.current,expected,now});
 }
+function stepDigest(previous,row){
+ return hash([DOMAIN,'snapshot-v3-step',previous,row.ordinal,row.stage_key,row.challenge,row.nonce,row.action_hash,row.review_digest,
+   row.external_wire_hash,row.repair_wire,row.consumed_at,row.binding,row.pin_challenge,row.pin_expires_at,row.pin_wire]);
+}
+// TEST ONLY prospective observation, not an admission check or authority.
+// Validate the supplied signed preimages and retained predecessor, then compute
+// the exact row-derived expected successor BEFORE dispatch. Does not verify
+// active stage review / current ledger alignment / historical replay uniqueness.
+export function expectedTestRepairAdmissionTransition(args={}){
+ try{
+  const {paths,scope,externalScope,pinScope,stagedId,targetPin,predecessor,now,pinChallenge,pinExpiresAt}=args;
+  independentPin(scope,externalScope,pinScope);
+  if(!exact(predecessor,['status','cap','clock','count','digest'])||predecessor.status!=='verified-local-replay-snapshot-only'||
+   !uint(predecessor.cap)||predecessor.cap<1||predecessor.cap>1_000_000||!uint(predecessor.count)||predecessor.count>=predecessor.cap||
+   !hex(predecessor.digest)||!Number.isSafeInteger(predecessor.clock)||(predecessor.count===0?predecessor.clock!==-1:predecessor.clock<0)||
+   !uint(now)||predecessor.clock>now||args.observedAt!==now||args.pinObservedAt!==now||testRepairStageKey({paths,stagedId,targetPin})!==args.stageKey||
+   !hex(pinChallenge)||pinChallenge===args.repairChallenge||pinChallenge===args.externalChallenge)return blocked();
+  wireHash(args.wire);wireHash(args.pinWire);
+  const raw=Buffer.from(args.wire),pinWire=Buffer.from(args.pinWire),expected=testRepairAdmissionIntent(args);
+  if(!verifyEpochWire(raw,{current:scope.current,expected,now})||
+    !verifyExternalPinReview({reviewDigest:args.reviewDigest,retainedPin:args.retainedPin,targetPin,roles:args.roles,challenge:args.externalChallenge,
+      scope:externalScope,observedAt:now,expiresAt:args.externalExpiresAt,now,wire:args.externalWire})||
+    !verifiedPin(predecessor,{pinScope,pinChallenge,pinExpiresAt,now,pinWire}))return blocked();
+  const row={ordinal:predecessor.count+1,stage_key:args.stageKey,challenge:args.repairChallenge,nonce:expected.nonce,action_hash:expected.actionHash,
+   review_digest:args.reviewDigest,external_wire_hash:wireHash(args.externalWire),repair_wire:raw.toString('base64'),consumed_at:now,
+   binding:binding(args),pin_challenge:pinChallenge,pin_expires_at:pinExpiresAt,pin_wire:pinWire.toString('base64')};
+  return {status:'test-only-prospective-admission-transition',transition:{predecessor:{...predecessor},successor:{
+    status:'verified-local-replay-snapshot-only',cap:predecessor.cap,clock:now,count:row.ordinal,digest:stepDigest(predecessor.digest,row)},
+    entry:{ordinal:row.ordinal,stageKey:row.stage_key,actionHash:row.action_hash,predecessorWireHash:wireHash(pinWire),consumedAt:now}}};
+ }catch{return blocked();}
+}
 function validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg,includeTerminal=false){
  independentPin(scope,externalScope,pinScope);
  const s=db.prepare('SELECT version,config,cap,clock FROM settings WHERE id=1').get();
@@ -137,8 +168,7 @@ function validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg,includeTerm
   challenges.add(row.challenge);nonces.add(row.nonce);stages.add(row.stage_key);pinChallenges.add(row.pin_challenge);
   const predecessor=includeTerminal?{status:'verified-local-replay-snapshot-only',cap:s.cap,clock:latest,count:seen,digest}:null;
   latest=observedAt;seen++;
-  digest=hash([DOMAIN,'snapshot-v3-step',digest,row.ordinal,row.stage_key,row.challenge,row.nonce,row.action_hash,row.review_digest,
-   row.external_wire_hash,row.repair_wire,row.consumed_at,row.binding,row.pin_challenge,row.pin_expires_at,row.pin_wire]);
+  digest=stepDigest(digest,row);
   if(includeTerminal)terminal={predecessor,successor:{status:'verified-local-replay-snapshot-only',cap:s.cap,clock:latest,count:seen,digest},entry:{ordinal:row.ordinal,stageKey:row.stage_key,actionHash:row.action_hash,predecessorWireHash:wireHash(pinWire),consumedAt:row.consumed_at}};
  }
  if(seen!==count||latest!==s.clock)throw Error('Replay clock mismatch');

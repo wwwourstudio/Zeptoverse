@@ -37,9 +37,9 @@ function nextHead(a,wire){const i=testRepairSuccessorAckIntent(a);if(!verifyWire
 // It permits read-only reconciliation if the reply is lost; no authority token.
 export function expectedTestRepairSuccessorHead(a){return nextHead(a,a.wire);}
 function genesis(config,snapshot){const x=snap(snapshot);if(x[2]!==0)throw Error('genesis');return {status:HEAD,digest:hash([D,'genesis',config,x]),snapshot,clock:-1};}
-function readHistory(db,cfg,ackScope){const s=db.prepare('SELECT * FROM settings WHERE id=1').get();if(db.prepare('SELECT COUNT(*) AS n FROM settings').get().n!==1||!s||s.version!==1||s.config!==cfg||typeof s.genesis!=='string'||s.genesis.length>500)throw Error('configuration');const g=JSON.parse(s.genesis);if(JSON.stringify(g)!==s.genesis)throw Error('genesis binding');let h=genesis(cfg,unsnap(g)),count=0;const seen=new Set();for(const row of db.prepare('SELECT * FROM acknowledgements ORDER BY ordinal').iterate()){
- if(++count!==row.ordinal||count>h.snapshot.cap||seen.has(row.challenge)||typeof row.binding!=='string'||row.binding.length>2000||typeof row.wire!=='string'||row.wire.length>10924)throw Error('history');const binding=JSON.parse(row.binding);if(JSON.stringify(binding)!==row.binding)throw Error('binding');const t=untransition(binding),raw=Buffer.from(row.wire,'base64');if(raw.toString('base64')!==row.wire)throw Error('wire encoding');h=nextHead({transition:t,head:h,challenge:row.challenge,observedAt:row.observed_at,expiresAt:row.expires_at,ackScope},raw);if(h.digest!==row.head_digest)throw Error('stored head');seen.add(row.challenge);
- }return h;}
+function readHistory(db,cfg,ackScope,includePrevious=false){const s=db.prepare('SELECT * FROM settings WHERE id=1').get();if(db.prepare('SELECT COUNT(*) AS n FROM settings').get().n!==1||!s||s.version!==1||s.config!==cfg||typeof s.genesis!=='string'||s.genesis.length>500)throw Error('configuration');const g=JSON.parse(s.genesis);if(JSON.stringify(g)!==s.genesis)throw Error('genesis binding');let h=genesis(cfg,unsnap(g)),previous=null,count=0;const seen=new Set();for(const row of db.prepare('SELECT * FROM acknowledgements ORDER BY ordinal').iterate()){
+ if(++count!==row.ordinal||count>h.snapshot.cap||seen.has(row.challenge)||typeof row.binding!=='string'||row.binding.length>2000||typeof row.wire!=='string'||row.wire.length>10924)throw Error('history');const binding=JSON.parse(row.binding);if(JSON.stringify(binding)!==row.binding)throw Error('binding');const t=untransition(binding),raw=Buffer.from(row.wire,'base64');if(raw.toString('base64')!==row.wire)throw Error('wire encoding');previous=h;h=nextHead({transition:t,head:h,challenge:row.challenge,observedAt:row.observed_at,expiresAt:row.expires_at,ackScope},raw);if(h.digest!==row.head_digest)throw Error('stored head');seen.add(row.challenge);
+ }return includePrevious?{head:h,previous}:h;}
 const aligned=(h)=>({status:'test-only-successor-acknowledged',head:h});
 function reconcile(obs,h){if(eq(snap(obs.snapshot),snap(h.snapshot)))return aligned(h);if(obs.transition&&eq(snap(obs.transition.predecessor),snap(h.snapshot))&&eq(snap(obs.transition.successor),snap(obs.snapshot)))return {status:'test-only-awaiting-successor-acknowledgement',head:h,transition:obs.transition};return blocked();}
 function access(a,write,fn){
@@ -76,4 +76,65 @@ export function withAlignedTestRepairSuccessorGuard(a,snapshot,record){
   return result;
  }catch{return blocked();}
  finally{if(db){if(begun)try{db.exec('ROLLBACK')}catch{}db.close();}}
+}
+
+// TEST ONLY independent external-witness evidence envelope. It supplies no
+// repair/admission authority. Fresh trusted challenge/time and monotonic
+// progress floor MUST come from independently retained issuer context.
+const WIT='zeptoverse.test-pre-ack-witness.v1';
+function independentIssuer(a){
+ const ids=roles(a),issuer=scopeID(a.issuerScope),key=k=>k.export({type:'spki',format:'der'}).toString('base64');
+ if(ids.some(x=>x[0]!==issuer[0]||x[1]===issuer[1]||x[2]===issuer[2]||x[3]===issuer[3])||
+ [a.scope,a.externalScope,a.pinScope,a.ackScope].some(s=>key(s.current.ed)===key(a.issuerScope.current.ed)||key(s.current.pq)===key(a.issuerScope.current.pq)))throw Error('independent issuer');
+ return issuer;
+}
+function witnessIntent(action,id,challenge,observedAt,expiresAt){
+ const actionHash=hash(action);
+ return {domain:DOMAIN_V2,deployment:id[0],audience:id[1],policyHash:id[2],principal:id[3],keyEpoch:id[4],keyID:id[5],actionHash,nonce:hash([WIT,'nonce',challenge,actionHash]),issuedAt:observedAt,expiresAt};
+}
+function timing(challenge,observedAt,expiresAt){if(!hex(challenge)||!uint(observedAt)||!uint(expiresAt)||expiresAt<=observedAt||expiresAt-observedAt>300000)throw Error('witness timing');}
+export function testRepairPreAckIntent({transition:t,head:h,issuerScope,challenge,observedAt,expiresAt}={}){
+ const id=scopeID(issuerScope),tr=transition(t),hd=head(h);timing(challenge,observedAt,expiresAt);
+ if(!eq(tr[0],hd[1])||observedAt!==t.entry.consumedAt||observedAt<h.clock)throw Error('prospective head');
+ return witnessIntent([WIT,'retain-before-dispatch-no-authority',id,hd,tr,challenge,observedAt,expiresAt],id,challenge,observedAt,expiresAt);
+}
+function retainedIntent(intent,issuerScope){
+ if(!exact(intent,['transition','head','challenge','observedAt','expiresAt','wire']))throw Error('retained intent fields');
+ const expected=testRepairPreAckIntent({...intent,issuerScope});wh(intent.wire);
+ if(!verifyEpochWire(intent.wire,{current:issuerScope.current,expected,now:intent.observedAt}))throw Error('historical retained intent signature');
+ return expected;
+}
+export function testRepairPreAckCheckpointIntent({intent,issuerScope,expectedHeadDigest,progressFloor,challenge,observedAt,expiresAt}={}){
+ const id=scopeID(issuerScope),old=retainedIntent(intent,issuerScope);timing(challenge,observedAt,expiresAt);
+ if(challenge===intent.challenge||observedAt<intent.observedAt||!hex(expectedHeadDigest)||
+ !['intent-retained','successor-retained','acknowledged'].includes(progressFloor))throw Error('checkpoint scope');
+ return witnessIntent([WIT,'fresh-retained-progress-no-authority',id,old.actionHash,wh(intent.wire),
+  expectedHeadDigest,progressFloor,challenge,observedAt,expiresAt],id,challenge,observedAt,expiresAt);
+}
+// Read only under the same local-first / companion-second lock order.
+// A retained intent with only predecessor visible is ambiguous, NOT retry permission.
+export function reconcileTestRepairPreAckWitness(a={}){
+ try{
+  independentIssuer(a);
+  if(!uint(a.now)||a.observedAt!==a.now)return blocked();
+  const intent=a.intent,expected=testRepairPreAckCheckpointIntent(a);
+  if(!verifyEpochWire(a.wire,{current:a.issuerScope.current,expected,now:a.now}))return blocked();
+  return access(a,false,(db,obs,h)=>{
+   const t=intent.transition,prior=intent.head;
+   const exactCommitted=obs.transition!==null&&eq(transition(obs.transition),transition(t))&&eq(snap(obs.snapshot),snap(t.successor));
+   if(eq(head(h),head(prior))){
+    if(eq(snap(obs.snapshot),snap(t.predecessor))&&a.progressFloor==='intent-retained')
+     return {status:'test-only-retained-intent-outcome-unknown',head:h};
+    if(exactCommitted&&a.progressFloor!=='acknowledged')
+     return {status:'test-only-retained-intent-committed-awaiting-acknowledgement',head:h,transition:obs.transition};
+    return blocked();
+   }
+   if(exactCommitted&&eq(snap(h.snapshot),snap(t.successor))){
+    const history=readHistory(db,pathConfig(a).config,a.ackScope,true);
+    if(history.previous&&eq(head(history.previous),head(prior))&&eq(head(history.head),head(h)))
+     return {status:'test-only-retained-intent-acknowledged',head:h,transition:obs.transition};
+   }
+   return blocked();
+  });
+ }catch{return blocked();}
 }
