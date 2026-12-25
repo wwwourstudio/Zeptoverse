@@ -261,8 +261,10 @@ function reviewCheckedStage(args,requireExternal,consumeRepair=false){
    const deployments=[witnessScope.deployment,anchorScope.deployment,payerContext.expected.deployment,review.supervisorScope.deployment,review.reviewerScope.deployment];
    if(requireExternal){authorities.push(args.externalScope.current);deployments.push(args.externalScope.deployment);}
    if(consumeRepair){
-    authorities.push(args.repairScope.current);deployments.push(args.repairScope.deployment);
-    if([witnessScope,anchorScope,payerContext.expected,review.supervisorScope,review.reviewerScope,args.externalScope].some(x=>x.audience===args.repairScope.audience||x.policyHash===args.repairScope.policyHash))return blocked();
+    authorities.push(args.repairScope.current,args.replayPinScope.current);deployments.push(args.repairScope.deployment,args.replayPinScope.deployment);
+    const old=[witnessScope,anchorScope,payerContext.expected,review.supervisorScope,review.reviewerScope,args.externalScope];
+    if(old.some(x=>x.audience===args.repairScope.audience||x.policyHash===args.repairScope.policyHash)||
+       [...old,args.repairScope].some(x=>x.audience===args.replayPinScope.audience||x.policyHash===args.replayPinScope.policyHash))return blocked();
    }
    if(new Set(deployments).size!==1||new Set(authorities.map(x=>x.principal)).size!==authorities.length||
       ['ed','pq'].some(k=>new Set(authorities.map(x=>x[k].export({type:'spki',format:'der'}).toString('base64'))).size!==authorities.length))return blocked();
@@ -300,7 +302,7 @@ function reviewCheckedStage(args,requireExternal,consumeRepair=false){
      const stageKey=testRepairStageKey({paths,stagedId:j.id,targetPin:target});
      return recordTestRepairIntentAfterReview({paths,stagedId:j.id,stageKey,reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,
        externalWire,externalChallenge:args.externalChallenge,externalExpiresAt:args.externalExpiresAt,
-       repairChallenge:args.repairChallenge,scope:args.repairScope,externalScope:args.externalScope,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
+       repairChallenge:args.repairChallenge,scope:args.repairScope,externalScope:args.externalScope,pinScope:args.replayPinScope,pinChallenge:args.replayPinChallenge,pinObservedAt:args.replayPinObservedAt,pinExpiresAt:args.replayPinExpiresAt,pinWire:args.replayPinWire,observedAt:now,expiresAt:args.repairExpiresAt,now,wire:args.repairWire});
     }
     return {status:'externally-attested-stage-review-only',digest:stamped.digest,roles};
    }

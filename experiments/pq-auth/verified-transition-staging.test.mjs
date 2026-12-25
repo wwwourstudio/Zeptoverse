@@ -15,7 +15,7 @@ import {initializeEpochOutbox,openEpochOutbox} from './epoch-outbox.mjs';
 import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
 import {externalPinReviewIntent,verifyExternalPinReview} from './external-pin-review.mjs';
-import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot} from './test-repair-admission.mjs';
+import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot,recordTestRepairIntentAfterReview} from './test-repair-admission.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
@@ -267,16 +267,24 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const repair={stageKey,reviewDigest:i.digest,retainedPin:q.pin,targetPin,roles:['prior','prior'],
    externalWire:signedExternal.externalWire,externalChallenge,externalExpiresAt,repairChallenge,scope:repairScope,observedAt:q.now,expiresAt:repairExpiresAt};
  const repairWire=wire(testRepairAdmissionIntent(repair),K);
- const rargs={...signedExternal,repairScope,repairChallenge,repairExpiresAt,repairWire};
+ let rargs={...signedExternal,repairScope,repairChallenge,repairExpiresAt,repairWire};
  const ledger=f.outboxPath+'.test-repair-admission.sqlite';
  denied(recordCooperativeTestRepairIntent(rargs));assert.equal(existsSync(ledger),false);
- initializeTestRepairAdmission({paths,scope:repairScope,cap:2});
- assert.throws(()=>initializeTestRepairAdmission({paths,scope:repairScope,cap:2}));
+ const pinKeys=keys(),pinScope=scope('independent-replay-pin',pinKeys);
+ initializeTestRepairAdmission({paths,scope:repairScope,externalScope,pinScope,cap:2});
+ assert.throws(()=>initializeTestRepairAdmission({paths,scope:repairScope,externalScope,pinScope,cap:2}));
  const inspectLedger=()=>{const db=new DatabaseSync(ledger,{readOnly:true});try{return db.prepare('SELECT * FROM consumed').all();}finally{db.close();}};
- const snapshotArgs={paths,scope:repairScope,externalScope};
+ const snapshotArgs={paths,scope:repairScope,externalScope,pinScope};
  const initialSnapshot=inspectTestRepairAdmission(snapshotArgs);
  assert.equal(initialSnapshot.status,'verified-local-replay-snapshot-only');assert.equal(initialSnapshot.count,0);
  const initialLedger=readFileSync(ledger);
+ denied(recordCooperativeTestRepairIntent(rargs)); // missing independent pin
+ const replayPinChallenge=h('independent predecessor pin challenge'),replayPinExpiresAt=q.now+20;
+ const replayPinWire=wire(testRepairReplaySnapshotIntent({snapshot:initialSnapshot,pinScope,challenge:replayPinChallenge,observedAt:q.now,expiresAt:replayPinExpiresAt}),pinKeys);
+ rargs={...rargs,replayPinScope:pinScope,replayPinChallenge,replayPinObservedAt:q.now,replayPinExpiresAt,replayPinWire};
+ for(const bad of [{...rargs,replayPinScope:reviewerScope},{...rargs,replayPinScope:repairScope},
+ {...rargs,replayPinObservedAt:q.now-1},{...rargs,replayPinChallenge:repairChallenge},{...rargs,replayPinChallenge:externalChallenge},
+ {...rargs,replayPinChallenge:h('wrong pin challenge')},{...rargs,replayPinExpiresAt:q.now},{...rargs,replayPinWire:repairWire}])denied(recordCooperativeTestRepairIntent(bad));
  assert.equal(inspectLedger().length,0);
  // Old review cannot consume even when handed a valid repair signature.
  assert.deepEqual(reviewExternallyAttestedCooperativeStage(rargs),result);assert.equal(inspectLedger().length,0);
@@ -312,18 +320,18 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const serial=JSON.parse(JSON.stringify(rargs));
  const encodeKey=k=>k.export({type:'spki',format:'der'}).toString('base64');
  const encScope=x=>({...x,current:{...x.current,ed:encodeKey(x.current.ed),pq:encodeKey(x.current.pq)}});
- for(const role of ['payerContext','witnessScope','anchorScope','externalScope','repairScope'])serial[role]=encScope(rargs[role]);
+ for(const role of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope'])serial[role]=encScope(rargs[role]);
  serial.review={...serial.review,supervisorScope:encScope(rargs.review.supervisorScope),reviewerScope:encScope(rargs.review.reviewerScope),
   supervisorWire:Buffer.from(rargs.review.supervisorWire).toString('base64'),reviewerWire:Buffer.from(rargs.review.reviewerWire).toString('base64')};
- for(const field of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire'])serial[field]=Buffer.from(rargs[field]).toString('base64');
+ for(const field of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire','replayPinWire'])serial[field]=Buffer.from(rargs[field]).toString('base64');
  const wrapperURL=new URL('./cooperative-transition-fixture.mjs',import.meta.url).href;
  const childCode=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordCooperativeTestRepairIntent} from ${JSON.stringify(wrapperURL)};
  const a=JSON.parse(readFileSync(0,'utf8'));const dec=k=>createPublicKey({key:Buffer.from(k,'base64'),type:'spki',format:'der'});
  const scope=s=>({...s,current:{...s.current,ed:dec(s.current.ed),pq:dec(s.current.pq)}});
- for(const k of ['payerContext','witnessScope','anchorScope','externalScope','repairScope'])a[k]=scope(a[k]);
+ for(const k of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope'])a[k]=scope(a[k]);
  for(const k of ['supervisorScope','reviewerScope'])a.review[k]=scope(a.review[k]);
  for(const k of ['supervisorWire','reviewerWire'])a.review[k]=Buffer.from(a.review[k],'base64');
- for(const k of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire'])a[k]=Buffer.from(a[k],'base64');
+ for(const k of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire','replayPinWire'])a[k]=Buffer.from(a[k],'base64');
  const result=recordCooperativeTestRepairIntent(a);
  if(process.env.TEST_CRASH_AFTER_COMMIT==='1'&&result.status==='test-repair-intent-recorded-only')process.kill(process.pid,'SIGKILL');
  console.log(JSON.stringify(result));`;
@@ -341,7 +349,7 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  assert.equal(records[0].consumed_at,q.now);
  const snapshot=inspectTestRepairAdmission(snapshotArgs);
  assert.equal(snapshot.count,1);assert.equal(snapshot.clock,q.now);assert.notEqual(snapshot.digest,initialSnapshot.digest);
- const retainedLedger=readFileSync(ledger),pinKeys=keys(),pinScope=scope('independent-replay-pin',pinKeys);
+ const retainedLedger=readFileSync(ledger);
  const pinArgs={...snapshotArgs,pinScope,challenge:h('separate replay witness challenge'),observedAt:q.now+1,expiresAt:q.now+20,now:q.now+1};
  const pinWire=wire(testRepairReplaySnapshotIntent({...pinArgs,snapshot}),pinKeys);
  const attested={...pinArgs,wire:pinWire};
@@ -351,7 +359,7 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  assert.deepEqual(readFileSync(ledger),retainedLedger);
  // Stored historical signatures cannot be silently accepted as fresh
  // permission. Detect mutation of either signed wire, exact binding, clock.
- for(const statement of ["UPDATE consumed SET repair_wire='YQ=='","UPDATE consumed SET binding='[]'","UPDATE consumed SET external_wire_hash='"+h('foreign')+"'","UPDATE settings SET clock=clock+1","UPDATE settings SET version=1","DELETE FROM consumed"]){
+ for(const statement of ["UPDATE consumed SET repair_wire='YQ=='","UPDATE consumed SET binding='[]'","UPDATE consumed SET external_wire_hash='"+h('foreign')+"'","UPDATE settings SET clock=clock+1","UPDATE settings SET version=2","DELETE FROM consumed","UPDATE consumed SET pin_wire='YQ=='","UPDATE consumed SET ordinal=2","UPDATE consumed SET pin_challenge='"+h("foreign pin")+"'"]){
   sql(ledger,statement);
   denied(inspectTestRepairAdmission(snapshotArgs));denied(verifyTestRepairReplaySnapshot(attested));
   writeFileSync(ledger,retainedLedger);
@@ -368,9 +376,16 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),initialSnapshot);
  denied(inspectTestRepairAdmission({...snapshotArgs,expectedDigest:snapshot.digest}));
  denied(verifyTestRepairReplaySnapshot(attested));
- // Deliberately invoke the unpinned old admission interface on this isolated
- // restored fixture: it cannot resist rollback yet. Kill child AFTER commit
- // before it sends any reply; reopening must find exact consumed evidence.
+ // Latest independently retained pin is required inside the admission
+ // transaction, at exact current time and with its own challenge.
+ const latestChallenge=h('latest retained predecessor'),latestWire=wire(testRepairReplaySnapshotIntent({
+   snapshot,pinScope,challenge:latestChallenge,observedAt:q.now,expiresAt:replayPinExpiresAt}),pinKeys);
+ denied(recordCooperativeTestRepairIntent({...rargs,replayPinChallenge:latestChallenge,replayPinWire:latestWire}));
+ denied(recordCooperativeTestRepairIntent({...rargs,replayPinWire:undefined}));
+ // Explicit negative trust-boundary control: replay the ENTIRE old independently
+ // trusted snapshot, clock/challenge and old ledger; a local recorder cannot
+ // distinguish their restoration. Kill child AFTER commit before any reply;
+ // reopening finds exact consumed evidence. No actual repair is performed.
  assert.deepEqual(await attempt(true),{status:'killed-before-reply'});
  assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),snapshot);
  denied(recordCooperativeTestRepairIntent(rargs));
@@ -438,4 +453,56 @@ test('test repair intent binds actual stage, exact external wire and independent
   assert.notEqual(testRepairAdmissionIntent(y).actionHash,original.actionHash);
  for(const y of [{...x,repairChallenge:x.externalChallenge},{...x,expiresAt:x.observedAt},{...x,expiresAt:x.externalExpiresAt+1},{...x,targetPin:{...x.targetPin,sequence:6}}])
   assert.throws(()=>testRepairAdmissionIntent(y));
+});
+
+test('isolated replay recorder CAS rejects concurrent same snapshot on distinct inert stage preimages',async t=>{
+ // This deliberately exercises only the internal fixture ledger boundary,
+ // not the full wrapper or a valid stopped stage. No actual repair exists.
+ const f=fixture(t),paths=[f.outboxPath,f.witnessPath,f.anchorPath],before=paths.map(p=>readFileSync(p));
+ const K=keys(),E=keys(),R=keys(),repair=scope('inert recorder repair',K),external=scope('inert recorder external',E),pinScope=scope('inert recorder retained snapshot',R);
+ const a={paths,scope:repair,externalScope:external,pinScope};
+ initializeTestRepairAdmission({...a,cap:3});
+ const initial=inspectTestRepairAdmission(a),now=200,pinExpiresAt=250;
+ function signedPin(snapshot,pinChallenge){
+  return {pinChallenge,pinObservedAt:now,pinExpiresAt,pinWire:wire(testRepairReplaySnapshotIntent({snapshot,pinScope,challenge:pinChallenge,observedAt:now,expiresAt:pinExpiresAt}),R)};
+ }
+ function requestRecord(name,replay){
+  const stagedId=h(name+' staged'),retainedPin={sequence:0,actionHash:h(name+' prior'),snapshotDigest:h(name+' prior snapshot')},
+   targetPin={sequence:1,actionHash:h(name+' target'),snapshotDigest:h(name+' target snapshot')},roles=['prior','target'],
+   reviewDigest=h(name+' inert review'),externalChallenge=h(name+' external challenge'),externalExpiresAt=250,repairChallenge=h(name+' separate repair challenge'),expiresAt=240;
+  const externalWire=wire(externalPinReviewIntent({reviewDigest,retainedPin,targetPin,roles,challenge:externalChallenge,scope:external,observedAt:now,expiresAt:externalExpiresAt}),E);
+  const req={...a,stagedId,stageKey:testRepairStageKey({paths,stagedId,targetPin}),retainedPin,targetPin,roles,reviewDigest,externalChallenge,externalExpiresAt,externalWire,repairChallenge,expiresAt,observedAt:now,now,...replay};
+  return {...req,wire:wire(testRepairAdmissionIntent(req),K)};
+ }
+ const shared=signedPin(initial,h('distinct stages same retained pin')),req=[requestRecord('A',shared),requestRecord('B',shared)];
+ const key=k=>k.export({type:'spki',format:'der'}).toString('base64');
+ const serScope=x=>({...x,current:{...x.current,ed:key(x.current.ed),pq:key(x.current.pq)}});
+ const url=new URL('./test-repair-admission.mjs',import.meta.url).href;
+ const childCode=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordTestRepairIntentAfterReview} from ${JSON.stringify(url)};
+ const a=JSON.parse(readFileSync(0,'utf8'));const key=x=>createPublicKey({key:Buffer.from(x,'base64'),type:'spki',format:'der'});
+ for(const n of ['scope','externalScope','pinScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
+ for(const k of ['wire','externalWire','pinWire'])a[k]=Buffer.from(a[k],'base64');
+ console.log(JSON.stringify(recordTestRepairIntentAfterReview(a)));`;
+ function run(r){return new Promise((resolve,reject)=>{
+  const x={...r};for(const n of ['scope','externalScope','pinScope'])x[n]=serScope(x[n]);for(const k of ['wire','externalWire','pinWire'])x[k]=Buffer.from(x[k]).toString('base64');
+  const child=spawn(process.execPath,['--input-type=module','-e',childCode],{stdio:['pipe','pipe','pipe']});let out='',err='';
+  const timer=setTimeout(()=>{child.kill('SIGKILL');reject(Error('fixture child timeout'));},15000);
+  child.stdout.on('data',s=>out+=s);child.stderr.on('data',s=>err+=s);child.on('error',reject);
+  child.on('close',code=>{clearTimeout(timer);try{assert.equal(code,0,err);resolve(JSON.parse(out));}catch(e){reject(e);}});
+  child.stdin.end(JSON.stringify(x));
+ });}
+ const outcomes=await Promise.all(req.map(run));assert.deepEqual(outcomes.map(x=>x.status).sort(),['blocked','test-repair-intent-recorded-only']);
+ const latest=inspectTestRepairAdmission(a);assert.equal(latest.count,1);assert.notEqual(latest.digest,initial.digest);
+ const loser=req[outcomes.findIndex(x=>x.status==='blocked')];
+ denied(recordTestRepairIntentAfterReview(loser)); // distinct stage with valid but stale pin
+ denied(recordTestRepairIntentAfterReview({...loser,...signedPin(latest,shared.pinChallenge)})); // pin challenge reuse
+ const fresh={...loser,...signedPin(latest,h('fresh successor pin'))};
+ assert.deepEqual(recordTestRepairIntentAfterReview(fresh),{status:'test-repair-intent-recorded-only'});
+ const successor=inspectTestRepairAdmission(a);assert.equal(successor.count,2);assert.notEqual(successor.digest,latest.digest);
+ denied(recordTestRepairIntentAfterReview(fresh));
+ const ledger=paths[0]+'.test-repair-admission.sqlite',bytes=readFileSync(ledger);
+ sql(ledger,'UPDATE consumed SET ordinal=3 WHERE ordinal=2');
+ denied(inspectTestRepairAdmission(a));writeFileSync(ledger,bytes);
+ assert.deepEqual(inspectTestRepairAdmission(a),successor);
+ assert.deepEqual(paths.map(p=>readFileSync(p)),before);
 });
