@@ -12,7 +12,7 @@ import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {transitionApprovalIntents} from './transition-approval.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
-import {stageVerifiedTransition,recoverVerifiedTransitionStage} from './verified-transition-staging.mjs';
+import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
 
 const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKeyPairSync('ed25519'),pq:generateKeyPairSync('ml-dsa-65')});
 const P=keys(),W=keys(),A=keys();
@@ -36,7 +36,7 @@ function fixture(t){
 }
 function approvals(f,staged,now=202){
  assert.equal(staged.status,'staged');const {head,prior,nextDigest,receiptWire}=staged.proposal;
- const issuedAt=201,expiresAt=350;
+ const issuedAt=f.q.payerContext.now+1,expiresAt=issuedAt+149;
  const i=transitionApprovalIntents({head,prior,nextDigest,receiptWire,payerContext:f.q.payerContext,witnessScope:ws,anchorScope:as,issuedAt,expiresAt});
  return {...f.q,now,issuedAt,expiresAt,witnessWire:wire(i.witness,W),anchorWire:wire(i.anchor,A)};
 }
@@ -100,4 +100,40 @@ test('missing, corrupt or substituted journal and raw outbox mutation cannot tri
 test('foreign stage lock is retained and no journal or append is created',t=>{
  const f=fixture(t),path=f.outboxPath+'.stage.lock';writeFileSync(path,'another writer',{flag:'wx'});
  denied(stageVerifiedTransition(f.q));assert.equal(readFileSync(path,'utf8'),'another writer');assert.equal(rows(f.outboxPath).length,0);assert.equal(existsSync(f.journal),false);
+});
+
+test('archive finalization preserves exact evidence, resumes archive-before-unlink and opens a second wrapper-only stage',t=>{
+ const f=fixture(t),one=stageVerifiedTransition(f.q),a=approvals(f,one),r=recoverVerifiedTransitionStage(a),q={...a,pin:r.pin};
+ const j=readFileSync(f.journal),path=f.journal+'.archive-'+r.pin.sequence+'-'+r.pin.actionHash;
+ denied(finalizeVerifiedTransitionStage(a));assert.ok(existsSync(f.journal));assert.equal(existsSync(path),false);
+ denied(finalizeVerifiedTransitionStage({...q,anchorWire:q.witnessWire}));
+ assert.deepEqual(finalizeVerifiedTransitionStage(q),{status:'finalized',pin:r.pin});assert.equal(existsSync(f.journal),false);
+ const archived=readFileSync(path),record=JSON.parse(archived);
+ assert.equal(record.journal.id,one.proposal.id);assert.equal(record.witnessWire,q.witnessWire.toString('base64'));
+ assert.deepEqual(finalizeVerifiedTransitionStage(q),{status:'finalized',pin:r.pin});
+ // Model interruption after complete archive fsync but before active journal unlink.
+ writeFileSync(f.journal,j,{flag:'wx'});assert.deepEqual(finalizeVerifiedTransitionStage(q),{status:'finalized',pin:r.pin});
+ assert.deepEqual(readFileSync(path),archived);assert.equal(existsSync(f.journal),false);
+ const second={...f.common,pin:r.pin,...request('second',260)};
+ // No archive or corrupted evidence must not silently open another stage.
+ rmSync(path);denied(stageVerifiedTransition(second));assert.equal(rows(f.outboxPath).length,1);
+ writeFileSync(path,'{}',{flag:'wx'});denied(stageVerifiedTransition(second));assert.equal(rows(f.outboxPath).length,1);
+ const forged={...record,witnessWire:record.anchorWire};writeFileSync(path,JSON.stringify(forged));
+ denied(stageVerifiedTransition(second));assert.equal(rows(f.outboxPath).length,1);
+ writeFileSync(path,archived);
+ const two=stageVerifiedTransition(second);assert.equal(two.status,'staged');assert.equal(rows(f.outboxPath).length,2);
+ denied(finalizeVerifiedTransitionStage(q)); // old pin cannot close the new journal
+ const a2=approvals({...f,q:second},two,262),r2=recoverVerifiedTransitionStage(a2);assert.equal(r2.status,'awaiting-retained-pin');
+ const q2={...a2,pin:r2.pin};assert.deepEqual(finalizeVerifiedTransitionStage(q2),{status:'finalized',pin:r2.pin});
+ assert.equal(f.read(r2.pin,262).pending.length,2);assert.deepEqual(readFileSync(path),archived);
+ assert.equal(existsSync(f.journal+'.archive-'+r2.pin.sequence+'-'+r2.pin.actionHash),true);
+});
+test('conflicting or truncated archive and stale or foreign finalization never overwrite evidence',t=>{
+ const f=fixture(t),s=stageVerifiedTransition(f.q),a=approvals(f,s),r=recoverVerifiedTransitionStage(a),q={...a,pin:r.pin};
+ const path=f.journal+'.archive-'+r.pin.sequence+'-'+r.pin.actionHash,j=readFileSync(f.journal);
+ writeFileSync(path,'{"truncated":',{flag:'wx'});denied(finalizeVerifiedTransitionStage(q));assert.equal(readFileSync(path,'utf8'),'{"truncated":');assert.deepEqual(readFileSync(f.journal),j);
+ rmSync(path);writeFileSync(path,'{}',{flag:'wx'});denied(finalizeVerifiedTransitionStage(q));assert.equal(readFileSync(path,'utf8'),'{}');
+ rmSync(path);denied(finalizeVerifiedTransitionStage({...q,now:350}));assert.equal(existsSync(path),false);
+ const lock=f.outboxPath+'.stage.lock';writeFileSync(lock,'foreign',{flag:'wx'});denied(finalizeVerifiedTransitionStage(q));assert.equal(readFileSync(lock,'utf8'),'foreign');assert.deepEqual(readFileSync(f.journal),j);
+ rmSync(lock);assert.equal(finalizeVerifiedTransitionStage(q).status,'finalized');
 });

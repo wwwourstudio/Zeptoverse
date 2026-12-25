@@ -4,7 +4,7 @@
 // role approvals; no remote authority or externally fresh clock is supplied here.
 import {realpathSync,statSync,openSync,closeSync,unlinkSync,writeFileSync,readSync,fsyncSync,fstatSync,constants} from 'node:fs';
 import {dirname} from 'node:path';
-import {createHash} from 'node:crypto';
+import {createHash,createPublicKey} from 'node:crypto';
 import {issuerID} from './receipt.mjs';
 import {openEpochOutbox} from './epoch-outbox.mjs';
 import {captureTransitionSnapshot,snapshotDigest,planAppendTransition} from './epoch-transition.mjs';
@@ -41,7 +41,7 @@ function writeJournal(path,journal){
  try{writeFileSync(fd,data);fsyncSync(fd);}finally{closeSync(fd);}
  syncDirectory(path);
 }
-function readJournal(path){
+function readCanonical(path){
  let fd;
  try{fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);}catch(e){if(e.code==='ENOENT')return null;throw e;}
  try{
@@ -50,12 +50,17 @@ function readJournal(path){
   while(used<data.length){const n=readSync(fd,data,used,data.length-used,null);if(!n)throw Error('Truncated staging journal');used+=n;}
   if(readSync(fd,Buffer.alloc(1),0,1,null)!==0)throw Error('Staging journal grew');
   const j=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data));
-  if(!exact(j,journalKeys)||j.version!==1||!validPin(j.head)||!hex(j.scope)||!uint(j.payerNow)||
-     ![j.nextDigest,j.id,j.receiptSha256].every(hex)||typeof j.receiptWire!=='string'||
-     j.receiptWire.length>10924||!data.equals(Buffer.from(JSON.stringify(j))))throw Error('Invalid canonical staging journal');
+  if(j===null||typeof j!=='object'||Array.isArray(j)||!data.equals(Buffer.from(JSON.stringify(j))))throw Error('Invalid canonical data');
   return j;
  }finally{closeSync(fd);}
 }
+function validJournal(j){
+  if(!exact(j,journalKeys)||j.version!==1||!validPin(j.head)||!hex(j.scope)||!uint(j.payerNow)||
+     ![j.nextDigest,j.id,j.receiptSha256].every(hex)||typeof j.receiptWire!=='string'||
+     j.receiptWire.length>10924)throw Error('Invalid canonical staging journal');
+  return j;
+}
+function readJournal(path){const j=readCanonical(path);return j===null?null:validJournal(j);}
 function locked(args,fn){
  if(!args||typeof args!=='object'||Array.isArray(args))return blocked();
  const {outboxPath,witnessPath,anchorPath,witnessScope,anchorScope,genesisDigest,pin,now}=args;
@@ -94,6 +99,26 @@ function proofFor(j,ctx,wire,payerContext,args){
  if(!proof||proof.id!==j.id||proof.nextDigest!==j.nextDigest||proof.receiptSha256!==j.receiptSha256)return null;
  return proof;
 }
+const archivePathFor=ctx=>ctx.journalPath+'.archive-'+ctx.head.sequence+'-'+ctx.head.actionHash;
+function decoded(s,cap){
+ if(typeof s!=='string'||s.length>Math.ceil(cap/3)*4)throw Error('Invalid encoded evidence');
+ const b=Buffer.from(s,'base64');
+ if(!b.length||b.length>cap||b.toString('base64')!==s)throw Error('Invalid encoded evidence');
+ return b;
+}
+function archivedPrior(ctx,args){
+ if(ctx.head.sequence===0)return true;
+ const r=readCanonical(archivePathFor(ctx));
+ if(!exact(r,['version','pin','journal','payerContext','issuedAt','expiresAt','witnessWire','anchorWire'])||r.version!==1||!same(r.pin,ctx.head))return false;
+ const j=validJournal(r.journal),c=r.payerContext;
+ if(!exact(c,['current','expected','now'])||!exact(c.current,['principal','keyEpoch','ed','pq']))return false;
+ const k=x=>createPublicKey({key:decoded(x,4096),type:'spki',format:'der'});
+ const payerContext={current:{...c.current,ed:k(c.current.ed),pq:k(c.current.pq)},expected:c.expected,now:c.now};
+ const wire=decoded(j.receiptWire,8192);
+ if(!proofFor(j,ctx,wire,payerContext,args)||!uint(r.issuedAt)||r.issuedAt>args.now)return false;
+ const proof=verifyTransitionApprovals({prior:j.prior,receiptWire:wire,nextDigest:j.nextDigest,issuedAt:r.issuedAt,expiresAt:r.expiresAt,witnessWire:decoded(r.witnessWire,8192),anchorWire:decoded(r.anchorWire,8192),now:r.issuedAt,head:j.head,payerContext,witnessScope:args.witnessScope,anchorScope:args.anchorScope});
+ return !!proof&&same(ctx.head,{sequence:proof.sequence,actionHash:proof.actionHash,snapshotDigest:proof.snapshotDigest});
+}
 function proposal(j,wire){return {head:j.head,prior:j.prior,receiptWire:wire,nextDigest:j.nextDigest,id:j.id};}
 
 // Save the canonical inert proposal *before* modifying the outbox. Caller
@@ -103,7 +128,7 @@ function proposal(j,wire){return {head:j.head,prior:j.prior,receiptWire:wire,nex
 export function stageVerifiedTransition(args={}){
  return locked(args,ctx=>{
   const {payerContext,now,witnessScope,anchorScope}=args,wire=wireCopy(args.receiptWire);
-  if(!approvedPrior(ctx,now)||!uint(payerContext?.now)||payerContext.now>now)return blocked();
+  if(!approvedPrior(ctx,now)||!archivedPrior(ctx,args)||!uint(payerContext?.now)||payerContext.now>now)return blocked();
   let journal=readJournal(ctx.journalPath);
   if(journal===null){
    if(payerContext.now!==now||now===Number.MAX_SAFE_INTEGER||!verifyEpochWire(wire,payerContext))return blocked();
@@ -165,5 +190,43 @@ export function recoverVerifiedTransitionStage(args={}){
   // Retain the journal even after agreement. Archive/finalization is a
   // separate review; the next append cannot quietly overwrite this evidence.
   return {status:after()?'anchored':'awaiting-retained-pin',pin:target};
+ });
+}
+
+// Finalize only against the separately retained exact successor while both
+// independent role stores and the current snapshot still agree. The archive
+// is immutable cooperative fixture evidence, not an external trust anchor.
+export function finalizeVerifiedTransitionStage(args={}){
+ return locked(args,ctx=>{
+  const {payerContext,now,witnessScope,anchorScope,issuedAt,expiresAt}=args;
+  if(ctx.head.sequence===0||!approvedPrior(ctx,now))return blocked();
+  const archivePath=archivePathFor(ctx);
+  const active=readJournal(ctx.journalPath),existing=readCanonical(archivePath);
+  if(!active&&!existing)return blocked();
+  const j=active??validJournal(existing.journal);
+  const wire=wireCopy(args.receiptWire),witnessWire=wireCopy(args.witnessWire),anchorWire=wireCopy(args.anchorWire);
+  if(!proofFor(j,ctx,wire,payerContext,args)||payerContext.now>now||
+     snapshotDigest(captureTransitionSnapshot(ctx.path))!==j.nextDigest)return blocked();
+  const proof=verifyTransitionApprovals({prior:j.prior,receiptWire:wire,nextDigest:j.nextDigest,issuedAt,expiresAt,witnessWire,anchorWire,now,head:j.head,payerContext,witnessScope,anchorScope});
+  if(!proof||!same(ctx.head,{sequence:proof.sequence,actionHash:proof.actionHash,snapshotDigest:proof.snapshotDigest}))return blocked();
+  const key=k=>k.export({type:'spki',format:'der'}).toString('base64');
+  const current=payerContext.current;
+  const record={version:1,pin:ctx.head,journal:j,payerContext:{current:{principal:current.principal,keyEpoch:current.keyEpoch,ed:key(current.ed),pq:key(current.pq)},expected:payerContext.expected,now:payerContext.now},issuedAt,expiresAt,witnessWire:witnessWire.toString('base64'),anchorWire:anchorWire.toString('base64')};
+  if(existing!==null&&JSON.stringify(existing)!==JSON.stringify(record))return blocked();
+  if(existing===null)writeJournal(archivePath,record);
+  // Resume after archive creation but before unlink. Re-establish file and
+  // directory durability on both paths; never remove the archive.
+  const archiveFD=openSync(archivePath,constants.O_RDONLY|constants.O_NOFOLLOW);
+  try{fsyncSync(archiveFD);}finally{closeSync(archiveFD);}
+  syncDirectory(archivePath);
+  if(JSON.stringify(readCanonical(archivePath))!==JSON.stringify(record)||
+     !ctx.filesUnchanged()||!approvedPrior(ctx,now)||
+     snapshotDigest(captureTransitionSnapshot(ctx.path))!==ctx.head.snapshotDigest)return blocked();
+  if(active){
+   if(JSON.stringify(readJournal(ctx.journalPath))!==JSON.stringify(j))return blocked();
+   unlinkSync(ctx.journalPath);
+   syncDirectory(ctx.journalPath);
+  }
+  return {status:'finalized',pin:ctx.head};
  });
 }
