@@ -12,16 +12,22 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use zeptoverse::webauthn::{parse_public_key, Assertion, Passkey};
+use zeptoverse::approver::{ApproverKey, ApproverSig, KeySpec};
+use zeptoverse::webauthn::Assertion;
 
-/// Bytes written as hex: a passkey assertion, an Ed25519 signature or an Ed25519 key.
+/// Bytes written as hex: an approver's signature (a passkey's or ML-DSA's), an Ed25519 signature or an Ed25519 key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Hex(pub String);
 
+impl From<ApproverSig> for Hex {
+    fn from(s: ApproverSig) -> Hex {
+        Hex(s.to_hex())
+    }
+}
 impl From<Assertion> for Hex {
     fn from(a: Assertion) -> Hex {
-        Hex(hex::encode(a.encode()))
+        ApproverSig::Passkey(a).into()
     }
 }
 impl From<Signature> for Hex {
@@ -39,8 +45,8 @@ impl Hex {
     fn bytes(&self) -> Result<Vec<u8>, String> {
         hex::decode(&self.0).map_err(|_| "not hex".to_string())
     }
-    fn assertion(&self) -> Result<Assertion, String> {
-        Assertion::decode(&self.bytes()?)
+    fn approval(&self) -> Result<ApproverSig, String> {
+        ApproverSig::from_hex(&self.0)
     }
     fn ed_sig(&self) -> Result<Signature, String> {
         let b: [u8; 64] = self.bytes()?.try_into().map_err(|_| "an Ed25519 signature is 64 bytes")?;
@@ -49,26 +55,6 @@ impl Hex {
     fn ed_key(&self) -> Result<VerifyingKey, String> {
         let b: [u8; 32] = self.bytes()?.try_into().map_err(|_| "an Ed25519 key is 32 bytes")?;
         VerifyingKey::from_bytes(&b).map_err(|e| format!("bad Ed25519 key: {e}"))
-    }
-}
-
-/// A passkey as written in the log: the uncompressed P-256 point (hex), the site and its origins.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PasskeySpec {
-    pub key: String,
-    pub rp_id: String,
-    pub origins: Vec<String>,
-}
-
-impl From<&Passkey> for PasskeySpec {
-    fn from(p: &Passkey) -> PasskeySpec {
-        PasskeySpec { key: hex::encode(p.key.to_sec1_point(false).as_bytes()), rp_id: p.rp_id.clone(), origins: p.origins.clone() }
-    }
-}
-
-impl PasskeySpec {
-    pub(crate) fn passkey(&self) -> Result<Passkey, String> {
-        Ok(Passkey { key: parse_public_key(&self.key)?, rp_id: self.rp_id.clone(), origins: self.origins.clone() })
     }
 }
 
@@ -84,7 +70,8 @@ pub enum Command {
     Approve { payment: u64, approver: usize, sig: Hex, now: u64 },
     Refuse { payment: u64, approver: usize, sig: Hex, now: u64 },
     Tick { now: u64 },
-    AddApprover { passkey: PasskeySpec, by: usize, sig: Hex },
+    /// `passkey` holds the new key, of either kind (its name is from before there were two).
+    AddApprover { passkey: KeySpec, by: usize, sig: Hex },
     RemoveApprover { index: usize, by: usize, sig: Hex },
 }
 
@@ -109,11 +96,11 @@ fn run(g: &mut Guard, c: &Command) -> Result<(Option<u64>, bool), StoreError> {
             (None, true)
         }
         Command::MarkKnownGood { supplier, approver, sig } => {
-            g.mark_known_good(*supplier, *approver, &sig.assertion().map_err(bad)?).map_err(rej)?;
+            g.mark_known_good(*supplier, *approver, &sig.approval().map_err(bad)?).map_err(rej)?;
             (None, true)
         }
         Command::RegisterSupplierKey { supplier, key, approver, sig } => {
-            g.register_supplier_key(*supplier, key.ed_key().map_err(bad)?, *approver, &sig.assertion().map_err(bad)?).map_err(rej)?;
+            g.register_supplier_key(*supplier, key.ed_key().map_err(bad)?, *approver, &sig.approval().map_err(bad)?).map_err(rej)?;
             (None, true)
         }
         Command::SupplierChange { supplier, account, sig, now } => {
@@ -122,20 +109,20 @@ fn run(g: &mut Guard, c: &Command) -> Result<(Option<u64>, bool), StoreError> {
         }
         Command::Submit { supplier, amount, now } => (Some(g.submit(*supplier, *amount, *now).map_err(rej)?), true),
         Command::Approve { payment, approver, sig, now } => {
-            g.approve(*payment, *approver, &sig.assertion().map_err(bad)?, *now).map_err(rej)?;
+            g.approve(*payment, *approver, &sig.approval().map_err(bad)?, *now).map_err(rej)?;
             (None, true)
         }
         Command::Refuse { payment, approver, sig, now } => {
-            g.refuse(*payment, *approver, &sig.assertion().map_err(bad)?, *now).map_err(rej)?;
+            g.refuse(*payment, *approver, &sig.approval().map_err(bad)?, *now).map_err(rej)?;
             (None, true)
         }
         Command::Tick { now } => (None, !g.tick(*now).is_empty()),
         Command::AddApprover { passkey, by, sig } => {
-            g.add_approver(passkey.passkey().map_err(bad)?, *by, &sig.assertion().map_err(bad)?).map_err(rej)?;
+            g.add_approver(passkey.key().map_err(bad)?, *by, &sig.approval().map_err(bad)?).map_err(rej)?;
             (None, true)
         }
         Command::RemoveApprover { index, by, sig } => {
-            g.remove_approver(*index, *by, &sig.assertion().map_err(bad)?).map_err(rej)?;
+            g.remove_approver(*index, *by, &sig.approval().map_err(bad)?).map_err(rej)?;
             (None, true)
         }
     })
@@ -144,7 +131,7 @@ fn run(g: &mut Guard, c: &Command) -> Result<(Option<u64>, bool), StoreError> {
 #[derive(Serialize, Deserialize)]
 struct Genesis {
     payguard_log: u32,
-    approvers: Vec<PasskeySpec>,
+    approvers: Vec<KeySpec>,
     hold_ticks: u64,
 }
 
@@ -236,7 +223,7 @@ impl Replay {
                     if g.payguard_log != VERSION {
                         return Err(format!("log version {} isn't supported", g.payguard_log));
                     }
-                    let approvers = g.approvers.iter().map(|p| p.passkey()).collect::<Result<Vec<_>, _>>()?;
+                    let approvers = g.approvers.iter().map(|p| p.key()).collect::<Result<Vec<_>, _>>()?;
                     if approvers.is_empty() {
                         return Err("no approvers".into());
                     }
@@ -383,13 +370,14 @@ impl Drop for Store {
 
 impl Store {
     /// Starts a new log. Refuses if the file exists.
-    pub fn create(path: &str, approvers: Vec<Passkey>, hold_ticks: u64) -> Result<Store, String> {
+    pub fn create(path: &str, approvers: Vec<impl Into<ApproverKey>>, hold_ticks: u64) -> Result<Store, String> {
+        let approvers: Vec<ApproverKey> = approvers.into_iter().map(Into::into).collect();
         if approvers.is_empty() {
             return Err("at least one approver".into());
         }
         let mut file = OpenOptions::new().create_new(true).append(true).read(true).open(path).map_err(|e| format!("{path}: {e}"))?;
         file.try_lock().map_err(|_| format!("{path} is locked by another payguard"))?;
-        let g = Genesis { payguard_log: VERSION, approvers: approvers.iter().map(PasskeySpec::from).collect(), hold_ticks };
+        let g = Genesis { payguard_log: VERSION, approvers: approvers.iter().map(KeySpec::from).collect(), hold_ticks };
         let (text, head) = line(0, ZERO, &serde_json::to_value(&g).unwrap());
         file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).and_then(|_| sync_dir(path)).map_err(|e| format!("{path}: {e}"))?;
         // A stale snapshot of an earlier log with this name must not be read with this one.
@@ -573,8 +561,9 @@ pub fn verify(path: &str) -> Result<Summary, String> {
 
 /// Writes a log with a correct hash chain without running the commands. For tests and tools:
 /// `Store::open` still re-runs every command and refuses one whose signatures don't fit.
-pub fn write_unchecked(path: &str, approvers: Vec<Passkey>, hold_ticks: u64, cmds: &[Command]) -> std::io::Result<()> {
-    let g = Genesis { payguard_log: VERSION, approvers: approvers.iter().map(PasskeySpec::from).collect(), hold_ticks };
+pub fn write_unchecked(path: &str, approvers: Vec<impl Into<ApproverKey>>, hold_ticks: u64, cmds: &[Command]) -> std::io::Result<()> {
+    let approvers: Vec<ApproverKey> = approvers.into_iter().map(Into::into).collect();
+    let g = Genesis { payguard_log: VERSION, approvers: approvers.iter().map(KeySpec::from).collect(), hold_ticks };
     let (mut out, mut head) = line(0, ZERO, &serde_json::to_value(&g).unwrap());
     for (i, c) in cmds.iter().enumerate() {
         let (t, h) = line(i as u64 + 1, &head, &serde_json::to_value(c).unwrap());

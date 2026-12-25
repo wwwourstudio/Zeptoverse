@@ -29,13 +29,22 @@ const call = (method, params = {}) => new Promise((resolve) => {
 // Passkeys: Chrome's own WebAuthn stack with a virtual platform authenticator (user present and
 // verified), preloaded with the credentials in $ZV_PASSKEYS. The page then calls the real
 // navigator.credentials API.
+// $ZV_PASSKEYS=none starts with an empty one. The page can swap it (window.__zvDevice): one that
+// can lock keys (prf), one that can't (no-prf), or one whose user doesn't pass (unverified).
+let authenticatorId;
+const device = async (hasPrf) => {
+  if (authenticatorId) await call('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
+  ({ authenticatorId } = await call('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+    isUserVerified: true, automaticPresenceSimulation: true, hasPrf } }));
+};
+const setDevice = (mode) => (mode === 'unverified'
+  ? call('WebAuthn.setUserVerified', { authenticatorId, isUserVerified: false }) : device(mode === 'prf'));
 if (process.env.ZV_PASSKEYS) {
   const { readFileSync } = await import('node:fs');
   await call('WebAuthn.enable', { enableUI: false });
-  const { authenticatorId } = await call('WebAuthn.addVirtualAuthenticator', { options: {
-    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
-    isUserVerified: true, automaticPresenceSimulation: true } });
-  for (const c of JSON.parse(readFileSync(process.env.ZV_PASSKEYS, 'utf8'))) {
+  await device(true);
+  for (const c of process.env.ZV_PASSKEYS === 'none' ? [] : JSON.parse(readFileSync(process.env.ZV_PASSKEYS, 'utf8'))) {
     await call('WebAuthn.addCredential', { authenticatorId, credential: c });
   }
 }
@@ -53,6 +62,8 @@ if (process.env.ZV_KX_URL) {
 await call('Page.navigate', { url });
 evalPartial = async () => { const r = await call('Runtime.evaluate', { expression: "(window.__zvLines ?? []).join('\\n')", returnByValue: true }); return r?.result?.value ?? ''; };
 for (;;) {
+  const want = (await call('Runtime.evaluate', { expression: 'window.__zvDevice ?? null', returnByValue: true }))?.result?.value;
+  if (want) { await setDevice(want); await call('Runtime.evaluate', { expression: 'window.__zvDevice = null' }); }
   const r = await call('Runtime.evaluate', { expression: 'JSON.stringify(window.__zv ?? null)', returnByValue: true });
   const v = r?.result?.value && JSON.parse(r.result.value);
   if (v) {

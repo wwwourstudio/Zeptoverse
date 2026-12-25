@@ -10,6 +10,18 @@ up() { local d=$1; shift; $L/zeptoverse --deployment $d/deployment.json --log $d
 down() { kill $P 2>/dev/null; wait $P 2>/dev/null; }
 D=$(mktemp -d); $LG setup $D 1000; up $D
 echo "throughput: $($LG run $URL $D 16 5 | tail -1)"; down
+# Ed25519 and ML-DSA-65 side by side, transfers signed beforehand, so this measures the server.
+for K in ed25519 ml-dsa; do
+  D=$(mktemp -d); $LG setup $D 1000 $K; up $D
+  echo "throughput, $K signed beforehand: $($LG run $URL $D 16 5 40000 | tail -1)"; down
+  T0=$(date +%s%N); up $D --full-replay; T1=$(date +%s%N)
+  echo "  its log: $(du -m $D/z.log | cut -f1) MB, $(curl -s $URL/health | python3 -c "import json,sys; print(json.load(sys.stdin)['seq'])") events; replayed with every signature checked in $(( (T1-T0)/1000000 )) ms"; down
+done
+D=$(mktemp -d); $LG setup $D 1000 ml-dsa; up $D
+( sleep 1.$((RANDOM % 9)); kill -9 $P ) & K=$!; $LG run $URL $D 32 4 > $D/out 2>/dev/null; wait $K; wait $P 2>/dev/null
+A=$(grep -o "max acknowledged seq [0-9]*" $D/out | grep -o "[0-9]*$"); up $D
+S=$(curl -s $URL/health | python3 -c "import json,sys; print(json.load(sys.stdin)['seq'])"); down
+if [ "$A" -gt 0 ] && [ "$S" -ge "$A" ]; then echo "  ✅ crash with ML-DSA keys: acknowledged $A, log holds $S"; else echo "  ❌ crash with ML-DSA keys: acknowledged $A but log holds $S"; FAIL=1; fi
 for i in 1 2 3; do
   D=$(mktemp -d); $LG setup $D 1000; up $D
   ( sleep 1.$((RANDOM % 9)); kill -9 $P ) & K=$!; $LG run $URL $D 32 4 > $D/out 2>/dev/null; wait $K; wait $P 2>/dev/null

@@ -146,6 +146,26 @@ example : ∀ {S : Type} (s : State S) (p amt : Nat), s.cfg.groups = [] →
   @hold_without_groups_is_global
 -- the group term is literally the group's: unlisted keys are group 0
 example : ∀ (c : Config) (k : Nat), (∀ g ∈ c.groups, g.1 ≠ k) → groupOf c k = 0 := groupOf_unlisted
+-- 20. with pqOnly on, no event with a signature by any other kind of key is applied
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (e : Event S), s.cfg.pqOnly = true →
+    (∃ sig ∈ signatures e, A.pq sig = false) → step A s e = s := @pq_only_refuses_classical
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (e : Event S), s.cfg.pqOnly = true → step A s e ≠ s →
+    ∀ sig ∈ signatures e, A.pq sig = true := @pq_only_applies_pq
+example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat), cfg.pqOnly = true →
+    ∀ (es : List (Event S)), ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es,
+      (∃ sig ∈ signatures t.2.1, A.pq sig = false) → t.2.2 = t.1 := @pq_only_refuses_classical_always
+-- …where an event's signatures are all of them
+example : ∀ {S : Type} (e : Event S), signatures e = match e with
+    | .submit _ _ _ _ g => [g] | .cancel _ g => [g] | .settle _ => []
+    | .freeze _ l => l.map (·.2) | .release _ l => l.map (·.2)
+    | .tick _ g => [g] | .advise _ _ g => [g] | .«open» _ g _ ap => [g, ap] := by intro S e; cases e <;> rfl
+-- 21. with pqOnly on, every transfer ever queued or settled carries a post-quantum signature
+example : ∀ {S : Type} (A : AuthScheme S) (cfg : Config) (bal0 : Nat → Nat), cfg.pqOnly = true →
+    ∀ (es : List (Event S)), ∀ x ∈ entries (run A (genesis (S := S) cfg bal0) es), A.pq x.sig = true :=
+  @pq_only_every_transfer
+-- 22. with pqOnly off, the kind of a signature is never looked at
+example : ∀ {S : Type} (A : AuthScheme S) (s : State S) (e : Event S), s.cfg.pqOnly = false →
+    step A s e = applyEvent A s e := @pq_off_ignores_kind
 -- messages are bound to the configuration
 example : ∀ (c c' : Config) (p q a n : Nat), payMsg c p q a n = payMsg c' p q a n → configHash c = configHash c' :=
   pay_binds_config
@@ -372,10 +392,41 @@ def auditTests : List (String × Bool) :=
    ("9.D groups are in the fingerprint: regrouping voids every signature; no groups hashes as before",
       configHash ungroupedCfg != configHash demoCfg &&
       configHash ungroupedCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50, 6] &&
-      (go [.submit alice bob 100 1 (sign alice (payMsg ungroupedCfg alice bob 100 1))]).queue.isEmpty)]
+      (go [.submit alice bob 100 1 (sign alice (payMsg ungroupedCfg alice bob 100 1))]).queue.isEmpty),
+   -- Round 10: `pqOnly` (mallory, approver 3 and key 444 hold classical keys)
+   ("10.A a valid classical signature moves nothing: no payment, no cancel; a post-quantum key still pays her",
+      let s := goPq [payIn pqCfg mallory bob 1000 1, payIn pqCfg alice mallory 500 1, cancelIn pqCfg mallory 0,
+                     tickIn pqCfg 200, .settle 0, payIn pqCfg mallory bob 1000 1]
+      s.queue.isEmpty && s.bal mallory == 1000000500 && s.bal bob == 0 && s.now == 200 &&
+      (go [pay mallory bob 1000 1]).queue.length == 1),
+   ("10.B a classical approver can't freeze, release or help with either; two post-quantum ones can",
+      let s := goPq [freezeIn pqCfg [3] alice 0, freezeIn pqCfg [1, 3] alice 0]
+      let s2 := goPq [freezeIn pqCfg [1, 2] alice 0, releaseIn pqCfg [2, 3] alice 1]
+      let s3 := run demoAuth s2 [releaseIn pqCfg [1, 2] alice 1]
+      !isFrozen s alice && s2.frozen.contains alice && !isFrozen s3 alice && (go [freezeBy [3] alice 0]).tempFrozen.length == 1),
+   ("10.C one classical signature spoils the whole event, even beside two good approvals",
+      let s := goPq [freezeIn pqCfg [1, 2, 3] alice 0]
+      s.frozen.isEmpty && s.captures alice == 0 && (goPq [freezeIn pqCfg [1, 2] alice 0]).frozen.contains alice),
+   ("10.D opening needs both signatures post-quantum: a classical owner or a classical approver opens nothing",
+      (goPq [openIn pqCfg 444 1, openIn pqCfg 333 3]).accounts == pqCfg.accounts &&
+      (goPq [openIn pqCfg 333 1]).accounts == pqCfg.accounts ++ [333] &&
+      (go [openBy 444 1, openBy 333 3]).accounts == demoCfg.accounts ++ [444, 333]),
+   ("10.E a classical clock can't move time and a classical advisor can't hold: their valid signatures are refused",
+      let c : Config := { pqCfg with clockKey := 444, advisorKey := 3 }
+      let off : Config := { c with pqOnly := false }
+      let es (c : Config) : List (Event Sig) :=
+        [payIn c alice bob 1000 1, .tick 5 (sign 444 (tickMsg c 5)), .advise 0 50 (sign 3 (adviseMsg c 0 50))]
+      let s := run demoAuth (genesis c bal0) (es c)
+      let s2 := run demoAuth (genesis off bal0) (es off)
+      s.queue.length == 1 && s.now == 0 && s.advised.isEmpty && s2.now == 5 && s2.adviceHold 0 == 55),
+   ("10.F the setting is in the fingerprint: signatures don't carry over, and off hashes as before",
+      configHash pqCfg != configHash demoCfg &&
+      configHash demoCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50, 6,
+                                      2, bob, 5, carol, 5] &&
+      (goPq [pay alice bob 100 1]).queue.isEmpty && (go [payIn pqCfg alice bob 100 1]).queue.isEmpty)]
 end ZeptoverseAudit
 
-def declarationFloor : Nat := 420
+def declarationFloor : Nat := 480
 
 #eval show CommandElabM Unit from do
   let env ← getEnv
@@ -405,8 +456,9 @@ def declarationFloor : Nat := 420
     unless ok do problems := problems.push s!"audit re-run failed: {name}"
   unless Zeptoverse.attackTestsOK == ZeptoverseAudit.auditTests.all (·.2) do
     problems := problems.push "attackTestsOK disagrees with the audit's own re-run — verdict tampered"
-  unless (List.range 200).all (fun i => Zeptoverse.storm (UInt64.ofNat (i * 40503 + 987654321)) 200) do problems := problems.push "random storms failed (seeds the gate didn't use)"
+  unless (List.range 200).all (fun i => Zeptoverse.storm (UInt64.ofNat (i * 40503 + 987654321)) 200 &&
+      Zeptoverse.pqStorm (UInt64.ofNat (i * 40503 + 123456789)) 200) do problems := problems.push "random storms failed (seeds the gate didn't use)"
   if problems.isEmpty then
-    logInfo m!"✅ ZEPTOVERSE AUDIT (external): {checked} declarations verified; every guarantee pinned; {ZeptoverseAudit.auditTests.length} attack tests re-run; 200 fresh storms."
+    logInfo m!"✅ ZEPTOVERSE AUDIT (external): {checked} declarations verified; every guarantee pinned; {ZeptoverseAudit.auditTests.length} attack tests re-run; 400 fresh storms."
   else
     throwError m!"⛔ ZEPTOVERSE AUDIT BLOCKED:\n{problems.toList}"

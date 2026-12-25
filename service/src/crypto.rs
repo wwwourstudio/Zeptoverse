@@ -1,21 +1,23 @@
-//! Real signatures (Ed25519, passkeys, Ethereum wallets via EIP-712, Bitcoin wallets via BIP-322), a real fingerprint (BLAKE3), and the
+//! Real signatures (Ed25519, ML-DSA-65, passkeys, Ethereum wallets via EIP-712, Bitcoin wallets via BIP-322), a real fingerprint (BLAKE3), and the
 //! deployment file.
 
 use crate::engine::{Auth, Config, NatMap, State, N};
+use crate::mldsa::{PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
 /// A signature: Ed25519 (64 bytes), an Ethereum wallet's EIP-712 signature (65 bytes: r, s, v),
-/// a passkey's WebAuthn assertion (tagged 0x03), or a Bitcoin wallet's BIP-322 witness (tagged
-/// 0x04). Hex in JSON; the form says which.
+/// a passkey's WebAuthn assertion (tagged 0x03), a Bitcoin wallet's BIP-322 witness (tagged 0x04),
+/// or ML-DSA-65 (0x05, then 3,309 bytes). Hex in JSON; the form says which.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sig {
     Ed25519([u8; 64]),
     Eth([u8; 65]),
     Passkey(crate::webauthn::Assertion),
     Bitcoin(crate::bip322::Witness),
+    MlDsa65(Box<[u8; SIGNATURE_LEN]>),
 }
 
 impl Sig {
@@ -25,6 +27,7 @@ impl Sig {
             Sig::Eth(b) => hex::encode(b),
             Sig::Passkey(a) => hex::encode(a.encode()),
             Sig::Bitcoin(w) => hex::encode(w.encode()),
+            Sig::MlDsa65(b) => format!("05{}", hex::encode(&b[..])),
         }
     }
     pub fn from_hex(s: &str) -> Result<Sig, String> {
@@ -34,7 +37,11 @@ impl Sig {
             65 => Ok(Sig::Eth(b.try_into().unwrap())),
             _ if b.first() == Some(&3) => Ok(Sig::Passkey(crate::webauthn::Assertion::decode(&b)?)),
             _ if b.first() == Some(&4) => Ok(Sig::Bitcoin(crate::bip322::Witness::decode(&b)?)),
-            _ => Err("sig must be Ed25519 (64 bytes), an Ethereum wallet's (65 bytes), a passkey's or a Bitcoin wallet's".into()),
+            _ if b.first() == Some(&5) => match b[1..].try_into() {
+                Ok(sig) => Ok(Sig::MlDsa65(Box::new(sig))),
+                Err(_) => Err(format!("an ML-DSA-65 sig is 05 and then {SIGNATURE_LEN} bytes")),
+            },
+            _ => Err("sig must be Ed25519 (64 bytes), an Ethereum wallet's (65 bytes), a passkey's, a Bitcoin wallet's or ML-DSA-65's".into()),
         }
     }
 }
@@ -50,13 +57,23 @@ impl<'de> Deserialize<'de> for Sig {
     }
 }
 
-/// A public key in the deployment: Ed25519, an Ethereum or Bitcoin address (a wallet), or a passkey.
+/// A public key in the deployment: Ed25519, an Ethereum or Bitcoin address (a wallet), a passkey, or
+/// ML-DSA-65.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublicKey {
     Ed25519(VerifyingKey),
     Eth([u8; 20]),
     Passkey(crate::webauthn::Passkey),
     Bitcoin(crate::bip322::Address),
+    MlDsa65(Box<[u8; PUBLIC_KEY_LEN]>),
+}
+
+impl Sig {
+    /// Only an ML-DSA key verifies an ML-DSA signature (`verify_key`), so the kind of a signature
+    /// that verifies is the kind of its key.
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Sig::MlDsa65(_))
+    }
 }
 
 impl PublicKey {
@@ -80,6 +97,8 @@ impl PublicKey {
                 let s = a.script();
                 [&[4u8, s.len() as u8][..], &s].concat()
             }
+            // 1,952 doesn't fit in one byte: a two-byte length
+            PublicKey::MlDsa65(k) => [&[5u8][..], &(PUBLIC_KEY_LEN as u16).to_be_bytes(), &k[..]].concat(),
         }
     }
 }
@@ -110,6 +129,7 @@ impl PublicKey {
                 public_key(0, KeyRef { passkey: Some(&spec), ..KeyRef::default() })?
             }
             (Some(4), Some(_)) => PublicKey::Bitcoin(crate::bip322::Address::from_script(&b[2..]).ok_or_else(bad)?),
+            (Some(5), _) if b.len() == 3 + PUBLIC_KEY_LEN => PublicKey::MlDsa65(Box::new(b[3..].try_into().unwrap())),
             _ => return Err(bad()),
         };
         if pk.tagged_bytes() != b {
@@ -126,8 +146,8 @@ impl PublicKey {
         }
     }
 
-    /// The key as JSON, in the deployment file's form: `{"key":hex}`, `{"ethAddress":"0x…"}`,
-    /// `{"bitcoinAddress":"bc1…"}` or `{"passkey":{publicKey,rpId,origins}}`.
+    /// The key as JSON, in the deployment file's form: `{"key":hex}`, `{"key":{"mlDsa65":hex}}`,
+    /// `{"ethAddress":"0x…"}`, `{"bitcoinAddress":"bc1…"}` or `{"passkey":{publicKey,rpId,origins}}`.
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
@@ -136,13 +156,14 @@ impl PublicKey {
             PublicKey::Passkey(p) => json!({ "passkey": {
                 "publicKey": hex::encode(p.key.to_sec1_point(false).as_bytes()), "rpId": p.rp_id, "origins": p.origins } }),
             PublicKey::Bitcoin(a) => json!({ "bitcoinAddress": a.to_string() }),
+            PublicKey::MlDsa65(k) => json!({ "key": { "mlDsa65": hex::encode(&k[..]) } }),
         }
     }
 
     /// Parses the JSON form `to_json` writes.
     pub fn from_json(v: &serde_json::Value) -> Result<PublicKey, String> {
         let k: KeySpec = serde_json::from_value(v.clone()).map_err(|e| format!("key: {e}"))?;
-        public_key(0, KeyRef { key: k.key.as_deref(), eth: k.eth_address.as_deref(), bitcoin: k.bitcoin_address.as_deref(), passkey: k.passkey.as_ref() })
+        public_key(0, KeyRef { key: k.key.as_ref(), eth: k.eth_address.as_deref(), bitcoin: k.bitcoin_address.as_deref(), passkey: k.passkey.as_ref() })
             .map_err(|e| e.replace("id 0", "key"))
     }
 }
@@ -152,7 +173,7 @@ impl PublicKey {
 #[serde(deny_unknown_fields)]
 struct KeySpec {
     #[serde(default)]
-    key: Option<String>,
+    key: Option<KeyText>,
     #[serde(default, rename = "ethAddress")]
     eth_address: Option<String>,
     #[serde(default, rename = "bitcoinAddress")]
@@ -170,13 +191,14 @@ pub fn account_id(pk: &PublicKey) -> N {
 
 /// Does `sig` by `pk` sign `msg`? An Ed25519 key accepts only Ed25519 signatures, a wallet
 /// address only EIP-712 wallet signatures, a passkey only WebAuthn assertions, a Bitcoin address
-/// only BIP-322 signatures by its own key and of its own type.
+/// only BIP-322 signatures by its own key and of its own type, an ML-DSA key only ML-DSA signatures.
 pub fn verify_key(pk: &PublicKey, msg: &[N], sig: &Sig) -> bool {
     match (pk, sig) {
         (PublicKey::Ed25519(k), Sig::Ed25519(s)) => k.verify_strict(&msg_bytes(msg), &Signature::from_bytes(s)).is_ok(),
         (PublicKey::Eth(addr), Sig::Eth(s)) => crate::eip712::recover(msg, s).is_some_and(|a| a == *addr),
         (PublicKey::Passkey(p), Sig::Passkey(a)) => crate::webauthn::verify(p, msg, a),
         (PublicKey::Bitcoin(a), Sig::Bitcoin(w)) => crate::bip322::verify(a, msg, w),
+        (PublicKey::MlDsa65(k), Sig::MlDsa65(s)) => crate::mldsa::verify(k, msg, s),
         _ => false,
     }
 }
@@ -256,6 +278,9 @@ impl Auth for KeyAuth {
             None => self.opened().keys.get(&pk).is_some_and(|k| verify_key(k, msg, sig)),
         }
     }
+    fn pq(&self, sig: &Sig) -> bool {
+        sig.is_post_quantum()
+    }
 }
 
 impl KeyAuth {
@@ -307,6 +332,9 @@ impl<A: Auth<Sig = Sig>> Auth for WithOpen<'_, A> {
             _ => self.inner.verify(pk, msg, sig),
         }
     }
+    fn pq(&self, sig: &Sig) -> bool {
+        self.inner.pq(sig)
+    }
 }
 
 pub fn sign(key: &SigningKey, msg: &[N]) -> Sig {
@@ -345,9 +373,9 @@ pub struct Id(#[serde(deserialize_with = "de_u128")] pub N);
 pub struct KeyedAccount {
     #[serde(deserialize_with = "de_u128")]
     pub id: N,
-    /// An Ed25519 public key (hex) …
+    /// An Ed25519 public key (hex), or `{"mlDsa65": hex}` …
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
+    pub key: Option<KeyText>,
     /// … or an Ethereum address, for a person who signs with their wallet.
     #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
     pub eth_address: Option<String>,
@@ -366,7 +394,7 @@ pub struct KeyedId {
     #[serde(deserialize_with = "de_u128")]
     pub id: N,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
+    pub key: Option<KeyText>,
     #[serde(default, rename = "ethAddress", skip_serializing_if = "Option::is_none")]
     pub eth_address: Option<String>,
     #[serde(default, rename = "bitcoinAddress", skip_serializing_if = "Option::is_none")]
@@ -378,19 +406,19 @@ pub struct KeyedId {
 /// The key an entry gives, in whichever of the forms (exactly one is allowed).
 #[derive(Clone, Copy, Default)]
 struct KeyRef<'a> {
-    key: Option<&'a str>,
+    key: Option<&'a KeyText>,
     eth: Option<&'a str>,
     bitcoin: Option<&'a str>,
     passkey: Option<&'a PasskeySpec>,
 }
 impl KeyedAccount {
     fn key_ref(&self) -> KeyRef<'_> {
-        KeyRef { key: self.key.as_deref(), eth: self.eth_address.as_deref(), bitcoin: self.bitcoin_address.as_deref(), passkey: self.passkey.as_ref() }
+        KeyRef { key: self.key.as_ref(), eth: self.eth_address.as_deref(), bitcoin: self.bitcoin_address.as_deref(), passkey: self.passkey.as_ref() }
     }
 }
 impl KeyedId {
     fn key_ref(&self) -> KeyRef<'_> {
-        KeyRef { key: self.key.as_deref(), eth: self.eth_address.as_deref(), bitcoin: self.bitcoin_address.as_deref(), passkey: self.passkey.as_ref() }
+        KeyRef { key: self.key.as_ref(), eth: self.eth_address.as_deref(), bitcoin: self.bitcoin_address.as_deref(), passkey: self.passkey.as_ref() }
     }
 }
 
@@ -409,9 +437,29 @@ pub struct PasskeySpec {
     pub credential_id: Option<String>,
 }
 
+/// The `key` field: an Ed25519 public key as a plain hex string, or another kind by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "key must be an Ed25519 public key in hex, or {\"mlDsa65\": an ML-DSA-65 public key in hex}")]
+pub enum KeyText {
+    Ed25519(String),
+    Named(NamedKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum NamedKey {
+    #[serde(rename = "mlDsa65")]
+    MlDsa65(String),
+}
+
 fn public_key(id: N, from: KeyRef) -> Result<PublicKey, String> {
     match (from.key, from.eth, from.bitcoin, from.passkey) {
-        (Some(k), None, None, None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
+        (Some(KeyText::Ed25519(k)), None, None, None) => Ok(PublicKey::Ed25519(parse_key(k)?)),
+        (Some(KeyText::Named(NamedKey::MlDsa65(k))), None, None, None) => {
+            let b = hex::decode(k.trim()).map_err(|e| format!("id {id}: bad mlDsa65 hex: {e}"))?;
+            let b = b.try_into().map_err(|_| format!("id {id}: an mlDsa65 public key is {PUBLIC_KEY_LEN} bytes"))?;
+            Ok(PublicKey::MlDsa65(Box::new(b)))
+        }
         (None, Some(a), None, None) => Ok(PublicKey::Eth(crate::eip712::parse_address(a.trim())?)),
         (None, None, Some(a), None) => Ok(PublicKey::Bitcoin(crate::bip322::parse_address(a.trim())?)),
         (None, None, None, Some(p)) => {
@@ -429,7 +477,7 @@ fn public_key(id: N, from: KeyRef) -> Result<PublicKey, String> {
                 origins: p.origins.clone(),
             }))
         }
-        _ => Err(format!("id {id} needs exactly one of key (Ed25519), ethAddress or bitcoinAddress (wallets) or passkey")),
+        _ => Err(format!("id {id} needs exactly one of key (Ed25519 or mlDsa65), ethAddress or bitcoinAddress (wallets) or passkey")),
     }
 }
 
@@ -474,6 +522,10 @@ pub struct Deployment {
     /// group for everyone, the hold and fingerprint from before groups existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Vec<Id>>,
+    /// On: only ML-DSA keys may open accounts, pay, approve, act as the clock or advise. Every key
+    /// listed here must then be one, and an account can only be opened with one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_signatures_only: bool,
 }
 
 fn is_zero(n: &N) -> bool {
@@ -522,6 +574,9 @@ impl Deployment {
         }
         for (role, id, key) in all {
             let pk = public_key(id, key)?;
+            if self.pq_signatures_only && !matches!(pk, PublicKey::MlDsa65(_)) {
+                return Err(format!("pqSignaturesOnly is on, but the {role} {id} has a classical key: every key must be {{\"mlDsa65\": …}}"));
+            }
             // A passkey's identity is its key alone: the same passkey can't hide behind two ids
             // by listing different origins.
             let tagged = pk.identity();
@@ -553,6 +608,7 @@ impl Deployment {
                 v.sort_unstable();
                 v
             },
+            pq_only: self.pq_signatures_only,
             fingerprint: 0,
         }
     }
@@ -603,8 +659,49 @@ impl Deployment {
 /// Secret key files: 32 bytes, hex.
 #[cfg(feature = "native")]
 pub fn load_signing_key(path: &str) -> Result<SigningKey, String> {
+    match load_secret(path)? {
+        SecretKey::Ed25519(k) => Ok(*k),
+        SecretKey::MlDsa65(_) => Err(format!("{path} is an ML-DSA key; this needs an Ed25519 one")),
+    }
+}
+
+/// A secret key from a key file, of either kind a file can hold.
+#[cfg(feature = "native")]
+pub enum SecretKey {
+    Ed25519(Box<SigningKey>),
+    MlDsa65(crate::mldsa::SecretKey),
+}
+
+/// What an ML-DSA key file starts with: the file says which kind of key its 32 bytes make, so
+/// one secret is never used for both.
+#[cfg(feature = "native")]
+pub const MLDSA_FILE_TAG: &str = "mlDsa65:";
+
+/// Reads a key file: 32 bytes in hex (Ed25519), or `mlDsa65:` and a 32-byte seed in hex.
+#[cfg(feature = "native")]
+pub fn load_secret(path: &str) -> Result<SecretKey, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let b = hex::decode(s.trim()).map_err(|e| format!("{path}: bad hex: {e}"))?;
+    let (pq, digits) = match s.trim().strip_prefix(MLDSA_FILE_TAG) {
+        Some(d) => (true, d),
+        None => (false, s.trim()),
+    };
+    let b = hex::decode(digits).map_err(|e| format!("{path}: bad hex: {e}"))?;
     let a: [u8; 32] = b.try_into().map_err(|_| format!("{path}: secret key must be 32 bytes"))?;
-    Ok(SigningKey::from_bytes(&a))
+    Ok(if pq { SecretKey::MlDsa65(crate::mldsa::SecretKey::from_seed(&a)) } else { SecretKey::Ed25519(SigningKey::from_bytes(&a).into()) })
+}
+
+#[cfg(feature = "native")]
+impl SecretKey {
+    pub fn public(&self) -> PublicKey {
+        match self {
+            SecretKey::Ed25519(k) => PublicKey::Ed25519(k.verifying_key()),
+            SecretKey::MlDsa65(k) => PublicKey::MlDsa65(Box::new(*k.public())),
+        }
+    }
+    pub fn sign(&self, msg: &[N]) -> Sig {
+        match self {
+            SecretKey::Ed25519(k) => sign(k, msg),
+            SecretKey::MlDsa65(k) => k.sign(msg),
+        }
+    }
 }

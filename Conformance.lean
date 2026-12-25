@@ -40,10 +40,13 @@ def main (args : List String) : IO Unit := do
   let count := (args.getD 0 "200").toNat!
   let len := (args.getD 1 "200").toNat!
   let out ← IO.FS.Handle.mk (args.getD 2 "vectors.jsonl") .write
-  out.putStrLn s!"\{\"fingerprint\":{configHash demoCfg},\"accounts\":{jl (demoCfg.accounts.map jn)},\"approvers\":{jl (demoCfg.approvers.map jn)},\"clockKey\":{demoCfg.clockKey},\"maxQueued\":{demoCfg.maxQueued},\"windowLen\":{demoCfg.windowLen},\"freezeLen\":{demoCfg.freezeLen},\"advisorKey\":{demoCfg.advisorKey},\"maxAdvice\":{demoCfg.maxAdvice},\"maxAccounts\":{demoCfg.maxAccounts},\"groups\":{jl (demoCfg.groups.map fun g => jl [jn g.1, jn g.2])},\"salt\":{demoCfg.salt},\"genesis\":{jstate g0}}"
+  -- A fourth argument "pq": the deployment with `pqOnly` on, where the keys in `classical` can sign nothing.
+  let g := if args.getD 3 "" == "pq" then gpq else g0
+  let cfg := g.cfg
+  out.putStrLn s!"\{\"fingerprint\":{configHash cfg},\"accounts\":{jl (cfg.accounts.map jn)},\"approvers\":{jl (cfg.approvers.map jn)},\"clockKey\":{cfg.clockKey},\"maxQueued\":{cfg.maxQueued},\"windowLen\":{cfg.windowLen},\"freezeLen\":{cfg.freezeLen},\"advisorKey\":{cfg.advisorKey},\"maxAdvice\":{cfg.maxAdvice},\"maxAccounts\":{cfg.maxAccounts},\"groups\":{jl (cfg.groups.map fun g => jl [jn g.1, jn g.2])},\"pqOnly\":{cfg.pqOnly},\"classical\":[666,3,444],\"salt\":{cfg.salt},\"genesis\":{jstate g}}"
   for i in [0:count] do
     let mut r : UInt64 := UInt64.ofNat (i * 7919 + 31337)
-    let mut s := g0
+    let mut s := g
     out.putStrLn s!"\{\"storm\":{i}}"
     for _ in [0:len] do
       r := xorshiftStar r

@@ -17,6 +17,8 @@ pub type N = u128;
 pub trait Auth {
     type Sig: Clone + PartialEq + std::fmt::Debug;
     fn verify(&self, pk: N, msg: &[N], sig: &Self::Sig) -> bool;
+    /// Was this signature made with a post-quantum key? Asked only where `Config.pq_only` is on.
+    fn pq(&self, sig: &Self::Sig) -> bool;
 }
 
 /* ---------- Velocity holds ---------- */
@@ -58,6 +60,9 @@ pub struct Config {
     /// Empty: one group for everyone, the hold and fingerprint from before groups existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<(N, N)>,
+    /// On: an event carrying any signature that isn't post-quantum changes nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_only: bool,
     /// `configHash`: computed once at genesis by the deployment's hasher.
     pub fingerprint: N,
 }
@@ -91,7 +96,18 @@ impl Config {
                 v.extend([g.0, g.1]);
             }
         }
+        // Everything else that can come last is at least 1 (`max_advice`, `max_accounts`, a
+        // deployment's groups), so a 0 at the end is this and nothing else.
+        if self.pq_only {
+            v.push(0);
+        }
         v
+    }
+
+    /// Lean's `kindsOK`: with `pq_only` on, one signature that isn't post-quantum, even an extra
+    /// approval that wouldn't have counted, refuses the whole event.
+    pub fn kinds_ok<A: Auth>(&self, a: &A, ev: &Event<A::Sig>) -> bool {
+        !self.pq_only || ev.signatures().iter().all(|s| a.pq(s))
     }
 
     /// Lean's `groupOf`: the group listed for `k`, else 0. O(log n): `groups` is sorted.
@@ -416,6 +432,18 @@ pub enum Event<S> {
     Open { id: N, key: Vec<u8>, sig: S, approver: N, approval: S },
 }
 
+impl<S> Event<S> {
+    /// Lean's `signatures`: every signature the event carries, whoever made it. Settling has none.
+    pub fn signatures(&self) -> Vec<&S> {
+        match self {
+            Event::Submit { sig, .. } | Event::Cancel { sig, .. } | Event::Tick { sig, .. } | Event::Advise { sig, .. } => vec![sig],
+            Event::Settle { .. } => vec![],
+            Event::Freeze { approvals, .. } | Event::Release { approvals, .. } => approvals.iter().map(|a| &a.1).collect(),
+            Event::Open { sig, approval, .. } => vec![sig, approval],
+        }
+    }
+}
+
 /* ---------- Signed messages ---------- */
 
 pub fn pay_msg(c: &Config, payer: N, payee: N, amount: N, nonce: N) -> Vec<N> {
@@ -617,6 +645,11 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
     /// `step`, in place. Returns `true` iff the event was accepted (Lean's `step` returned a
     /// different state); a rejected event leaves the state exactly as it was.
     pub fn apply<A: Auth<Sig = S>>(&mut self, a: &A, ev: &Event<S>) -> bool {
+        self.cfg.kinds_ok(a, ev) && self.apply_event(a, ev)
+    }
+
+    /// Lean's `applyEvent`: what the event does once its signatures are of an accepted kind.
+    fn apply_event<A: Auth<Sig = S>>(&mut self, a: &A, ev: &Event<S>) -> bool {
         match ev {
             Event::Submit { payer, payee, amount, nonce, sig } => {
                 let (payer, payee, amount, nonce) = (*payer, *payee, *amount, *nonce);
@@ -742,6 +775,9 @@ impl<S: Clone + PartialEq + std::fmt::Debug> State<S> {
 
     /// Why an event would be rejected (diagnostics only; `apply` is the authority).
     pub fn explain<A: Auth<Sig = S>>(&self, a: &A, ev: &Event<S>) -> &'static str {
+        if !self.cfg.kinds_ok(a, ev) {
+            return "this deployment takes only post-quantum (ML-DSA) signatures";
+        }
         match ev {
             Event::Submit { payer, payee, amount, nonce, sig } => self
                 .submit_check(a, *payer, *payee, *amount, *nonce, sig)
@@ -803,5 +839,9 @@ impl Auth for DemoAuth {
     type Sig = DemoSig;
     fn verify(&self, pk: N, msg: &[N], sig: &DemoSig) -> bool {
         sig.0 == pk && sig.1 == msg
+    }
+    /// The Lean demo's classical keys: Mallory, approver 3 and key 444.
+    fn pq(&self, sig: &DemoSig) -> bool {
+        ![666, 3, 444].contains(&sig.0)
     }
 }

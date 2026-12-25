@@ -26,10 +26,11 @@ def xorshiftStar (s : UInt64) : UInt64 :=
   s ^^^ (s >>> 27)
 
 /-- The one question Zeptoverse asks a signature scheme: does this signature verify for this key
-and this exact message? Unforgeability (Ed25519, passkeys, Ethereum and Bitcoin
-wallets; ML-DSA planned) is the one assumption. -/
+and this exact message? Unforgeability (ML-DSA, Ed25519, passkeys, Ethereum and
+Bitcoin wallets) is the one assumption. -/
 structure AuthScheme (Sig : Type) where
   verify : Nat → List Nat → Sig → Bool
+  pq : Sig → Bool                  -- made with a post-quantum key (ML-DSA); used only when `Config.pqOnly` is on
 
 /-! ## Velocity holds -/
 
@@ -78,17 +79,21 @@ structure Config where
   maxAdvice : Nat                  -- the longest delay one piece of advice can impose (0 = no advisor)
   maxAccounts : Nat                -- the most accounts there may ever be (0 = no opening after genesis)
   groups : List (Nat × Nat)        -- (account, group): velocity is counted per group; unlisted ids are group 0
+  pqOnly : Bool                    -- on: an event carrying any signature that isn't post-quantum changes nothing
 
 /-- Fingerprint of the whole configuration; every signed message carries it. A deployment with no
 advisor (`maxAdvice = 0`) hashes exactly as before advice existed, one that can't open accounts
-(`maxAccounts = 0`) exactly as before opening existed, and one with no groups exactly as before
-groups existed. -/
+(`maxAccounts = 0`) exactly as before opening existed, one with no groups exactly as before
+groups existed, and one that also takes classical signatures exactly as before `pqOnly` existed.
+(The mark is a 0 at the end: `maxAdvice`, `maxAccounts` and a deployment's listed groups, the
+other things that can come last, are at least 1.) -/
 def configHash (c : Config) : Nat :=
   hashList ([c.salt, c.accounts.length] ++ c.accounts ++ [c.approvers.length] ++ c.approvers ++
             [c.clockKey, c.maxQueued, c.windowLen, c.freezeLen] ++
             (if c.maxAdvice = 0 then [] else [c.advisorKey, c.maxAdvice]) ++
             (if c.maxAccounts = 0 then [] else [c.maxAccounts]) ++
-            (if c.groups.isEmpty then [] else c.groups.length :: c.groups.flatMap fun g => [g.1, g.2]))
+            (if c.groups.isEmpty then [] else c.groups.length :: c.groups.flatMap fun g => [g.1, g.2]) ++
+            (if c.pqOnly then [0] else []))
 
 /-- **A valid configuration can always release:** if every approver signs, two different ones did. -/
 theorem config_can_release (c : Config) : twoApprove c.approvers c.approvers = true := by
@@ -245,7 +250,8 @@ def afterSubmit {S : Type} (s : State S) (payer payee amount nonce : Nat) (sig :
 
 /-! ## The step function -/
 
-def step {S : Type} (A : AuthScheme S) (s : State S) : Event S → State S
+/-- What an event does once its signatures are of an accepted kind. -/
+def applyEvent {S : Type} (A : AuthScheme S) (s : State S) : Event S → State S
   | .submit payer payee amount nonce sig =>
     if submitOK A s payer payee amount nonce sig then afterSubmit s payer payee amount nonce sig else s
   | .cancel id sig =>
@@ -290,6 +296,31 @@ def step {S : Type} (A : AuthScheme S) (s : State S) : Event S → State S
     else s
   | .«open» k sig a ap =>
     if openOK A s k sig a ap then { s with accounts := s.accounts ++ [k], bal := upd s.bal k 0 } else s
+
+/-- Every signature an event carries, whoever made it. Settling carries none. -/
+def signatures {S : Type} : Event S → List S
+  | .submit _ _ _ _ sig => [sig]
+  | .cancel _ sig => [sig]
+  | .settle _ => []
+  | .freeze _ approvals => approvals.map (·.2)
+  | .release _ approvals => approvals.map (·.2)
+  | .tick _ sig => [sig]
+  | .advise _ _ sig => [sig]
+  | .«open» _ sig _ approval => [sig, approval]
+
+/-- With `pqOnly` on, every signature in the event must be post-quantum: one classical signature,
+even an extra approval that wouldn't have counted, refuses the whole event. -/
+def kindsOK {S : Type} (A : AuthScheme S) (c : Config) (e : Event S) : Bool := !c.pqOnly || (signatures e).all A.pq
+
+def step {S : Type} (A : AuthScheme S) (s : State S) (e : Event S) : State S :=
+  if kindsOK A s.cfg e then applyEvent A s e else s
+
+/-- A step does what the event does, or nothing. -/
+theorem step_cases {S : Type} (A : AuthScheme S) (s : State S) (e : Event S) :
+    step A s e = s ∨ step A s e = applyEvent A s e := by
+  unfold step; split
+  · exact Or.inr rfl
+  · exact Or.inl rfl
 
 def run {S : Type} (A : AuthScheme S) : State S → List (Event S) → State S
   | s, [] => s
@@ -436,12 +467,14 @@ theorem find_mem {S : Type} {q : List (Entry S)} {id : Nat} {e : Entry S}
 
 /-- No event changes the configuration… -/
 theorem step_cfg {S : Type} (A : AuthScheme S) (s : State S) (e : Event S) : (step A s e).cfg = s.cfg := by
-  cases e <;> simp only [step] <;> (repeat' split) <;> rfl
+  rcases step_cases A s e with hr | hr <;> rw [hr]
+  cases e <;> simp only [applyEvent] <;> (repeat' split) <;> rfl
 
 /-- …or the supply. -/
 theorem step_supply {S : Type} (A : AuthScheme S) (s : State S) (e : Event S) :
     (step A s e).supply = s.supply := by
-  cases e <;> simp only [step] <;> (repeat' split) <;> rfl
+  rcases step_cases A s e with hr | hr <;> rw [hr]
+  cases e <;> simp only [applyEvent] <;> (repeat' split) <;> rfl
 
 /-- If a step only removes entries and keeps ids and nonces, the entry invariants carry over. -/
 theorem entries_sub {S : Type} {A : AuthScheme S} {s s' : State S} (h : Inv A s)
@@ -462,8 +495,8 @@ variable {S : Type} (A : AuthScheme S) (s : State S) (h : Inv A s)
 include h
 
 theorem inv_submit (payer payee amount nonce : Nat) (sig : S) :
-    Inv A (step A s (.submit payer payee amount nonce sig)) := by
-  simp only [step]
+    Inv A (applyEvent A s (.submit payer payee amount nonce sig)) := by
+  simp only [applyEvent]
   split
   case isFalse => exact h
   case isTrue hok =>
@@ -527,8 +560,8 @@ theorem inv_submit (payer payee amount nonce : Nat) (sig : S) :
       · subst hpp; simp only [queuedBy] at hfund; simp; omega
       · simp [hpp]; exact h.solvent p
 
-theorem inv_cancel (id : Nat) (sig : S) : Inv A (step A s (.cancel id sig)) := by
-  simp only [step]
+theorem inv_cancel (id : Nat) (sig : S) : Inv A (applyEvent A s (.cancel id sig)) := by
+  simp only [applyEvent]
   cases hf : s.queue.find? (·.id == id) with
   | none => simpa using h
   | some e =>
@@ -568,8 +601,8 @@ theorem inv_cancel (id : Nat) (sig : S) : Inv A (step A s (.cancel id sig)) := b
       · intro p; exact Nat.le_trans (qsum_filter_le _ _ _) (h.solvent p)
     · simp only [hv]; simpa using h
 
-theorem inv_settle (id : Nat) : Inv A (step A s (.settle id)) := by
-  simp only [step]
+theorem inv_settle (id : Nat) : Inv A (applyEvent A s (.settle id)) := by
+  simp only [applyEvent]
   cases hf : s.queue.find? (·.id == id) with
   | none => simpa using h
   | some e =>
@@ -642,8 +675,8 @@ theorem inv_keep (s' : State S) (hcfg : s'.cfg = s.cfg) (hbal : s'.bal = s.bal) 
     simp only [hcfg, hbal, hsup, hn, hu, hq, hs, hc, he, hacc] <;>
     (first | exact h.conserve | exact h.qwf | exact h.qauth | exact h.qhold | exact h.qNotCancelled | exact h.sauth | exact h.saged | exact h.shold | exact h.sNotCancelled | exact h.cancelledLt | exact h.qsDisjoint | exact h.idLt | exact h.nonceLe | exact h.noReplay | exact h.idsUnique | exact h.solvent | exact h.nodup | exact h.cfgSub | exact hfz | exact htf)
 
-theorem inv_freeze (k : Nat) (approvals : List (Nat × S)) : Inv A (step A s (.freeze k approvals)) := by
-  simp only [step]
+theorem inv_freeze (k : Nat) (approvals : List (Nat × S)) : Inv A (applyEvent A s (.freeze k approvals)) := by
+  simp only [applyEvent]
   split
   · exact h
   · rename_i hk
@@ -660,29 +693,29 @@ theorem inv_freeze (k : Nat) (approvals : List (Nat × S)) : Inv A (step A s (.f
         · exact h.tempIn x hx
       · exact h
 
-theorem inv_release (k : Nat) (approvals : List (Nat × S)) : Inv A (step A s (.release k approvals)) := by
-  simp only [step]
+theorem inv_release (k : Nat) (approvals : List (Nat × S)) : Inv A (applyEvent A s (.release k approvals)) := by
+  simp only [applyEvent]
   split
   · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl
       (fun x hx => h.frozenIn x (List.mem_filter.1 hx).1) (fun x hx => h.tempIn x (List.mem_filter.1 hx).1)
   · exact h
 
-theorem inv_tick (t : Nat) (sig : S) : Inv A (step A s (.tick t sig)) := by
-  simp only [step]
+theorem inv_tick (t : Nat) (sig : S) : Inv A (applyEvent A s (.tick t sig)) := by
+  simp only [applyEvent]
   split
   · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl h.frozenIn
       (fun x hx => h.tempIn x (List.mem_filter.1 hx).1)
   · exact h
 
-theorem inv_advise (k d : Nat) (sig : S) : Inv A (step A s (.advise k d sig)) := by
-  simp only [step]
+theorem inv_advise (k d : Nat) (sig : S) : Inv A (applyEvent A s (.advise k d sig)) := by
+  simp only [applyEvent]
   split
   · exact inv_keep A s h _ rfl rfl rfl rfl rfl rfl rfl rfl rfl h.frozenIn h.tempIn
   · exact h
 
 /-- Opening grows the account list by a fresh id whose balance starts at 0: nothing else moves. -/
-theorem inv_open (k : Nat) (sig : S) (a : Nat) (ap : S) : Inv A (step A s (.«open» k sig a ap)) := by
-  simp only [step]
+theorem inv_open (k : Nat) (sig : S) (a : Nat) (ap : S) : Inv A (applyEvent A s (.«open» k sig a ap)) := by
+  simp only [applyEvent]
   split
   case isFalse => exact h
   case isTrue hok =>
@@ -711,6 +744,8 @@ theorem inv_open (k : Nat) (sig : S) (a : Nat) (ap : S) : Inv A (step A s (.«op
 
 /-- **Every event preserves the invariant.** -/
 theorem inv_step (e : Event S) : Inv A (step A s e) := by
+  rcases step_cases A s e with hr | hr <;> rw [hr]
+  · exact h
   cases e with
   | submit payer payee amount nonce sig => exact inv_submit A s h payer payee amount nonce sig
   | cancel id sig => exact inv_cancel A s h id sig
@@ -801,9 +836,12 @@ theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat) 
       A.verify k (payMsg s.cfg k x.payee x.amount x.nonce) x.sig = true ∧
       x.submittedAt + x.hold ≤ s.now ∧ x.id ∉ s.cancelled ∧ isFrozen s k = false ∧ isOldest s x = true ∧
       s.adviceHold x.id ≤ s.now := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr] at hd; exact absurd hd (Nat.lt_irrefl _)
+  rw [hr] at hd ⊢
   cases e with
   | settle id =>
-    simp only [step] at hd ⊢
+    simp only [applyEvent] at hd ⊢
     cases hf : s.queue.find? (·.id == id) with
     | none => simp [hf] at hd
     | some x =>
@@ -824,19 +862,19 @@ theorem debit_only_by_owner (s : State S) (h : Inv A s) (e : Event S) (k : Nat) 
           · subst hkq; simp [upd] at hd; omega
           · simp [upd, hkp, hkq] at hd
       · simp [hok] at hd
-  | submit => simp only [step] at hd; split at hd <;> simp [afterSubmit] at hd
+  | submit => simp only [applyEvent] at hd; split at hd <;> simp [afterSubmit] at hd
   | cancel id sig =>
-    simp only [step] at hd
+    simp only [applyEvent] at hd
     split at hd
     · split at hd <;> simp at hd
     · simp at hd
-  | freeze => simp only [step] at hd; (repeat' split at hd) <;> simp at hd
-  | release => simp only [step] at hd; split at hd <;> simp at hd
-  | tick => simp only [step] at hd; split at hd <;> simp at hd
-  | advise => simp only [step] at hd; split at hd <;> simp at hd
+  | freeze => simp only [applyEvent] at hd; (repeat' split at hd) <;> simp at hd
+  | release => simp only [applyEvent] at hd; split at hd <;> simp at hd
+  | tick => simp only [applyEvent] at hd; split at hd <;> simp at hd
+  | advise => simp only [applyEvent] at hd; split at hd <;> simp at hd
   | «open» k' sig a ap =>
     exfalso
-    simp only [step] at hd
+    simp only [applyEvent] at hd
     split at hd
     · rename_i hok
       by_cases hkk : k = k'
@@ -861,9 +899,12 @@ theorem debit_only_by_owner_always (es : List (Event S)) :
 a key that is not an account, that event opened the key and its balance is now 0. -/
 theorem off_list_only_open_resets (s : State S) (h : Inv A s) (e : Event S) (k : Nat) (hk : k ∉ s.accounts)
     (hd : (step A s e).bal k < s.bal k) : k ∈ (step A s e).accounts ∧ (step A s e).bal k = 0 := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr] at hd; exact absurd hd (Nat.lt_irrefl _)
+  rw [hr] at hd ⊢
   cases e with
   | «open» k' sig a ap =>
-    simp only [step] at hd ⊢
+    simp only [applyEvent] at hd ⊢
     split at hd
     · rename_i hok
       by_cases hkk : k = k'
@@ -872,7 +913,7 @@ theorem off_list_only_open_resets (s : State S) (h : Inv A s) (e : Event S) (k :
     · simp at hd
   | settle id =>
     exfalso
-    simp only [step] at hd
+    simp only [applyEvent] at hd
     split at hd
     · rename_i x hf
       obtain ⟨hx, _⟩ := find_mem hf
@@ -883,12 +924,12 @@ theorem off_list_only_open_resets (s : State S) (h : Inv A s) (e : Event S) (k :
         simp [upd, hkp, hkq] at hd
       · simp at hd
     · simp at hd
-  | submit => exfalso; simp only [step] at hd; split at hd <;> simp [afterSubmit] at hd
-  | cancel => exfalso; simp only [step] at hd; (repeat' split at hd) <;> simp at hd
-  | freeze => exfalso; simp only [step] at hd; (repeat' split at hd) <;> simp at hd
-  | release => exfalso; simp only [step] at hd; split at hd <;> simp at hd
-  | tick => exfalso; simp only [step] at hd; split at hd <;> simp at hd
-  | advise => exfalso; simp only [step] at hd; split at hd <;> simp at hd
+  | submit => exfalso; simp only [applyEvent] at hd; split at hd <;> simp [afterSubmit] at hd
+  | cancel => exfalso; simp only [applyEvent] at hd; (repeat' split at hd) <;> simp at hd
+  | freeze => exfalso; simp only [applyEvent] at hd; (repeat' split at hd) <;> simp at hd
+  | release => exfalso; simp only [applyEvent] at hd; split at hd <;> simp at hd
+  | tick => exfalso; simp only [applyEvent] at hd; split at hd <;> simp at hd
+  | advise => exfalso; simp only [applyEvent] at hd; split at hd <;> simp at hd
 
 /-- **3. Every settled transfer was signed by its payer, waited out its hold, and was never
 cancelled** — and its hold was at least what its own size requires. -/
@@ -930,9 +971,12 @@ theorem release_needs_two_approvers (s : State S) (e : Event S) (k : Nat) (hk : 
     (hout : k ∉ (step A s e).frozen) :
     ∃ approvals, e = .release k approvals ∧
       twoApprove s.cfg.approvers (verifiedBy A (relMsg s.cfg k (s.captures k)) approvals) = true := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr] at hout; exact absurd hk hout
+  rw [hr] at hout
   cases e with
   | release k' approvals =>
-    simp only [step] at hout
+    simp only [applyEvent] at hout
     split at hout
     · rename_i hok
       by_cases hkk : k' = k
@@ -941,23 +985,23 @@ theorem release_needs_two_approvers (s : State S) (e : Event S) (k : Nat) (hk : 
         simp only [List.mem_filter, bne_iff_ne, ne_eq]
         exact ⟨hk, fun e => hkk e.symm⟩
     · exact absurd hk hout
-  | submit => exfalso; apply hout; simp only [step]; split <;> simp [afterSubmit, hk]
+  | submit => exfalso; apply hout; simp only [applyEvent]; split <;> simp [afterSubmit, hk]
   | cancel id sig =>
-    exfalso; apply hout; simp only [step]
+    exfalso; apply hout; simp only [applyEvent]
     split
     · split <;> simp [hk]
     · exact hk
   | settle id =>
-    exfalso; apply hout; simp only [step]
+    exfalso; apply hout; simp only [applyEvent]
     split
     · split <;> simp [hk]
     · exact hk
   | freeze k' approvals =>
-    exfalso; apply hout; simp only [step]
+    exfalso; apply hout; simp only [applyEvent]
     (repeat' split) <;> simp [hk]
-  | tick => exfalso; apply hout; simp only [step]; split <;> simp [hk]
-  | advise => exfalso; apply hout; simp only [step]; split <;> simp [hk]
-  | «open» => exfalso; apply hout; simp only [step]; split <;> exact hk
+  | tick => exfalso; apply hout; simp only [applyEvent]; split <;> simp [hk]
+  | advise => exfalso; apply hout; simp only [applyEvent]; split <;> simp [hk]
+  | «open» => exfalso; apply hout; simp only [applyEvent]; split <;> exact hk
 
 /-- **5b. Only two configured approvers can impose a lasting freeze.** One approver alone can
 freeze a key only temporarily (`freezeLen`), so a single stolen approver key can't lock an
@@ -967,9 +1011,12 @@ theorem lasting_freeze_needs_two (s : State S) (e : Event S) (k : Nat) (hk : k �
     ∃ approvals, e = .freeze k approvals ∧
       twoApprove s.cfg.approvers ((verifiedBy A (freezeMsg s.cfg k (s.captures k)) approvals).filter
         s.cfg.approvers.contains) = true := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr] at hin; exact absurd hin hk
+  rw [hr] at hin
   cases e with
   | freeze k' approvals =>
-    simp only [step] at hin
+    simp only [applyEvent] at hin
     split at hin
     · exact absurd hin hk
     · split at hin
@@ -978,25 +1025,25 @@ theorem lasting_freeze_needs_two (s : State S) (e : Event S) (k : Nat) (hk : k �
         · exact ⟨approvals, rfl, hok⟩
         · exact absurd hin hk
       · split at hin <;> exact absurd hin hk
-  | submit => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa [afterSubmit] using hin
+  | submit => exfalso; apply hk; simp only [applyEvent] at hin; split at hin <;> simpa [afterSubmit] using hin
   | cancel id sig =>
-    exfalso; apply hk; simp only [step] at hin
+    exfalso; apply hk; simp only [applyEvent] at hin
     split at hin
     · split at hin <;> simpa using hin
     · exact hin
   | settle id =>
-    exfalso; apply hk; simp only [step] at hin
+    exfalso; apply hk; simp only [applyEvent] at hin
     split at hin
     · split at hin <;> simpa using hin
     · exact hin
   | release k' approvals =>
-    exfalso; apply hk; simp only [step] at hin
+    exfalso; apply hk; simp only [applyEvent] at hin
     split at hin
     · exact (List.mem_filter.1 hin).1
     · exact hin
-  | tick => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa using hin
-  | advise => exfalso; apply hk; simp only [step] at hin; split at hin <;> simpa using hin
-  | «open» => exfalso; apply hk; simp only [step] at hin; split at hin <;> exact hin
+  | tick => exfalso; apply hk; simp only [applyEvent] at hin; split at hin <;> simpa using hin
+  | advise => exfalso; apply hk; simp only [applyEvent] at hin; split at hin <;> simpa using hin
+  | «open» => exfalso; apply hk; simp only [applyEvent] at hin; split at hin <;> exact hin
 
 theorem release_needs_two_approvers_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ k ∈ t.1.frozen, k ∉ t.2.2.frozen →
@@ -1040,10 +1087,13 @@ theorem one_temp_freeze_per_key (s : State S) (e : Event S) (k : Nat) (hk : k �
     (hnot : ∀ approvals, e = .release k approvals →
       twoApprove s.cfg.approvers (verifiedBy A (relMsg s.cfg k (s.captures k)) approvals) = false) :
     ∀ x ∈ (step A s e).tempFrozen, x.1 = k → x ∈ s.tempFrozen := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr]; exact fun x hx _ => hx
+  rw [hr]
   intro x hx hxk
   cases e with
   | freeze k' approvals =>
-    simp only [step] at hx
+    simp only [applyEvent] at hx
     split at hx
     · exact hx
     · split at hx
@@ -1055,20 +1105,20 @@ theorem one_temp_freeze_per_key (s : State S) (e : Event S) (k : Nat) (hk : k �
           · exact hx
         · exact hx
   | release k' approvals =>
-    simp only [step] at hx
+    simp only [applyEvent] at hx
     split at hx
     · exact (List.mem_filter.1 hx).1
     · exact hx
-  | submit => simp only [step] at hx; split at hx <;> simpa [afterSubmit] using hx
-  | cancel => simp only [step] at hx; (repeat' split at hx) <;> simpa using hx
-  | settle => simp only [step] at hx; (repeat' split at hx) <;> simpa using hx
+  | submit => simp only [applyEvent] at hx; split at hx <;> simpa [afterSubmit] using hx
+  | cancel => simp only [applyEvent] at hx; (repeat' split at hx) <;> simpa using hx
+  | settle => simp only [applyEvent] at hx; (repeat' split at hx) <;> simpa using hx
   | tick =>
-    simp only [step] at hx
+    simp only [applyEvent] at hx
     split at hx
     · exact (List.mem_filter.1 hx).1
     · exact hx
-  | advise => simp only [step] at hx; split at hx <;> exact hx
-  | «open» => simp only [step] at hx; split at hx <;> exact hx
+  | advise => simp only [applyEvent] at hx; split at hx <;> exact hx
+  | «open» => simp only [applyEvent] at hx; split at hx <;> exact hx
 
 /-- **6. Nothing replays.** No two transfers — queued or settled, after any sequence — share a
 payer and nonce. -/
@@ -1084,28 +1134,31 @@ theorem replay_ignored (s : State S) (payer payee amount nonce : Nat) (sig : S)
     (hu : nonce ≤ s.lastNonce payer) : step A s (.submit payer payee amount nonce sig) = s := by
   have : submitOK A s payer payee amount nonce sig = false := by
     simp [submitOK, Nat.not_lt.2 hu]
-  simp [step, this]
+  simp [step, applyEvent, this]
 
 /-- **7. Only the clock key moves time, and only forward.** -/
 theorem clock_only_by_clock_key (s : State S) (e : Event S) (hne : (step A s e).now ≠ s.now) :
     ∃ t sig, e = .tick t sig ∧ s.now < t ∧ A.verify s.cfg.clockKey (tickMsg s.cfg t) sig = true ∧
       (step A s e).now = t := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr] at hne; exact absurd rfl hne
+  rw [hr] at hne ⊢
   cases e with
   | tick t sig =>
-    simp only [step] at hne ⊢
+    simp only [applyEvent] at hne ⊢
     split at hne
     · rename_i hok
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
       simp only [hok]
       exact ⟨t, sig, rfl, hok.1, hok.2, rfl⟩
     · exact absurd rfl hne
-  | submit => exfalso; apply hne; simp only [step]; split <;> rfl
-  | cancel => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | settle => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | freeze => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | release => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | advise => exfalso; apply hne; simp only [step]; split <;> rfl
-  | «open» => exfalso; apply hne; simp only [step]; split <;> rfl
+  | submit => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
+  | cancel => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | settle => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | freeze => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | release => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | advise => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
+  | «open» => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
 
 theorem clock_only_by_clock_key_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.2.2.now ≠ t.1.now →
@@ -1139,7 +1192,7 @@ theorem oldest_funded_settles (s : State S) (h : Inv A s) (e : Entry S) (he : e 
     obtain ⟨hx, hid⟩ := find_mem hf
     have hxe : x = e := h.idsUnique x ((mem_entries s x).2 (Or.inl hx)) e ((mem_entries s e).2 (Or.inl he)) hid
     subst hxe
-    simp [step, hf, hok]
+    simp [step, kindsOK, signatures, applyEvent, hf, hok]
 
 /-- **10. The hold counts what the payer already moved.** Splitting a large sum over time doesn't
 shorten the wait: the hold covers recent outflow + queued + this transfer. -/
@@ -1176,7 +1229,9 @@ theorem advice_only_delays (s : State S) (i d : Nat) (sig : S) :
     let s' := step A s (.advise i d sig)
     s'.bal = s.bal ∧ s'.queue = s.queue ∧ s'.settled = s.settled ∧ s'.cancelled = s.cancelled ∧
       s'.frozen = s.frozen ∧ s'.tempFrozen = s.tempFrozen ∧ s'.now = s.now ∧ s'.lastNonce = s.lastNonce := by
-  simp only [step]
+  rcases step_cases A s (.advise i d sig) with hr | hr <;> rw [hr]
+  · simp
+  simp only [applyEvent]
   split <;> simp
 
 /-- **12. Only the advisor holds a transfer, only that transfer, and only within its cap.** If an
@@ -1188,13 +1243,16 @@ theorem hold_only_by_advisor (s : State S) (e : Event S) (i : Nat)
     ∃ d sig, e = .advise i d sig ∧ s.queue.any (·.id == i) = true ∧ 0 < d ∧ d ≤ s.cfg.maxAdvice ∧
       i ∉ s.advised ∧ A.verify s.cfg.advisorKey (adviseMsg s.cfg i d) sig = true ∧
       (step A s e).adviceHold i = s.now + d := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr] at hne; exact absurd rfl hne
+  rw [hr] at hne ⊢
   cases e with
   | advise i' d sig =>
     by_cases hok : (s.queue.any (·.id == i') && decide (0 < d) && decide (d ≤ s.cfg.maxAdvice) &&
         !s.advised.contains i' && A.verify s.cfg.advisorKey (adviseMsg s.cfg i' d) sig) = true
-    · have hs : step A s (.advise i' d sig) =
+    · have hs : applyEvent A s (.advise i' d sig) =
           { s with adviceHold := upd s.adviceHold i' (s.now + d), advised := i' :: s.advised } := by
-        simp only [step, hok, ↓reduceIte]
+        simp only [applyEvent, hok, ↓reduceIte]
       rw [hs] at hne ⊢
       by_cases hii : i' = i
       · subst hii
@@ -1206,14 +1264,14 @@ theorem hold_only_by_advisor (s : State S) (e : Event S) (i : Nat)
         rw [List.contains_iff_mem.2 hm] at hused
         exact Bool.noConfusion hused
       · exfalso; apply hne; simp [upd, Ne.symm hii]
-    · exfalso; apply hne; simp only [step, hok]; rfl
-  | submit => exfalso; apply hne; simp only [step]; split <;> rfl
-  | cancel => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | settle => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | freeze => exfalso; apply hne; simp only [step]; (repeat' split) <;> rfl
-  | release => exfalso; apply hne; simp only [step]; split <;> rfl
-  | tick => exfalso; apply hne; simp only [step]; split <;> rfl
-  | «open» => exfalso; apply hne; simp only [step]; split <;> rfl
+    · exfalso; apply hne; simp only [applyEvent, hok]; rfl
+  | submit => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
+  | cancel => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | settle => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | freeze => exfalso; apply hne; simp only [applyEvent]; (repeat' split) <;> rfl
+  | release => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
+  | tick => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
+  | «open» => exfalso; apply hne; simp only [applyEvent]; split <;> rfl
 
 theorem hold_only_by_advisor_always (es : List (Event S)) :
     ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, ∀ i, t.2.2.adviceHold i ≠ t.1.adviceHold i →
@@ -1235,33 +1293,39 @@ changes nothing — so the advisor can't keep extending a hold: it delays each t
 most `maxAdvice`, once. -/
 theorem one_advice_per_transfer (s : State S) (i d : Nat) (sig : S) (hi : i ∈ s.advised) :
     step A s (.advise i d sig) = s := by
-  simp [step, hi]
+  simp [step, applyEvent, hi]
 
 /-- No advice exists yet for transfers that haven't been submitted. -/
 def freshClean {S : Type} (s : State S) : Prop := ∀ i, s.nextId ≤ i → s.adviceHold i = 0 ∧ i ∉ s.advised
 
 theorem step_nextId_ge (s : State S) (e : Event S) : s.nextId ≤ (step A s e).nextId := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr]; exact Nat.le_refl _
+  rw [hr]
   cases e with
-  | submit => simp only [step]; split <;> simp [afterSubmit]
-  | cancel => simp only [step]; (repeat' split) <;> simp
-  | settle => simp only [step]; (repeat' split) <;> simp
-  | freeze => simp only [step]; (repeat' split) <;> simp
-  | release => simp only [step]; split <;> simp
-  | tick => simp only [step]; split <;> simp
-  | advise => simp only [step]; split <;> simp
-  | «open» => simp only [step]; split <;> simp
+  | submit => simp only [applyEvent]; split <;> simp [afterSubmit]
+  | cancel => simp only [applyEvent]; (repeat' split) <;> simp
+  | settle => simp only [applyEvent]; (repeat' split) <;> simp
+  | freeze => simp only [applyEvent]; (repeat' split) <;> simp
+  | release => simp only [applyEvent]; split <;> simp
+  | tick => simp only [applyEvent]; split <;> simp
+  | advise => simp only [applyEvent]; split <;> simp
+  | «open» => simp only [applyEvent]; split <;> simp
 
 theorem step_advice_same (s : State S) (e : Event S) (hna : ∀ i d sig, e ≠ .advise i d sig) :
     (step A s e).adviceHold = s.adviceHold ∧ (step A s e).advised = s.advised := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr]; exact ⟨rfl, rfl⟩
+  rw [hr]
   cases e with
   | advise i d sig => exact absurd rfl (hna i d sig)
-  | submit => simp only [step]; split <;> simp [afterSubmit]
-  | cancel => simp only [step]; (repeat' split) <;> simp
-  | settle => simp only [step]; (repeat' split) <;> simp
-  | freeze => simp only [step]; (repeat' split) <;> simp
-  | release => simp only [step]; split <;> simp
-  | tick => simp only [step]; split <;> simp
-  | «open» => simp only [step]; split <;> simp
+  | submit => simp only [applyEvent]; split <;> simp [afterSubmit]
+  | cancel => simp only [applyEvent]; (repeat' split) <;> simp
+  | settle => simp only [applyEvent]; (repeat' split) <;> simp
+  | freeze => simp only [applyEvent]; (repeat' split) <;> simp
+  | release => simp only [applyEvent]; split <;> simp
+  | tick => simp only [applyEvent]; split <;> simp
+  | «open» => simp only [applyEvent]; split <;> simp
 
 theorem freshClean_step (s : State S) (h : Inv A s) (hc : freshClean s) (e : Event S) :
     freshClean (step A s e) := by
@@ -1269,13 +1333,16 @@ theorem freshClean_step (s : State S) (h : Inv A s) (hc : freshClean s) (e : Eve
   have hold0 := hc i (Nat.le_trans (step_nextId_ge A s e) hi)
   cases e with
   | advise i' d sig =>
-    have hn : (step A s (.advise i' d sig)).nextId = s.nextId := by simp only [step]; split <;> rfl
+    rcases step_cases A s (.advise i' d sig) with hr | hr
+    · rw [hr]; exact hold0
+    rw [hr] at hi ⊢
+    have hn : (applyEvent A s (.advise i' d sig)).nextId = s.nextId := by simp only [applyEvent]; split <;> rfl
     rw [hn] at hi
     by_cases hok : (s.queue.any (·.id == i') && decide (0 < d) && decide (d ≤ s.cfg.maxAdvice) &&
         !s.advised.contains i' && A.verify s.cfg.advisorKey (adviseMsg s.cfg i' d) sig) = true
-    · have hs : step A s (.advise i' d sig) =
+    · have hs : applyEvent A s (.advise i' d sig) =
           { s with adviceHold := upd s.adviceHold i' (s.now + d), advised := i' :: s.advised } := by
-        simp only [step, hok, ↓reduceIte]
+        simp only [applyEvent, hok, ↓reduceIte]
       rw [hs]
       have h' := hok
       simp only [Bool.and_eq_true, decide_eq_true_eq] at h'
@@ -1287,7 +1354,7 @@ theorem freshClean_step (s : State S) (h : Inv A s) (hc : freshClean s) (e : Eve
       refine ⟨by simp [upd, Ne.symm hne, hold0.1], ?_⟩
       simp only [List.mem_cons, not_or]
       exact ⟨Ne.symm hne, hold0.2⟩
-    · have hs : step A s (.advise i' d sig) = s := by simp only [step, hok]; rfl
+    · have hs : applyEvent A s (.advise i' d sig) = s := by simp only [applyEvent, hok]; rfl
       rw [hs]; exact hold0
   | submit a b c n g =>
     obtain ⟨h1, h2⟩ := step_advice_same A s (.submit a b c n g) (by intros; simp)
@@ -1327,15 +1394,18 @@ theorem advice_not_spent_in_advance (es : List (Event S)) :
 /-- Only `open` touches the account list. -/
 theorem step_accounts (s : State S) (e : Event S) (hno : ∀ k sig a ap, e ≠ .«open» k sig a ap) :
     (step A s e).accounts = s.accounts := by
+  rcases step_cases A s e with hr | hr
+  · rw [hr]
+  rw [hr]
   cases e with
   | «open» k sig a ap => exact absurd rfl (hno k sig a ap)
-  | submit => simp only [step]; split <;> rfl
-  | cancel => simp only [step]; (repeat' split) <;> rfl
-  | settle => simp only [step]; (repeat' split) <;> rfl
-  | freeze => simp only [step]; (repeat' split) <;> rfl
-  | release => simp only [step]; split <;> rfl
-  | tick => simp only [step]; split <;> rfl
-  | advise => simp only [step]; split <;> rfl
+  | submit => simp only [applyEvent]; split <;> rfl
+  | cancel => simp only [applyEvent]; (repeat' split) <;> rfl
+  | settle => simp only [applyEvent]; (repeat' split) <;> rfl
+  | freeze => simp only [applyEvent]; (repeat' split) <;> rfl
+  | release => simp only [applyEvent]; split <;> rfl
+  | tick => simp only [applyEvent]; split <;> rfl
+  | advise => simp only [applyEvent]; split <;> rfl
 
 /-- **15. Opening moves no money.** An `open` leaves every existing account's balance, the supply,
 the queue, the settled history, cancellations, nonces, freezes and time exactly as they were; if it
@@ -1346,7 +1416,9 @@ theorem opening_moves_no_money (s : State S) (k : Nat) (sig : S) (a : Nat) (ap :
       s'.settled = s.settled ∧ s'.cancelled = s.cancelled ∧ s'.lastNonce = s.lastNonce ∧
       s'.frozen = s.frozen ∧ s'.tempFrozen = s.tempFrozen ∧ s'.now = s.now ∧
       (s'.accounts = s.accounts ∨ (s'.accounts = s.accounts ++ [k] ∧ s'.bal k = 0)) := by
-  simp only [step]
+  rcases step_cases A s (.«open» k sig a ap) with hr | hr <;> simp only [hr]
+  · simp
+  simp only [applyEvent]
   split
   · rename_i hok
     have hk : k ∉ s.accounts := ((openOK_iff A s k sig a ap).1 hok).1
@@ -1369,9 +1441,12 @@ theorem open_needs_owner_and_approver (s : State S) (e : Event S) (k : Nat) (hk 
       (step A s e).accounts = s.accounts ++ [k] := by
   by_cases ho : ∃ k' sig a ap, e = .«open» k' sig a ap
   · obtain ⟨k', sig, a, ap, rfl⟩ := ho
+    rcases step_cases A s (.«open» k' sig a ap) with hr | hr
+    · rw [hr] at hin; exact absurd hin hk
+    rw [hr] at hin ⊢
     by_cases hok : openOK A s k' sig a ap = true
-    · have hs : step A s (.«open» k' sig a ap) = { s with accounts := s.accounts ++ [k'], bal := upd s.bal k' 0 } := by
-        simp only [step, hok, ↓reduceIte]
+    · have hs : applyEvent A s (.«open» k' sig a ap) = { s with accounts := s.accounts ++ [k'], bal := upd s.bal k' 0 } := by
+        simp only [applyEvent, hok, ↓reduceIte]
       rw [hs] at hin ⊢
       have hkk : k' = k := by
         rcases List.mem_append.1 hin with h1 | h1
@@ -1380,7 +1455,7 @@ theorem open_needs_owner_and_approver (s : State S) (e : Event S) (k : Nat) (hk 
       subst hkk
       obtain ⟨c1, c2, c3, c4, c5⟩ := (openOK_iff A s k' sig a ap).1 hok
       exact ⟨sig, a, ap, rfl, c1, c2, c3, c4, c5, rfl⟩
-    · have hs : step A s (.«open» k' sig a ap) = s := by simp only [step, hok]; rfl
+    · have hs : applyEvent A s (.«open» k' sig a ap) = s := by simp only [applyEvent, hok]; rfl
       rw [hs] at hin; exact absurd hin hk
   · rw [step_accounts A s e (fun k sig a ap he => ho ⟨k, sig, a, ap, he⟩)] at hin
     exact absurd hin hk
@@ -1389,7 +1464,9 @@ theorem open_needs_owner_and_approver (s : State S) (e : Event S) (k : Nat) (hk 
 theorem accounts_never_removed (s : State S) (e : Event S) : s.accounts ⊆ (step A s e).accounts := by
   by_cases ho : ∃ k sig a ap, e = .«open» k sig a ap
   · obtain ⟨k, sig, a, ap, rfl⟩ := ho
-    simp only [step]
+    rcases step_cases A s (.«open» k sig a ap) with hr | hr <;> rw [hr]
+    · exact List.Subset.refl _
+    simp only [applyEvent]
     split
     · exact List.subset_append_left _ _
     · exact List.Subset.refl _
@@ -1420,6 +1497,106 @@ theorem accounts_never_removed_always (es : List (Event S)) :
     (inv_genesis A cfg bal0) es, ?_⟩
   have := (inv_run A _ (inv_genesis A cfg bal0) es).cfgSub
   rwa [run_cfg] at this
+
+/-- **20. With `pqOnly` on, one signature that isn't post-quantum refuses the event.** Whatever the
+event is (a transfer, a cancel, an approval, the clock, advice, an open) and whatever else it
+carries, the state stays exactly as it was. So no Ed25519, passkey or wallet key can pay, open an
+account, approve, move time or advise. -/
+theorem pq_only_refuses_classical (s : State S) (e : Event S) (hpq : s.cfg.pqOnly = true)
+    (hc : ∃ sig ∈ signatures e, A.pq sig = false) : step A s e = s := by
+  obtain ⟨sig, hm, hs⟩ := hc
+  have hk : kindsOK A s.cfg e = false := by
+    simp only [kindsOK, hpq, Bool.not_true, Bool.false_or, List.all_eq_false]
+    exact ⟨sig, hm, by simp [hs]⟩
+  simp [step, hk]
+
+/-- The same, read forwards: an event that changed anything carried only post-quantum signatures. -/
+theorem pq_only_applies_pq (s : State S) (e : Event S) (hpq : s.cfg.pqOnly = true) (hne : step A s e ≠ s) :
+    ∀ sig ∈ signatures e, A.pq sig = true := by
+  intro sig hm
+  cases hs : A.pq sig with
+  | true => rfl
+  | false => exact absurd (pq_only_refuses_classical A s e hpq ⟨sig, hm, hs⟩) hne
+
+theorem pq_only_refuses_classical_always (hpq : cfg.pqOnly = true) (es : List (Event S)) :
+    ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es,
+      (∃ sig ∈ signatures t.2.1, A.pq sig = false) → t.2.2 = t.1 := by
+  have hstep : ∀ t ∈ transitions A (genesis (S := S) cfg bal0) es, t.2.2 = step A t.1 t.2.1 :=
+    every_transition A (fun a e b => b = step A a e) (fun _ _ _ => rfl) _ (inv_genesis A cfg bal0) es
+  intro t ht hc
+  rw [hstep t ht]
+  refine pq_only_refuses_classical A t.1 t.2.1 ?_ hc
+  rw [transitions_cfg A _ es t ht]; exact hpq
+
+/-- A transfer in the queue or the history was there before, or this event signed for it. -/
+theorem entries_applyEvent (s : State S) (e : Event S) (x : Entry S) (hx : x ∈ entries (applyEvent A s e)) :
+    x ∈ entries s ∨ x.sig ∈ signatures e := by
+  rw [mem_entries] at hx
+  cases e with
+  | submit payer payee amount nonce sig =>
+    simp only [applyEvent] at hx
+    split at hx
+    · simp only [afterSubmit, List.mem_cons] at hx
+      rcases hx with (rfl | hx) | hx
+      · exact Or.inr (by simp [signatures, newEntry])
+      · exact Or.inl ((mem_entries s x).2 (Or.inl hx))
+      · exact Or.inl ((mem_entries s x).2 (Or.inr hx))
+    · exact Or.inl ((mem_entries s x).2 hx)
+  | settle id =>
+    left
+    simp only [applyEvent] at hx
+    split at hx
+    · rename_i y hf
+      obtain ⟨hy, _⟩ := find_mem hf
+      split at hx
+      · rcases hx with hx | ⟨t, hx⟩
+        · exact (mem_entries s x).2 (Or.inl (List.mem_filter.1 hx).1)
+        · rcases List.mem_cons.1 hx with hx | hx
+          · rw [Prod.mk.injEq] at hx; exact (mem_entries s x).2 (Or.inl (hx.1 ▸ hy))
+          · exact (mem_entries s x).2 (Or.inr ⟨t, hx⟩)
+      · exact (mem_entries s x).2 hx
+    · exact (mem_entries s x).2 hx
+  | cancel id sig =>
+    left
+    simp only [applyEvent] at hx
+    split at hx
+    · split at hx
+      · rcases hx with hx | hx
+        · exact (mem_entries s x).2 (Or.inl (List.mem_filter.1 hx).1)
+        · exact (mem_entries s x).2 (Or.inr hx)
+      · exact (mem_entries s x).2 hx
+    · exact (mem_entries s x).2 hx
+  | freeze => left; simp only [applyEvent] at hx; (repeat' split at hx) <;> exact (mem_entries s x).2 hx
+  | release => left; simp only [applyEvent] at hx; split at hx <;> exact (mem_entries s x).2 hx
+  | tick => left; simp only [applyEvent] at hx; split at hx <;> exact (mem_entries s x).2 hx
+  | advise => left; simp only [applyEvent] at hx; split at hx <;> exact (mem_entries s x).2 hx
+  | «open» => left; simp only [applyEvent] at hx; split at hx <;> exact (mem_entries s x).2 hx
+
+/-- **21. With `pqOnly` on, every transfer ever queued or settled carries a post-quantum
+signature** — from genesis, after any sequence of events. -/
+theorem pq_only_every_transfer (hpq : cfg.pqOnly = true) (es : List (Event S)) :
+    ∀ x ∈ entries (run A (genesis (S := S) cfg bal0) es), A.pq x.sig = true := by
+  suffices ∀ s : State S, s.cfg.pqOnly = true → (∀ x ∈ entries s, A.pq x.sig = true) →
+      ∀ x ∈ entries (run A s es), A.pq x.sig = true from
+    this _ hpq (by intro x hx; simp [entries, genesis] at hx)
+  induction es with
+  | nil => intro s _ h; exact h
+  | cons e es ih =>
+    intro s hc h
+    refine ih _ (by rw [step_cfg]; exact hc) (fun x hx => ?_)
+    by_cases hne : step A s e = s
+    · rw [hne] at hx; exact h x hx
+    · rcases step_cases A s e with hr | hr
+      · exact absurd hr hne
+      · rw [hr] at hx
+        rcases entries_applyEvent A s e x hx with hx | hx
+        · exact h x hx
+        · exact pq_only_applies_pq A s e hc hne _ hx
+
+/-- **22. With `pqOnly` off, nothing changed:** the kind of a signature is never looked at. -/
+theorem pq_off_ignores_kind (s : State S) (e : Event S) (h : s.cfg.pqOnly = false) :
+    step A s e = applyEvent A s e := by
+  simp [step, kindsOK, h]
 
 end Guarantees
 
@@ -1454,9 +1631,10 @@ theorem proof_entries_are_bytes (proof : List Nat) (h : proofBytesOK proof = tru
 abbrev Sig := Nat × List Nat
 
 /-- Demo scheme: a signature is (signer, message). Secret = public, so anyone can sign as anyone
-here; in deployment this is Ed25519, a passkey, or an Ethereum
-or Bitcoin wallet (ML-DSA planned). -/
-def demoAuth : AuthScheme Sig := ⟨fun pk m s => decide (s = (pk, m))⟩
+here; in deployment this is ML-DSA, Ed25519, a passkey, or an Ethereum or Bitcoin wallet. The keys
+666, 3 and 444 are classical (Ed25519, say), all others post-quantum; that matters only where
+`pqOnly` is on. -/
+def demoAuth : AuthScheme Sig := ⟨fun pk m s => decide (s = (pk, m)), fun s => ![666, 3, 444].contains s.1⟩
 
 def alice : Nat := 111
 def bob : Nat := 222
@@ -1466,19 +1644,22 @@ def clock : Nat := 9000
 
 def advisor : Nat := 8000
 
-def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [(bob, 5), (carol, 5)]⟩
+def demoCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [(bob, 5), (carol, 5)], false⟩
 
 /-- The same deployment with a different salt: a different fingerprint. -/
-def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [(bob, 5), (carol, 5)]⟩
+def otherCfg : Config := ⟨2, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [(bob, 5), (carol, 5)], false⟩
 
 /-- The demo deployment with no velocity groups: one group 0 for everyone, as before groups. -/
-def ungroupedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, []⟩
+def ungroupedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 6, [], false⟩
 
 /-- The demo deployment with opening switched off (`maxAccounts = 0`). -/
-def closedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 0, []⟩
+def closedCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 50, 0, [], false⟩
 
 /-- The demo deployment without an advisor (`maxAdvice = 0`): the advisor id is then an ordinary key. -/
-def noAdvisorCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 0, 6, [(bob, 5), (carol, 5)]⟩
+def noAdvisorCfg : Config := ⟨1, [alice, bob, mallory, carol], by decide, [1, 2, 3], by decide, clock, 3, 500, 300, advisor, 0, 6, [(bob, 5), (carol, 5)], false⟩
+
+/-- The demo deployment with `pqOnly` on. Mallory, approver 3 and key 444 have classical keys. -/
+def pqCfg : Config := { demoCfg with pqOnly := true }
 
 def bal0 : Nat → Nat := fun k => if k = alice ∨ k = mallory then 1000000000 else 0
 
@@ -1487,25 +1668,34 @@ def balStray : Nat → Nat := fun k => if k = 333 then 500000000 else bal0 k
 
 def g0 : State Sig := genesis demoCfg bal0
 
+def gpq : State Sig := genesis pqCfg bal0
+
 def sign (pk : Nat) (m : List Nat) : Sig := (pk, m)
 
-/-- A transfer the payer really signed. -/
-def pay (payer payee amount nonce : Nat) : Event Sig :=
-  .submit payer payee amount nonce (sign payer (payMsg demoCfg payer payee amount nonce))
+/-- A transfer the payer really signed, in deployment `c`. -/
+def payIn (c : Config) (payer payee amount nonce : Nat) : Event Sig :=
+  .submit payer payee amount nonce (sign payer (payMsg c payer payee amount nonce))
 
-def cancelBy (signer id : Nat) : Event Sig := .cancel id (sign signer (cancelMsg demoCfg id))
+def cancelIn (c : Config) (signer id : Nat) : Event Sig := .cancel id (sign signer (cancelMsg c id))
 
-def freezeBy (signers : List Nat) (k n : Nat) : Event Sig :=
-  .freeze k (signers.map fun a => (a, sign a (freezeMsg demoCfg k n)))
+def freezeIn (c : Config) (signers : List Nat) (k n : Nat) : Event Sig :=
+  .freeze k (signers.map fun a => (a, sign a (freezeMsg c k n)))
 
-def releaseBy (signers : List Nat) (k n : Nat) : Event Sig :=
-  .release k (signers.map fun a => (a, sign a (relMsg demoCfg k n)))
+def releaseIn (c : Config) (signers : List Nat) (k n : Nat) : Event Sig :=
+  .release k (signers.map fun a => (a, sign a (relMsg c k n)))
 
 /-- The clock service, signing the new time with the clock key. -/
-def at' (t : Nat) : Event Sig := .tick t (sign clock (tickMsg demoCfg t))
+def tickIn (c : Config) (t : Nat) : Event Sig := .tick t (sign clock (tickMsg c t))
 
-/-- Advice from the risk advisor's key (or whoever `signer` is) at the key's epoch `n`. -/
-def adviseBy (signer i d : Nat) : Event Sig := .advise i d (sign signer (adviseMsg demoCfg i d))
+/-- Advice from the risk advisor's key (or whoever `signer` is) on transfer `i`. -/
+def adviseIn (c : Config) (signer i d : Nat) : Event Sig := .advise i d (sign signer (adviseMsg c i d))
+
+def pay := payIn demoCfg
+def cancelBy := cancelIn demoCfg
+def freezeBy := freezeIn demoCfg
+def releaseBy := releaseIn demoCfg
+def at' := tickIn demoCfg
+def adviseBy := adviseIn demoCfg
 
 /-- Opening account `k` in deployment `c`: the new key signs, approver `a` co-signs. -/
 def openIn (c : Config) (k a : Nat) : Event Sig := .«open» k (sign k (openMsg c k)) a (sign a (openMsg c k))
@@ -1513,6 +1703,8 @@ def openIn (c : Config) (k a : Nat) : Event Sig := .«open» k (sign k (openMsg 
 def openBy (k a : Nat) : Event Sig := openIn demoCfg k a
 
 def go (es : List (Event Sig)) : State Sig := run demoAuth g0 es
+
+def goPq (es : List (Event Sig)) : State Sig := run demoAuth gpq es
 
 /-! ## The attacks, rerun against Zeptoverse
 
@@ -1736,7 +1928,38 @@ def attackTests : List (String × Bool) :=
    ("9.D groups are in the fingerprint: regrouping voids every signature; no groups hashes as before",
       configHash ungroupedCfg != configHash demoCfg &&
       configHash ungroupedCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50, 6] &&
-      (go [.submit alice bob 100 1 (sign alice (payMsg ungroupedCfg alice bob 100 1))]).queue.isEmpty)]
+      (go [.submit alice bob 100 1 (sign alice (payMsg ungroupedCfg alice bob 100 1))]).queue.isEmpty),
+   -- Round 10: `pqOnly` (mallory, approver 3 and key 444 hold classical keys)
+   ("10.A a valid classical signature moves nothing: no payment, no cancel; a post-quantum key still pays her",
+      let s := goPq [payIn pqCfg mallory bob 1000 1, payIn pqCfg alice mallory 500 1, cancelIn pqCfg mallory 0,
+                     tickIn pqCfg 200, .settle 0, payIn pqCfg mallory bob 1000 1]
+      s.queue.isEmpty && s.bal mallory == 1000000500 && s.bal bob == 0 && s.now == 200 &&
+      (go [pay mallory bob 1000 1]).queue.length == 1),
+   ("10.B a classical approver can't freeze, release or help with either; two post-quantum ones can",
+      let s := goPq [freezeIn pqCfg [3] alice 0, freezeIn pqCfg [1, 3] alice 0]
+      let s2 := goPq [freezeIn pqCfg [1, 2] alice 0, releaseIn pqCfg [2, 3] alice 1]
+      let s3 := run demoAuth s2 [releaseIn pqCfg [1, 2] alice 1]
+      !isFrozen s alice && s2.frozen.contains alice && !isFrozen s3 alice && (go [freezeBy [3] alice 0]).tempFrozen.length == 1),
+   ("10.C one classical signature spoils the whole event, even beside two good approvals",
+      let s := goPq [freezeIn pqCfg [1, 2, 3] alice 0]
+      s.frozen.isEmpty && s.captures alice == 0 && (goPq [freezeIn pqCfg [1, 2] alice 0]).frozen.contains alice),
+   ("10.D opening needs both signatures post-quantum: a classical owner or a classical approver opens nothing",
+      (goPq [openIn pqCfg 444 1, openIn pqCfg 333 3]).accounts == pqCfg.accounts &&
+      (goPq [openIn pqCfg 333 1]).accounts == pqCfg.accounts ++ [333] &&
+      (go [openBy 444 1, openBy 333 3]).accounts == demoCfg.accounts ++ [444, 333]),
+   ("10.E a classical clock can't move time and a classical advisor can't hold: their valid signatures are refused",
+      let c : Config := { pqCfg with clockKey := 444, advisorKey := 3 }
+      let off : Config := { c with pqOnly := false }
+      let es (c : Config) : List (Event Sig) :=
+        [payIn c alice bob 1000 1, .tick 5 (sign 444 (tickMsg c 5)), .advise 0 50 (sign 3 (adviseMsg c 0 50))]
+      let s := run demoAuth (genesis c bal0) (es c)
+      let s2 := run demoAuth (genesis off bal0) (es off)
+      s.queue.length == 1 && s.now == 0 && s.advised.isEmpty && s2.now == 5 && s2.adviceHold 0 == 55),
+   ("10.F the setting is in the fingerprint: signatures don't carry over, and off hashes as before",
+      configHash pqCfg != configHash demoCfg &&
+      configHash demoCfg == hashList [1, 4, alice, bob, mallory, carol, 3, 1, 2, 3, clock, 3, 500, 300, advisor, 50, 6,
+                                      2, bob, 5, carol, 5] &&
+      (goPq [pay alice bob 100 1]).queue.isEmpty && (go [payIn pqCfg alice bob 100 1]).queue.isEmpty)]
 
 def attackTestsOK : Bool := attackTests.all (·.2)
 
@@ -1753,25 +1976,25 @@ def stormEvent (r : UInt64) (s : State Sig) : Event Sig :=
   let amt := ((n / 7) % 6 + 1) * 10000000
   let qid := (s.queue.getD ((n / 19) % (s.queue.length + 1)) ⟨s.nextId, 0, 0, 0, 0, (0, []), 0, 0⟩).id
   match n % 17 with
-  | 0 | 1 | 2 | 3 => pay (pick 11) (pick 13) amt (s.lastNonce (pick 11) + (n / 17) % 3)
-  | 4 => .submit (pick 11) (pick 13) amt (s.lastNonce (pick 11) + 1) (sign mallory (payMsg demoCfg (pick 11) (pick 13) amt 0))
+  | 0 | 1 | 2 | 3 => payIn s.cfg (pick 11) (pick 13) amt (s.lastNonce (pick 11) + (n / 17) % 3)
+  | 4 => .submit (pick 11) (pick 13) amt (s.lastNonce (pick 11) + 1) (sign mallory (payMsg s.cfg (pick 11) (pick 13) amt 0))
   | 5 | 6 | 7 | 8 => .settle qid
-  | 9 => cancelBy ([pick 23, (s.queue.find? (·.id == qid)).elim 0 (·.payer)].getD ((n / 43) % 2) 0) qid
-  | 10 => freezeBy ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
-  | 11 => releaseBy ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
-  | 12 => .tick (s.now + 500) (sign mallory (tickMsg demoCfg (s.now + 500)))
-  | 13 => adviseBy ([advisor, advisor, mallory].getD ((n / 59) % 3) 0) qid ((n / 53) % 70)
+  | 9 => cancelIn s.cfg ([pick 23, (s.queue.find? (·.id == qid)).elim 0 (·.payer)].getD ((n / 43) % 2) 0) qid
+  | 10 => freezeIn s.cfg ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
+  | 11 => releaseIn s.cfg ([[1], [1, 2], [900, 901], [2, 3]].getD ((n / 29) % 4) []) (pick 31) (s.captures (pick 31))
+  | 12 => .tick (s.now + 500) (sign mallory (tickMsg s.cfg (s.now + 500)))
+  | 13 => adviseIn s.cfg ([advisor, advisor, mallory].getD ((n / 59) % 3) 0) qid ((n / 53) % 70)
   | 16 =>
     -- fresh ids, existing ones, approver / clock / advisor ids; forged and foreign signatures
     let k := [333, 444, 555, 4242, alice, 1, clock, advisor].getD ((n / 61) % 8) 0
     let a := [1, 2, 3, 900, k].getD ((n / 67) % 5) 0
-    let m := openMsg demoCfg k
+    let m := openMsg s.cfg k
     match (n / 71) % 6 with
     | 0 => .«open» k (sign mallory m) a (sign a m)
     | 1 => .«open» k (sign k m) a (sign mallory m)
     | 2 => .«open» k (sign k (openMsg otherCfg k)) a (sign a (openMsg otherCfg k))
     | _ => .«open» k (sign k m) a (sign a m)
-  | _ => at' (s.now + (n / 41) % 60 + 1)
+  | _ => tickIn s.cfg (s.now + (n / 41) % 60 + 1)
 
 def stepOK (a b : State Sig) : Bool :=
   total b.accounts b.bal == total demoCfg.accounts bal0 &&
@@ -1786,25 +2009,42 @@ def stepOK (a b : State Sig) : Bool :=
   b.queue.all (fun e => decide (b.adviceHold e.id ≤ b.now + demoCfg.maxAdvice)) &&
   b.adviceHold b.nextId == 0 && !b.advised.contains b.nextId
 
-def storm (seed : UInt64) (len : Nat) : Bool := Id.run do
+/-- Nothing classical got in: with `pqOnly` on, an event with a classical signature changes nothing
+that can be compared here, and no classically signed transfer is queued or settled. -/
+def pqOK (a b : State Sig) (e : Event Sig) : Bool :=
+  !a.cfg.pqOnly ||
+  ((signatures e).all demoAuth.pq ||
+    (b.now == a.now && b.nextId == a.nextId && b.queue.length == a.queue.length &&
+     b.settled.length == a.settled.length && b.accounts == a.accounts && b.frozen == a.frozen &&
+     b.tempFrozen == a.tempFrozen && b.advised == a.advised && b.cancelled == a.cancelled)) &&
+  b.queue.all (fun x => demoAuth.pq x.sig) && (b.settled.take 1).all (fun x => demoAuth.pq x.1.sig)
+
+def stormFrom (g : State Sig) (seed : UInt64) (len : Nat) : Bool := Id.run do
   let mut r := seed
-  let mut s := g0
+  let mut s := g
   let mut ok := true
   for _ in [0:len] do
     r := xorshiftStar r
-    let s' := step demoAuth s (stormEvent r s)
-    ok := ok && stepOK s s'
+    let e := stormEvent r s
+    let s' := step demoAuth s e
+    ok := ok && stepOK s s' && pqOK s s' e
     s := s'
   return ok
 
+def storm (seed : UInt64) (len : Nat) : Bool := stormFrom g0 seed len
+
+/-- The same storms, a third of the signers' keys being classical, where only post-quantum counts. -/
+def pqStorm (seed : UInt64) (len : Nat) : Bool := stormFrom gpq seed len
+
 def stormsOK (count len : Nat) : Bool :=
-  (List.range count).all fun i => storm (UInt64.ofNat (i * 2654435761 + 12345)) len
+  (List.range count).all fun i =>
+    storm (UInt64.ofNat (i * 2654435761 + 12345)) len && pqStorm (UInt64.ofNat (i * 2654435761 + 54321)) len
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let failing := attackTests.filter (!·.2)
   if failing.isEmpty && stormsOK 300 200 then
-    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from nine red-team rounds fails; 300 random storms × 200 events, no violation."
+    logInfo m!"✅ ATTACK TESTS: all {attackTests.length} tests pass — every attack from ten red-team rounds fails; 300 random storms × 200 events, and 300 more with post-quantum keys only, no violation."
   else
     throwError m!"🚨 ATTACK TESTS FAILED — everything fails:\n{failing.map (·.1)}"
 

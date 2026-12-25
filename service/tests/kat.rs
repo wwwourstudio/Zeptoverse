@@ -102,6 +102,126 @@ fn p256_openssl() {
     }
 }
 
+/* ---------- ML-DSA-65 (FIPS 204) ---------- */
+
+fn acvp() -> Value {
+    serde_json::from_str(include_str!("mldsa-acvp.json")).unwrap()
+}
+fn noble() -> Value {
+    serde_json::from_str(include_str!("mldsa-noble.json")).unwrap()
+}
+fn sha(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(b))
+}
+fn st<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap()
+}
+
+/// NIST's ACVP vectors: a seed gives this public key and this expanded secret key.
+#[test]
+#[allow(deprecated)] // the expanded secret key exists here only to compare it with NIST's
+fn mldsa65_nist_keygen() {
+    let v = acvp();
+    let tests = v["keyGen"].as_array().unwrap();
+    assert_eq!(tests.len(), 25);
+    for t in tests {
+        let k = zeptoverse::mldsa::SecretKey::from_seed(&a32(st(t, "seed")));
+        assert_eq!(sha(&k.public()[..]), st(t, "pk"), "tcId {}: public key", t["tcId"]);
+        let x = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&a32(st(t, "seed")).into());
+        assert_eq!(sha(&x.to_expanded()), st(t, "sk"), "tcId {}: secret key", t["tcId"]);
+    }
+}
+
+/// NIST's signing vectors (15 deterministic, 15 with given randomness): byte-for-byte.
+#[test]
+#[allow(deprecated)] // NIST gives the expanded secret key, not the seed
+fn mldsa65_nist_sign() {
+    let v = acvp();
+    let tests = v["sigGen"].as_array().unwrap();
+    assert_eq!(tests.len(), 30);
+    for t in tests {
+        let sk = h(st(t, "sk"));
+        let k = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_expanded(&sk.as_slice().try_into().unwrap());
+        let (m, ctx) = (h(st(t, "message")), h(st(t, "context")));
+        let sig = k.sign_internal(&[&[0, ctx.len() as u8], &ctx, &m], &a32(st(t, "rnd")).into());
+        assert_eq!(sha(&sig.encode()), st(t, "signature"), "tcId {}", t["tcId"]);
+    }
+}
+
+/// NIST's verification vectors, through the check the service itself runs: 3 good, 12 altered.
+#[test]
+fn mldsa65_nist_verify() {
+    let v = acvp();
+    let tests = v["sigVer"].as_array().unwrap();
+    assert_eq!((tests.len(), tests.iter().filter(|t| t["testPassed"] == true).count()), (15, 3));
+    for t in tests {
+        let pk = h(st(t, "pk")).try_into().unwrap();
+        let sig = h(st(t, "signature")).try_into().unwrap();
+        let ok = zeptoverse::mldsa::verify_with_context(&pk, &h(st(t, "message")), &h(st(t, "context")), &sig);
+        assert_eq!(ok, t["testPassed"].as_bool().unwrap(), "tcId {}: {}", t["tcId"], t["reason"]);
+    }
+}
+
+/// Keys and signatures over the service's own messages, made by a separate implementation
+/// (@noble/post-quantum, sdk/test/pq/vectors.mjs): same key, same signature bytes, and accepted.
+#[test]
+fn mldsa65_noble_signs_our_messages() {
+    use zeptoverse::crypto::{msg_bytes, verify_key, PublicKey, Sig};
+    let v = noble();
+    let vs = v["vectors"].as_array().unwrap();
+    assert_eq!(vs.len(), 8);
+    for (i, x) in vs.iter().enumerate() {
+        let name = st(x, "name");
+        let msg: Vec<u128> = x["msg"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().parse().unwrap()).collect();
+        assert_eq!(hex::encode(msg_bytes(&msg)), st(x, "encoded"), "{name}: encoding");
+        let k = zeptoverse::mldsa::SecretKey::from_seed(&a32(st(x, "seed")));
+        assert_eq!(hex::encode(&k.public()[..]), st(x, "public"), "{name}: public key");
+        let pk = PublicKey::from_json(&serde_json::json!({ "key": { "mlDsa65": st(x, "public") } })).unwrap();
+        let sig = Sig::from_hex(&format!("05{}", st(x, "sig"))).unwrap();
+        assert_eq!(k.sign(&msg), sig, "{name}: signature");
+        assert!(verify_key(&pk, &msg, &sig), "{name}: verifies");
+        // another message, another key
+        let mut other = msg.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(!verify_key(&pk, &other, &sig), "{name}: altered message refused");
+        let key2 = PublicKey::from_json(&serde_json::json!({ "key": { "mlDsa65": st(&vs[(i + 1) % 8], "public") } })).unwrap();
+        assert!(!verify_key(&key2, &msg, &sig), "{name}: another key refused");
+        // a signature this key made for something else (no context string, or another version's)
+        if let Some(o) = x["otherContext"].as_object() {
+            for (which, s) in o {
+                let s = Sig::from_hex(&format!("05{}", s.as_str().unwrap())).unwrap();
+                assert!(!verify_key(&pk, &msg, &s), "{name}: context {which} refused");
+            }
+        }
+    }
+}
+
+/// Every single-byte change to a signature is refused, and so is every wrong length.
+#[test]
+fn mldsa65_altered_signatures_refused() {
+    use zeptoverse::crypto::{verify_key, PublicKey, Sig};
+    let v = noble();
+    let x = &v["vectors"][0];
+    let msg: Vec<u128> = x["msg"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().parse().unwrap()).collect();
+    let pk = PublicKey::from_json(&serde_json::json!({ "key": { "mlDsa65": st(x, "public") } })).unwrap();
+    let good = h(st(x, "sig"));
+    for i in 0..good.len() {
+        let mut b = vec![5];
+        b.extend(&good);
+        b[i + 1] ^= 1;
+        assert!(!verify_key(&pk, &msg, &Sig::from_hex(&hex::encode(&b)).unwrap()), "byte {i}");
+    }
+    for bad in [&good[..3308], &[&good[..], &[0]].concat(), &[]] {
+        assert!(Sig::from_hex(&format!("05{}", hex::encode(bad))).is_err(), "{} bytes", bad.len());
+    }
+    assert!(Sig::from_hex(st(x, "sig")).is_err(), "without its type byte");
+    // An Ed25519 or wallet signature never stands in for an ML-DSA one, whatever it holds.
+    for n in [64, 65] {
+        assert!(!verify_key(&pk, &msg, &Sig::from_hex(&hex::encode(vec![7u8; n])).unwrap()));
+    }
+}
+
 /* ---------- Bitcoin: BIP-322 "simple" ---------- */
 
 use zeptoverse::bip322::{self, Address, Kind, Witness};

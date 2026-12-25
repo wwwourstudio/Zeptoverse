@@ -1,25 +1,30 @@
 //! Load generator: signed transfers against a running server, over keep-alive HTTP.
 //!
-//!   cargo run --release --example loadgen -- setup DIR ACCOUNTS      # deployment + advisor key
-//!   cargo run --release --example loadgen -- run URL DIR THREADS SECS
+//!   cargo run --release --example loadgen -- setup DIR ACCOUNTS [ml-dsa]   # deployment + advisor key
+//!   cargo run --release --example loadgen -- run URL DIR THREADS SECS [PRESIGN]
 //!
 //! Each thread owns a slice of accounts and loops: pay (signed) → settle. Prints events/s and
-//! latency percentiles. Nothing here is part of the service.
-use ed25519_dalek::SigningKey;
+//! latency percentiles. With PRESIGN, that many transfers are signed before the clock starts, so
+//! the client's signing doesn't take the server's processor time (ML-DSA signs about 20× slower than
+//! Ed25519). Nothing here is part of the service.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
-use zeptoverse::crypto::{sign, Deployment};
+use zeptoverse::crypto::{Deployment, KeyText, PublicKey, SecretKey};
 use zeptoverse::engine::{pay_msg, Event, N};
 use zeptoverse::wire::event_to_json;
 
-fn key(i: u64) -> SigningKey {
-    SigningKey::from_bytes(blake3::hash(format!("loadgen {i}").as_bytes()).as_bytes())
+fn seed(i: u64) -> [u8; 32] {
+    *blake3::hash(format!("loadgen {i}").as_bytes()).as_bytes()
+}
+fn key(i: u64, pq: bool) -> SecretKey {
+    if pq { SecretKey::MlDsa65(zeptoverse::mldsa::SecretKey::from_seed(&seed(i))) }
+    else { SecretKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&seed(i)).into()) }
 }
 
-fn setup(dir: &str, n: u64) {
+fn setup(dir: &str, n: u64, pq: bool) {
     std::fs::create_dir_all(dir).unwrap();
-    let pk = |i: u64| hex::encode(key(i).verifying_key().to_bytes());
+    let pk = |i: u64| PublicKey::to_json(&key(i, pq).public())["key"].clone();
     let accounts: Vec<_> = (0..n).map(|i| serde_json::json!({"id": 1000 + i, "key": pk(i), "balance": "1000000000"})).collect();
     let d = serde_json::json!({
         "salt": "7", "accounts": accounts,
@@ -27,7 +32,7 @@ fn setup(dir: &str, n: u64) {
         "clock": {"id": 9, "key": pk(1_000_009)}, "advisor": {"id": 8, "key": pk(1_000_008)}, "maxAdvice": 50,
         "maxQueued": 3, "windowLen": 500, "freezeLen": 300 });
     std::fs::write(format!("{dir}/deployment.json"), d.to_string()).unwrap();
-    std::fs::write(format!("{dir}/advisor.key"), hex::encode(key(1_000_008).to_bytes())).unwrap();
+    std::fs::write(format!("{dir}/advisor.key"), format!("{}{}", if pq { "mlDsa65:" } else { "" }, hex::encode(seed(1_000_008)))).unwrap();
 }
 
 struct Http {
@@ -58,27 +63,34 @@ impl Http {
     }
 }
 
-fn run(url: &str, dir: &str, threads: u64, secs: u64) {
+fn run(url: &str, dir: &str, threads: u64, secs: u64, presign: u64) {
     let addr = url.trim_start_matches("http://").to_string();
     let d: Deployment = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/deployment.json")).unwrap()).unwrap();
     let cfg = d.config().unwrap();
     let n = d.accounts.len() as u64;
-    let stop = Instant::now() + Duration::from_secs(secs);
+    let pq = matches!(d.accounts[0].key, Some(KeyText::Named(_)));
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(threads as usize + 1));
     let hs: Vec<_> = (0..threads).map(|t| {
-        let (addr, cfg) = (addr.clone(), cfg.clone());
+        let (addr, cfg, ready) = (addr.clone(), cfg.clone(), ready.clone());
         std::thread::spawn(move || {
             let mut h = Http::new(&addr);
             let mine: Vec<u64> = (0..n).filter(|i| i % threads == t).collect();
-            let keys: Vec<SigningKey> = mine.iter().map(|&i| key(i)).collect();
-            let mut nonce = vec![0u128; mine.len()];
+            let keys: Vec<SecretKey> = mine.iter().map(|&i| key(i, pq)).collect();
+            // Transfer number k of this thread: accounts take turns, each with rising nonces.
+            let transfer = |k: usize| {
+                let (i, nonce) = (k % mine.len(), (k / mine.len() + 1) as N);
+                let (payer, payee) = (1000 + mine[i] as N, 1000 + ((mine[i] + 1) % n) as N);
+                let sig = keys[i].sign(&pay_msg(&cfg, payer, payee, 1, nonce));
+                event_to_json(&Event::Submit { payer, payee, amount: 1, nonce, sig }).to_string()
+            };
+            let signed: Vec<String> = (0..(presign / threads) as usize).map(transfer).collect();
+            ready.wait();
+            let stop = Instant::now() + Duration::from_secs(secs);
             let (mut lat, mut events, mut held, mut acked) = (Vec::new(), 0u64, 0u64, 0u64);
             let mut k = 0;
             while Instant::now() < stop {
-                let (i, payer) = (k % mine.len(), 1000 + mine[k % mine.len()] as N);
-                let payee = 1000 + ((mine[i] + 1) % n) as N;
-                nonce[i] += 1;
-                let sig = sign(&keys[i], &pay_msg(&cfg, payer, payee, 1, nonce[i]));
-                let ev = event_to_json(&Event::Submit { payer, payee, amount: 1, nonce: nonce[i], sig }).to_string();
+                if presign > 0 && k >= signed.len() { break; }
+                let ev = signed.get(k).cloned().unwrap_or_else(|| transfer(k));
                 let t0 = Instant::now();
                 let r = h.post(&ev);
                 if r.is_null() { break; }
@@ -97,6 +109,8 @@ fn run(url: &str, dir: &str, threads: u64, secs: u64) {
             (lat, events, held, acked)
         })
     }).collect();
+    ready.wait();
+    let t0 = Instant::now();
     let (mut lat, mut events, mut held, mut acked) = (Vec::new(), 0, 0, 0);
     for h in hs {
         let (l, e, hd, a) = h.join().unwrap();
@@ -106,18 +120,19 @@ fn run(url: &str, dir: &str, threads: u64, secs: u64) {
         acked = acked.max(a);
     }
     if lat.is_empty() { lat.push(Duration::ZERO); }
+    let took = t0.elapsed().as_secs_f64();
     println!("max acknowledged seq {acked}");
     lat.sort();
     let p = |q: f64| lat[((lat.len() as f64 - 1.0) * q) as usize];
     println!("{threads} threads, {secs}s: {events} accepted events, {:.0} accepted/s; latency p50 {:?} p99 {:?}; held {held}",
-             events as f64 / secs as f64, p(0.5), p(0.99));
+             events as f64 / took, p(0.5), p(0.99));
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
-        Some("setup") => setup(&a[2], a[3].parse().unwrap()),
-        Some("run") => run(&a[2], &a[3], a[4].parse().unwrap(), a[5].parse().unwrap()),
-        _ => eprintln!("usage: loadgen setup DIR ACCOUNTS | run URL DIR THREADS SECS"),
+        Some("setup") => setup(&a[2], a[3].parse().unwrap(), a.get(4).is_some_and(|k| k == "ml-dsa")),
+        Some("run") => run(&a[2], &a[3], a[4].parse().unwrap(), a[5].parse().unwrap(), a.get(6).map_or(0, |n| n.parse().unwrap())),
+        _ => eprintln!("usage: loadgen setup DIR ACCOUNTS [ml-dsa] | run URL DIR THREADS SECS [PRESIGN]"),
     }
 }

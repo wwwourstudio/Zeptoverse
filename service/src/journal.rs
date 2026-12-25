@@ -108,7 +108,7 @@ pub fn lines_after(path: &str, after: u64, upto: u64, limit: usize) -> Result<Ve
         let mut header = true;
         loop {
             buf.clear();
-            // A line is never longer than an event (64 KiB request limit) plus its chain fields.
+            // A line is never longer than an event (256 KiB request limit) plus its chain fields.
             if (&mut r).take(1 << 20).read_until(b'\n', &mut buf).map_err(|e| format!("{file}: {e}"))? == 0 || !buf.ends_with(b"\n") {
                 break;
             }

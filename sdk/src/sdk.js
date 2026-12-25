@@ -246,11 +246,182 @@ export class Passkey {
   toString() { return `[Zeptoverse Passkey ${this.credentialId}]`; }
 }
 
+/* ---------- post-quantum keys (ML-DSA-65), and keeping one in the browser ---------- */
+
+const hexOf = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const bytesOf = (h) => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
+const randomBytes = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+
+/** One IndexedDB store, by key name. */
+async function keyStore(mode, run) {
+  if (!globalThis.indexedDB) throw new ZvError('this browser has no IndexedDB: the key can\'t be kept here');
+  const db = await new Promise((resolve, reject) => {
+    const r = indexedDB.open('zeptoverse-keys', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('keys', { keyPath: 'name' });
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(new ZvError(`IndexedDB: ${r.error?.message}`));
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const t = db.transaction('keys', mode, { durability: 'strict' });
+      const r = run(t.objectStore('keys'));
+      t.oncomplete = () => resolve(r.result);
+      t.onabort = t.onerror = () => reject(t.error?.name === 'ConstraintError' ? new ZvError('a key with this name is already saved') : new ZvError(`IndexedDB: ${t.error?.message}`));
+    });
+  } finally { db.close(); }
+}
+
+/** What the wrapped seed is bound to: changing any of it in storage makes unwrapping fail. */
+const wrapContext = (r) => enc.encode(JSON.stringify(['zeptoverse key v1', r.name, r.kind, r.publicKey, r.protection, r.rpId ?? '', r.credentialId ?? '']));
+
+const PRF_INFO = enc.encode('zeptoverse ML-DSA key wrap v1');
+async function prfWrapKey(output, salt) {
+  const ikm = await crypto.subtle.importKey('raw', output, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: PRF_INFO }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+const NO_PRF = 'this browser or device can\'t lock a key with a passkey (no WebAuthn PRF extension)';
+const BROWSER_ONLY = 'Not locked by a passkey: any script that runs on this site, and anyone who can open this browser profile, can use this key without a fingerprint, face or PIN.';
+
+/** Asks the passkey for its secret for `salt` (WebAuthn PRF): the same bytes every time, only after
+ *  Face ID, a fingerprint or a PIN, and never the same for another passkey or site. */
+async function prfOutput({ rpId, credentialId, salt }) {
+  let a;
+  try {
+    a = await navigator.credentials.get({ publicKey: {
+      challenge: randomBytes(32), rpId, userVerification: 'required',
+      allowCredentials: [{ type: 'public-key', id: b64u.dec(credentialId) }],
+      extensions: { prf: { evalByCredential: { [credentialId]: { first: salt } } } },
+    } });
+  } catch (e) {
+    throw new ZvError(e?.name === 'NotAllowedError' ? 'the passkey request was cancelled or timed out' : `passkey error: ${e?.message ?? e}`);
+  }
+  return a.getClientExtensionResults().prf?.results?.first ?? null;
+}
+
+/**
+ * A post-quantum key (ML-DSA-65, FIPS 204) as a signer. Signing runs in the WebAssembly core.
+ *   const k = Zeptoverse.MlDsaKey.generate();
+ *   await k.save({ name: 'main', rpId: 'pay.example.com' });     // locked with a new passkey
+ *   const k2 = await Zeptoverse.MlDsaKey.load('main');           // asks for the passkey
+ *   await zv.pay({ key: k2, payer, payee: 222, amount: 500 });
+ *
+ * Phones and browsers have no post-quantum passkeys yet, so unlike a Passkey this key is not inside
+ * the device's secure hardware: the passkey only locks it while it's stored. Once loaded, it is in
+ * the page's memory and the page's scripts can sign with it.
+ */
+export class MlDsaKey {
+  /** A key from a 32-byte hex seed. Don't reuse an Ed25519 key's seed. */
+  static fromSeed(seedHex) {
+    if (typeof seedHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(seedHex.trim())) throw new ZvError('seed must be 64 hex characters');
+    const k = new MlDsaKey();
+    Object.defineProperty(k, SEED, { value: seedHex.trim().toLowerCase(), enumerable: false });
+    return k;
+  }
+
+  /** A fresh key from the browser's cryptographic random generator. */
+  static generate() { return MlDsaKey.fromSeed(hexOf(randomBytes(32))); }
+
+  async publicKey() {
+    return coreCall(await loadCore(), 'zv_public_key', { seed: this[SEED], kind: 'mlDsa65' }).publicKey;
+  }
+
+  /** The seed, to back up somewhere safe: clearing this site's data deletes a saved key for good. */
+  exportSeed() { return this[SEED]; }
+
+  /** Can this browser lock a key with a passkey? true, false, or null where it can't say until
+   *  asked (then save() finds out). */
+  static async canLock() {
+    if (!globalThis.navigator?.credentials?.create || !globalThis.PublicKeyCredential) return false;
+    const c = await PublicKeyCredential.getClientCapabilities?.().catch(() => null);
+    return c?.['extension:prf'] ?? null;
+  }
+
+  /**
+   * Keeps the key in this browser (IndexedDB), encrypted. The encryption key comes from a passkey
+   * (made here for `rpId`, this site by default): opening it again takes Face ID, a fingerprint or
+   * a PIN. Where the browser or device can't do that, save() refuses, unless `withoutPasskey: true`
+   * accepts what is left: the seed encrypted under a key the browser won't export, which keeps it
+   * out of a copied file but not from the site's own scripts.
+   * Returns {name, protection: 'passkey' | 'browser', persistent, warning?}. Show the warning.
+   */
+  async save({ name, rpId = globalThis.location?.hostname, userName, withoutPasskey = false } = {}) {
+    if (typeof name !== 'string' || !name) throw new ZvError('save needs a name');
+    if (!globalThis.crypto?.subtle) throw new ZvError('keys can only be saved on an https:// page');
+    if ((await MlDsaKey.saved()).some((k) => k.name === name)) throw new ZvError('a key with this name is already saved');
+    const record = { name, kind: 'mlDsa65', publicKey: await this.publicKey(), salt: randomBytes(32), iv: randomBytes(12) };
+    let wrap = null;
+    if (await MlDsaKey.canLock() !== false) {
+      const lock = await MlDsaKey.#makeLock(rpId, userName ?? `Zeptoverse key: ${name}`, record.salt);
+      if (lock) { Object.assign(record, { protection: 'passkey', rpId, credentialId: lock.credentialId }); wrap = await prfWrapKey(lock.output, record.salt); }
+    }
+    if (!wrap) {
+      if (!withoutPasskey) throw new ZvError(`${NO_PRF}. The key was not saved. Pass withoutPasskey: true to keep it with less protection.`);
+      record.protection = 'browser';
+      wrap = record.wrapKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    }
+    record.sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: record.iv, additionalData: wrapContext(record) }, wrap, bytesOf(this[SEED]));
+    await keyStore('readwrite', (s) => s.add(record)); // add, not put: never overwrites a key
+    const persistent = await navigator.storage?.persist?.().catch(() => false) ?? false;
+    return { name, protection: record.protection, persistent, ...(record.protection === 'browser' && { warning: BROWSER_ONLY }) };
+  }
+
+  /** A new passkey that can hold a lock, and its secret for `salt`; null if this device can't. */
+  static async #makeLock(rpId, userName, salt) {
+    let cred;
+    try {
+      cred = await navigator.credentials.create({ publicKey: {
+        challenge: randomBytes(32), rp: { id: rpId, name: 'Zeptoverse' },
+        user: { id: randomBytes(16), name: userName, displayName: userName },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+        attestation: 'none', extensions: { prf: { eval: { first: salt } } },
+      } });
+    } catch (e) {
+      throw new ZvError(e?.name === 'NotAllowedError' ? 'the passkey request was cancelled or timed out' : `passkey error: ${e?.message ?? e}`);
+    }
+    const prf = cred.getClientExtensionResults().prf;
+    if (!prf?.enabled && !prf?.results?.first) return null;
+    const credentialId = b64u.enc(cred.rawId);
+    // Some devices give the secret only when signing in, not when the passkey is made.
+    const output = prf.results?.first ?? await prfOutput({ rpId, credentialId, salt });
+    return output && { credentialId, output };
+  }
+
+  /** Opens a saved key. One locked by a passkey asks for it (Face ID, fingerprint or PIN). */
+  static async load(name) {
+    const r = await keyStore('readonly', (s) => s.get(name));
+    if (!r) throw new ZvError(`no saved key named ${name}`);
+    let wrap = r.wrapKey;
+    if (r.protection === 'passkey') {
+      const output = await prfOutput(r);
+      if (!output) throw new ZvError(`${NO_PRF}: this key can only be opened where its passkey works with it`);
+      wrap = await prfWrapKey(output, r.salt);
+    }
+    let seed;
+    try { seed = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: r.iv, additionalData: wrapContext(r) }, wrap, r.sealed); }
+    catch { throw new ZvError('the saved key was altered, or this isn\'t the passkey that locked it'); }
+    return MlDsaKey.fromSeed(hexOf(seed));
+  }
+
+  /** The keys saved here: [{name, protection, publicKey}]. Asks for nothing. */
+  static async saved() {
+    return (await keyStore('readonly', (s) => s.getAll())).map(({ name, protection, publicKey }) => ({ name, protection, publicKey }));
+  }
+
+  /** Deletes a saved key for good (its passkey stays on the device). */
+  static async forget(name) { await keyStore('readwrite', (s) => s.delete(name)); }
+
+  toJSON() { return { key: 'redacted' }; }
+  toString() { return '[Zeptoverse MlDsaKey]'; }
+}
+
 /* ---------- opening accounts ---------- */
 
 /** The public part of a signer, as the server's open event carries it. */
 async function keySpec(key, origins) {
   if (key instanceof Key) return { key: await key.publicKey() };
+  if (key instanceof MlDsaKey) return { key: { mlDsa65: await key.publicKey() } };
   if (key instanceof Wallet) return { ethAddress: key.address };
   if (key instanceof BitcoinWallet) return { bitcoinAddress: key.address };
   if (key instanceof Passkey) {
@@ -260,7 +431,7 @@ async function keySpec(key, origins) {
     return { passkey: { publicKey: key.publicKey, rpId: key.rpId, origins: o } };
   }
   if (key && typeof key === 'object' && (key.key || key.ethAddress || key.bitcoinAddress || key.passkey)) return key;
-  throw new ZvError('key must be a Zeptoverse.Key, Wallet, BitcoinWallet, Passkey or a key spec');
+  throw new ZvError('key must be a Zeptoverse.Key, MlDsaKey, Wallet, BitcoinWallet, Passkey or a key spec');
 }
 
 /** The account id a key gets when it opens an account (derived from the key; same as the server). */
@@ -462,6 +633,9 @@ export class Client {
     throw new ZvError(body.error ?? `event refused (${r.status})`, body);
   }
 
+  /** True where the deployment has pqSignaturesOnly on: only an MlDsaKey can sign or open an account. */
+  get pqSignaturesOnly() { return this.info.pqSignaturesOnly; }
+
   health() { return this.#get('/health'); }
   state() { return this.#get('/v1/state'); }
   account(id) { return this.#get(`/v1/accounts/${nat(id, 'account')}`); }
@@ -488,7 +662,7 @@ export class Client {
   /** Step 3: send it. Returns {applied, account, …} or {applied: false, reason}. */
   open(event) { return this.post(event); }
 
-  /** Signs with a seed Key, a Wallet, a BitcoinWallet or a Passkey. Nothing is returned unless the signature is
+  /** Signs with a Key, an MlDsaKey, a Wallet, a BitcoinWallet or a Passkey. Nothing is returned unless the signature is
    *  provably from `signer` for this exact request. A signer not in the deployment file is
    *  tried as an opened account: its key must derive exactly that id. */
   async #sign(key, signer, request) {
@@ -505,6 +679,7 @@ export class Client {
 
   async #signAs(key, signer, request) {
     if (key instanceof Key) return coreCall(this.core, 'zv_sign', { seed: key[SEED], signer, request });
+    if (key instanceof MlDsaKey) return coreCall(this.core, 'zv_sign', { seed: key[SEED], kind: 'mlDsa65', signer, request });
     if (key instanceof Passkey) {
       const { challenge, rpId } = coreCall(this.core, 'zv_passkey_challenge', { signer, request });
       if (key.rpId && key.rpId !== rpId) throw new ZvError(`id ${signer}'s passkey belongs to ${rpId}, not ${key.rpId}`);
@@ -528,7 +703,7 @@ export class Client {
       try { bitcoin = String(await key.sign(text)); } catch (e) { throw e instanceof ZvError ? e : bitcoinError(e); }
       return coreCall(this.core, 'zv_attach', { signer, request, bitcoin });
     }
-    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key, Wallet, BitcoinWallet or Passkey');
+    if (!(key instanceof Wallet)) throw new ZvError('key must be a Zeptoverse.Key, MlDsaKey, Wallet, BitcoinWallet or Passkey');
     const { typedData, address } = coreCall(this.core, 'zv_typed_data', { signer, request });
     if (address.toLowerCase() !== key.address.toLowerCase()) {
       throw new ZvError(`id ${signer} signs with wallet ${address}, but the connected wallet is ${key.address}`);
@@ -715,4 +890,4 @@ export const version = ZV_VERSION;
 export const coreSha256 = ZV_WASM_SHA256;
 export const verify = { log: verifyLog, event: verifyEvent };
 
-globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, verify, verifyLog, verifyEvent, Key, Wallet, BitcoinWallet, Passkey, Client, ZvError, gpu, version, coreSha256 });
+globalThis.Zeptoverse = Object.freeze({ connect, ready, alarm, quantumBadge, accountId, verify, verifyLog, verifyEvent, Key, MlDsaKey, Wallet, BitcoinWallet, Passkey, Client, ZvError, gpu, version, coreSha256 });

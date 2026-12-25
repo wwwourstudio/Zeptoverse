@@ -28,12 +28,16 @@ jobs:
         run: lake env lean ZeptoverseAudit.lean
 
       - name: Export fresh traces from the proved machine
-        run: lake env lean --run Conformance.lean 300 200 vectors.jsonl
+        run: |
+          lake env lean --run Conformance.lean 300 200 vectors.jsonl
+          lake env lean --run Conformance.lean 300 200 vectors-pq.jsonl pq
 
       - uses: actions/upload-artifact@v7
         with:
           name: vectors
-          path: vectors.jsonl
+          path: |
+            vectors.jsonl
+            vectors-pq.jsonl
 
   service:
     needs: proofs
@@ -56,8 +60,8 @@ jobs:
         run: cargo clippy --release --all-targets -- -D warnings
       - name: No unsafe Rust
         run: grep -q '#!\[forbid(unsafe_code)\]' src/lib.rs && ! grep -rn '\bunsafe\b' src/
-      - name: Conformance (Rust == proved Lean at every one of 60,000 steps), hardening, fuzz
-        run: ZV_VECTORS=../vectors.jsonl cargo test --release --locked -- --nocapture
+      - name: Conformance (Rust == proved Lean at every one of 120,000 steps), hardening, fuzz
+        run: ZV_VECTORS=../vectors.jsonl ZV_VECTORS_PQ=../vectors-pq.jsonl cargo test --release --locked -- --nocapture
       - name: End to end — real keys, live server, HTTP attacks, crash and tamper recovery
         run: ./scripts/e2e.sh
       - name: Load — no acknowledged event lost in a crash, paged reads, writers not starved
@@ -174,6 +178,11 @@ jobs:
           (cd sdk/test/eth && npm ci --no-audit --no-fund)
           node sdk/test/eth/make-vectors.mjs /tmp/eth.json
           cmp /tmp/eth.json service/tests/eth-vectors.json
+      - name: ML-DSA vectors from noble-post-quantum are current (deterministic signatures)
+        run: |
+          (cd sdk/test/pq && npm ci --ignore-scripts --no-audit --no-fund)
+          node sdk/test/pq/vectors.mjs /tmp/mldsa.json
+          cmp /tmp/mldsa.json service/tests/mldsa-noble.json
       - name: Browser SDK in headless Chrome against a live ledger on another origin (real CORS, real keys)
         run: ./sdk/test/e2e.sh
 

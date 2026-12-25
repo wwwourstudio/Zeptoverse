@@ -55,7 +55,7 @@ fn indexed_engine_equals_reference() {
         macro_rules! cfg {
             ($m:ident) => {
                 $m::Config { salt: seed as N, accounts: vec![1, 2, 3, 4], approvers: vec![10, 11, 12], clock_key: 9, max_queued: 3,
-                             window_len: window, freeze_len: r.pick(&[0u128, 5, 300]), advisor_key: 8, max_advice: 50, max_accounts: 0, groups: vec![], fingerprint: 77 }
+                             window_len: window, freeze_len: r.pick(&[0u128, 5, 300]), advisor_key: 8, max_advice: 50, max_accounts: 0, groups: vec![], pq_only: false, fingerprint: 77 }
             };
         }
         let cap = r.pick(&[0u128, 4, 6, 9]);
@@ -70,6 +70,10 @@ fn indexed_engine_equals_reference() {
         let groups = [vec![], vec![(2, 5), (3, 5)], vec![(1, 1), (3, 2), (20, 2)], vec![(2, 7), (4, 7), (21, 9)], vec![(4, 3)]][(seed % 5) as usize].clone();
         cf.groups = groups.clone();
         cn.groups = groups;
+        // Every fourth deployment takes only post-quantum signatures; account 3 has a classical key
+        // (`DemoAuth::pq`), so what it signs, however validly, must be refused.
+        cf.pq_only = seed % 4 == 1;
+        cn.pq_only = cf.pq_only;
         let mut a: fast::State<Sig> = fast::State::genesis(cf.clone(), fast::NatMap(bal.iter().copied().collect())).unwrap();
         let mut b: naive::State<Sig> = naive::State::genesis(cn.clone(), naive::NatMap(bal.iter().copied().collect())).unwrap();
         for _ in 0..4000 {
@@ -154,9 +158,9 @@ fn indexed_engine_equals_reference() {
 fn recent_total_past_u128() {
     let big = N::MAX / 4;
     let c = fast::Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                           window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], fingerprint: 5 };
+                           window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], pq_only: false, fingerprint: 5 };
     let n = naive::Config { salt: 1, accounts: vec![1, 2], approvers: vec![10, 11], clock_key: 9, max_queued: 3,
-                            window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], fingerprint: 5 };
+                            window_len: N::MAX, freeze_len: 5, advisor_key: 0, max_advice: 0, max_accounts: 0, groups: vec![], pq_only: false, fingerprint: 5 };
     let bal = [(1u128, big), (2, big)];
     let mut a: fast::State<Sig> = fast::State::genesis(c.clone(), fast::NatMap(bal.into_iter().collect())).unwrap();
     let mut b: naive::State<Sig> = naive::State::genesis(n, naive::NatMap(bal.into_iter().collect())).unwrap();

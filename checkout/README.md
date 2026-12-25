@@ -20,6 +20,8 @@ real money.**
 - A hold **pays the shop when it ends** unless someone cancels. The buyer has to cancel in time.
 - The buyer or their guardian cancels with a passkey and the buyer gets everything back, no fee.
   Only the buyer can release early; a guardian can only cancel.
+- Either of them can use an ML-DSA-65 (post-quantum) key instead of a passkey (`add_buyer_keys`). Its
+  signature names the site, because no browser ties it to one. Below, "passkey" means either kind.
 - A shop becomes familiar only after an order to it went through a hold and wasn't cancelled.
 - A deposit backs a limited total: each instant order uses some of it for 7 days.
 - The fee is 0.4% with a 0.5% cap written into the terms the buyer signs. These are test settings,
@@ -133,6 +135,8 @@ released, and checks the balances. Its header says what it needs.
 - `tests/restart.rs`: 24 tests. One kills the service before and after each of the 12 escrow calls in
   a run of purchases, with and without a half-written line (48 crashes), restarts it, and checks every
   cent and receipt. One more, in `src/lib.rs`, makes the disk fail.
+- `tests/mldsa.rs`: 5 tests on ML-DSA buyers and guardians, alone and mixed with passkeys: cancel, confirm,
+  signatures that don't fit, a restart, and that passkeys are written to the log exactly as before.
 - `tests/chain.rs`: 8 tests on Coinbase's `AuthCaptureEscrow`, compiled from its source. They cover
   hold, release, cancel, reclaim, a late confirmation, and attacks with a stranger's key, a stolen
   operator key, changed terms and forged signatures. One runs 400 random steps on the contract and
@@ -200,6 +204,9 @@ USDC. All four transactions succeeded and used about 0.0000032 test ETH in fees.
   the disk loses the log, and buyers then take their money back after 8 days. Someone who can edit the file can cut off its end or change what no passkey signs, such
   as deposits; `log_head()`, kept elsewhere, shows if the end was cut off. `kill -9` was tested, a power
   cut wasn't. The settings are fixed when the log is created.
+- Post-quantum keys protect the cancel and the early release. The payment itself doesn't become
+  quantum-safe: the buyer's wallet, this service's key and the escrow contract are classical. ML-DSA
+  signatures are made with the Rust library; there's no button for them in a browser yet.
 - No shop plugin, subscriptions or AI agent budgets yet. Alerts reach a phone through ntfy or
   Pushover, not an app of its own.
 - Not audited. Don't use it with real money.
