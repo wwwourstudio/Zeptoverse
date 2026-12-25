@@ -107,13 +107,13 @@ function verifiedPin(snapshot,{pinScope,pinChallenge,pinExpiresAt,now,pinWire}) 
  const expected=testRepairReplaySnapshotIntent({snapshot,challenge:pinChallenge,pinScope,observedAt:now,expiresAt:pinExpiresAt});
  return verifyEpochWire(pinWire,{current:pinScope.current,expected,now});
 }
-function validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg){
+function validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg,includeTerminal=false){
  independentPin(scope,externalScope,pinScope);
  const s=db.prepare('SELECT version,config,cap,clock FROM settings WHERE id=1').get();
  const count=db.prepare('SELECT COUNT(*) AS n FROM consumed').get().n;
  if(!s||s.version!==SCHEMA||s.config!==cfg||!uint(s.cap)||s.cap<1||s.cap>1_000_000||
  !Number.isSafeInteger(s.clock)||s.clock< -1||!uint(count)||count>s.cap)throw Error('Invalid stored ledger');
- let digest=hash([DOMAIN,'snapshot-v3-genesis',cfg,s.cap]),latest=-1,seen=0;
+ let digest=hash([DOMAIN,'snapshot-v3-genesis',cfg,s.cap]),latest=-1,seen=0,terminal=null;
  const challenges=new Set(),nonces=new Set(),pinChallenges=new Set(),stages=new Set();
  for(const row of db.prepare('SELECT * FROM consumed ORDER BY ordinal').iterate()){
   if(typeof row.binding!=='string'||row.binding.length>14000)throw Error('Invalid stored binding');
@@ -134,12 +134,15 @@ function validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg){
    !verifiedPin({status:'verified-local-replay-snapshot-only',cap:s.cap,clock:latest,count:seen,digest},{
     pinScope,pinChallenge:row.pin_challenge,pinExpiresAt:row.pin_expires_at,now:observedAt,pinWire}))throw Error('Historical signature mismatch');
   challenges.add(row.challenge);nonces.add(row.nonce);stages.add(row.stage_key);pinChallenges.add(row.pin_challenge);
+  const predecessor=includeTerminal?{status:'verified-local-replay-snapshot-only',cap:s.cap,clock:latest,count:seen,digest}:null;
   latest=observedAt;seen++;
   digest=hash([DOMAIN,'snapshot-v3-step',digest,row.ordinal,row.stage_key,row.challenge,row.nonce,row.action_hash,row.review_digest,
    row.external_wire_hash,row.repair_wire,row.consumed_at,row.binding,row.pin_challenge,row.pin_expires_at,row.pin_wire]);
+  if(includeTerminal)terminal={predecessor,successor:{status:'verified-local-replay-snapshot-only',cap:s.cap,clock:latest,count:seen,digest},entry:{ordinal:row.ordinal,stageKey:row.stage_key,actionHash:row.action_hash,predecessorWireHash:wireHash(pinWire),consumedAt:row.consumed_at}};
  }
  if(seen!==count||latest!==s.clock)throw Error('Replay clock mismatch');
- return {cap:s.cap,clock:s.clock,count,digest};
+ const snapshot={cap:s.cap,clock:s.clock,count,digest};
+ return includeTerminal?{snapshot:{status:'verified-local-replay-snapshot-only',...snapshot},transition:terminal}:snapshot;
 }
 /** Read-only local evidence; caller must independently retain and authenticate
  * expectedDigest if used for rollback detection. A local digest is not
@@ -159,6 +162,27 @@ export function inspectTestRepairAdmission({paths,scope,externalScope,pinScope,e
   return {status:'verified-local-replay-snapshot-only',...snapshot};
  }catch{return blocked();}
  finally{if(db){if(begun)try{db.exec('ROLLBACK');}catch{}db.close();}}
+}
+// Internal TEST-ONLY observation for the separate successor custody fixture.
+// Hold the DELETE-mode read transaction over its synchronous observation/CAS.
+// No local writes, no recovery authority; a late identity disagreement fails closed.
+export function withTestRepairAdmissionTransitionForCustody({paths,scope,externalScope,pinScope}={},observe){
+ let db,begun=false;
+ try{
+  if(typeof observe!=='function')return blocked();
+  const p=ledgerPath(paths),cfg=config(paths,scope,externalScope,pinScope);
+  if(!sidecarsAbsent(p))return blocked();
+  const id=identity(p);if(domain(paths).some(x=>x.slice(1).join(':')===id.join(':')))return blocked();
+  const intact=()=>JSON.stringify(identity(p))===JSON.stringify(id)&&config(paths,scope,externalScope,pinScope)===cfg;
+  db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=0; BEGIN');begun=true;
+  if(db.prepare('PRAGMA journal_mode').get()?.journal_mode!=='delete'||!intact()||!sidecarsAbsent(p))return blocked();
+  const observation=validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg,true);
+  if(!intact()||!sidecarsAbsent(p))return blocked();
+  const result=observe(observation);
+  if(!result||typeof result.then==='function'||!intact()||!sidecarsAbsent(p))return blocked();
+  db.exec('COMMIT');begun=false;return result;
+ }catch{return blocked();}
+ finally{if(db){if(begun)try{db.exec('ROLLBACK')}catch{}db.close();}}
 }
 // Separately trusted snapshot signer; no signatures/keys are generated here.
 // A caller must retain its signed observation and independent challenge/time.
