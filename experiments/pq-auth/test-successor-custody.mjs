@@ -52,3 +52,28 @@ export function initializeTestRepairSuccessorCustody(a={}){try{const cfg=pathCon
 export function reconcileTestRepairSuccessorCustody(a={}){return access(a,false,(_db,obs,h)=>reconcile(obs,h));}
 // Append independent signed observation only. Never grants any admission/repair.
 export function recordTestRepairSuccessorAcknowledgement(a={}){return access(a,true,(db,obs,h)=>{if(a.observedAt!==a.now||!(a.wire instanceof Uint8Array))return blocked();const pending=reconcile(obs,h);if(pending.status!=='test-only-awaiting-successor-acknowledgement')return blocked();const args={transition:pending.transition,head:h,challenge:a.challenge,observedAt:a.observedAt,expiresAt:a.expiresAt,ackScope:a.ackScope},newHead=nextHead(args,a.wire);db.prepare('INSERT INTO acknowledgements VALUES(?,?,?,?,?,?,?)').run(newHead.snapshot.count,a.challenge,a.observedAt,a.expiresAt,JSON.stringify(transition(pending.transition)),Buffer.from(a.wire).toString('base64'),newHead.digest);return aligned(newHead);});}
+
+// Internal TEST ONLY guard. Caller already holds the local admission writer
+// transaction and supplies its exact validated predecessor. Take custody's
+// writer reservation SECOND, hold across synchronous local commit, never
+// write an acknowledgement here. Both sides fail on contention (timeout 0).
+export function withAlignedTestRepairSuccessorGuard(a,snapshot,record){
+ let db,begun=false;
+ try{
+  if(typeof record!=='function'||!hex(a.expectedHeadDigest)||!uint(a.now))return blocked();
+  const cfg=pathConfig(a);if(!absent(cfg.p))return blocked();
+  const id=identity(cfg.p);if(cfg.ids.some(x=>eq(x,id)))return blocked();
+  const intact=()=>eq(identity(cfg.p),id)&&pathConfig(a).config===cfg.config;
+  db=open(cfg.p);db.exec('BEGIN IMMEDIATE');begun=true;
+  if(!intact()||!absent(cfg.p))return blocked();
+  const h=readHistory(db,cfg.config,a.ackScope);
+  if(h.digest!==a.expectedHeadDigest||h.clock>a.now||snapshot.clock>a.now||!eq(snap(h.snapshot),snap(snapshot)))return blocked();
+  const result=record();
+  if(!result||typeof result.then==='function'||result.status!=='test-repair-intent-recorded-only'||!intact()||!absent(cfg.p)||!eq(head(readHistory(db,cfg.config,a.ackScope)),head(h)))return blocked();
+  // No acknowledgement appended. A successfully committed local record leaves
+  // the companion one step behind until independently signed and retained.
+  db.exec('ROLLBACK');begun=false;
+  return result;
+ }catch{return blocked();}
+ finally{if(db){if(begun)try{db.exec('ROLLBACK')}catch{}db.close();}}
+}

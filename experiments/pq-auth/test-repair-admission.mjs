@@ -9,6 +9,7 @@ import {dirname} from 'node:path';
 import {issuerID} from './receipt.mjs';
 import {DOMAIN_V2,verifyEpochWire} from './epoch-receipt.mjs';
 import {verifyExternalPinReview} from './external-pin-review.mjs';
+import {withAlignedTestRepairSuccessorGuard} from './test-successor-custody.mjs';
 const DOMAIN='zeptoverse.test-repair-admission.v1';
 const SCHEMA=3;
 const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -233,13 +234,18 @@ export function recordTestRepairIntentAfterReview(args={}){
   if(s.clock>now||s.count>=s.cap||
     !verifiedPin({status:'verified-local-replay-snapshot-only',...s},{pinScope,pinChallenge,pinExpiresAt,now,pinWire})||
     db.prepare('SELECT 1 FROM consumed WHERE stage_key=? OR challenge=? OR nonce=? OR pin_challenge=?').get(args.stageKey,args.repairChallenge,expected.nonce,pinChallenge)||!intact())return blocked();
-  db.prepare('INSERT INTO consumed VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(args.stageKey,args.repairChallenge,expected.nonce,expected.actionHash,args.reviewDigest,wireHash(args.externalWire),raw.toString('base64'),now,binding(args),s.count+1,pinChallenge,pinExpiresAt,pinWire.toString('base64'));
-  db.prepare('UPDATE settings SET clock=? WHERE id=1').run(now);
-  const successor=validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg);
-  if(successor.count!==s.count+1||successor.clock!==now||!intact())return blocked();
-  db.exec('COMMIT');begun=false;
-  if(!intact()||!sidecarsAbsent(p))return blocked();
-  return {status:'test-repair-intent-recorded-only'};
+  // Same exact predecessor in the independent acknowledged companion, held
+  // stable through local COMMIT. No implicit ack, no legacy bypass.
+  return withAlignedTestRepairSuccessorGuard(args,{status:'verified-local-replay-snapshot-only',...s},()=>{
+   if(!intact())return blocked();
+   db.prepare('INSERT INTO consumed VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(args.stageKey,args.repairChallenge,expected.nonce,expected.actionHash,args.reviewDigest,wireHash(args.externalWire),raw.toString('base64'),now,binding(args),s.count+1,pinChallenge,pinExpiresAt,pinWire.toString('base64'));
+   db.prepare('UPDATE settings SET clock=? WHERE id=1').run(now);
+   const successor=validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg);
+   if(successor.count!==s.count+1||successor.clock!==now||!intact())return blocked();
+   db.exec('COMMIT');begun=false;
+   if(!intact()||!sidecarsAbsent(p))return blocked();
+   return {status:'test-repair-intent-recorded-only'};
+  });
  }catch{return blocked();}
  finally{if(db){if(begun)try{db.exec('ROLLBACK');}catch{}db.close();}}
 }
