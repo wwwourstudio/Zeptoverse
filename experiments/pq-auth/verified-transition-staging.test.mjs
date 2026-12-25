@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {inspectStageRecoveryEvidence} from './stage-recovery-evidence.mjs';
 import {reviewStageLock,releaseOwnedStageLock} from './stage-lock.mjs';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -157,6 +158,10 @@ test('actual killed child leaves durable journal and lock; explicit stopped-fixt
  assert.equal(rows(f.outboxPath).length,0);assert.ok(existsSync(f.journal));
  const review=reviewStageLock(path);assert.equal(review.status,'review-required');
  denied(stageVerifiedTransition(f.q));assert.deepEqual(reviewStageLock(path),review);
+ const evidence=inspectStageRecoveryEvidence({outboxPath:f.outboxPath}).evidence;
+ assert.deepEqual(evidence.lock.identity,review.identity);
+ assert.equal(evidence.journal.sha256,h(readFileSync(f.journal)));
+ assert.equal(evidence.journal.format,'canonical-object-unverified');
  // Parent has reaped this known, isolated test child; no other writers exist.
  // This is manual fixture cleanup only, not production lock recovery.
  rmSync(path);assert.equal(stageVerifiedTransition(f.q).status,'staged');assert.equal(rows(f.outboxPath).length,1);
@@ -167,6 +172,10 @@ test('actual killed finalizer retains archive and active journal; exact resume a
  crashAt('finalize',path,q);assert.ok(existsSync(path));assert.ok(existsSync(f.journal));
  const archived=readFileSync(path),review=reviewStageLock(lock);assert.equal(review.status,'review-required');
  denied(finalizeVerifiedTransitionStage(q));assert.deepEqual(reviewStageLock(lock),review);
+ const evidence=inspectStageRecoveryEvidence({outboxPath:f.outboxPath,archivePin:r.pin}).evidence;
+ assert.deepEqual(evidence.lock.identity,review.identity);
+ assert.equal(evidence.archive.sha256,h(archived));
+ assert.equal(evidence.journal.format,'canonical-object-unverified');
  // Child reaped, isolated test only. Never auto-remove unknown writer's lock.
  rmSync(lock);assert.equal(finalizeVerifiedTransitionStage(q).status,'finalized');
  assert.equal(existsSync(f.journal),false);assert.deepEqual(readFileSync(path),archived);
