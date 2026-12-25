@@ -7,20 +7,21 @@ const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKe
 const scope=(n,k)=>({deployment:h('isolated fixture'),audience:h(n+' audience'),policyHash:h(n+' policy'),current:{principal:h(n),keyEpoch:0,ed:k.ed.publicKey,pq:k.pq.publicKey}});
 const wire=(i,k)=>encodeEpochWire(issueEpoch(i,k.ed.privateKey,k.pq.privateKey));const blocked=r=>assert.deepEqual(r,{status:'blocked'});
 function fixture(t){const dir=mkdtempSync(join(realpathSync(tmpdir()),'zepto-test-successor-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));const paths=['a','b','c'].map(n=>join(dir,n));paths.forEach((p,i)=>writeFileSync(p,'inert protected '+i));const original=paths.map(p=>readFileSync(p));const custDir=join(dir,'independent');mkdirSync(custDir);const custodyPath=join(custDir,'witness.test-successor-custody.sqlite');
- const K=keys(),E=keys(),P=keys(),A=keys();const a={paths,scope:scope('repair',K),externalScope:scope('review',E),pinScope:scope('predecessor',P),ackScope:scope('successor',A),custodyPath};
+ const K=keys(),E=keys(),P=keys(),A=keys(),W=keys();const a={paths,scope:scope('repair',K),externalScope:scope('review',E),pinScope:scope('predecessor',P),ackScope:scope('successor',A),issuerScope:scope('external issuer fixture',W),custodyPath};
  initializeTestRepairAdmission({...a,cap:5});const init=initializeTestRepairSuccessorCustody(a);assert.equal(init.status,'test-only-successor-acknowledged');const head=init.head;let currentHead=head;const local=paths[0]+'.test-repair-admission.sqlite';const originalLocal=readFileSync(local),originalCustody=readFileSync(custodyPath);
  function request(n,now){const snapshot=inspectTestRepairAdmission(a),stagedId=h(n+' stage'),retainedPin={sequence:0,actionHash:h(n+' prior'),snapshotDigest:h(n+' prior snapshot')},targetPin={sequence:1,actionHash:h(n+' next'),snapshotDigest:h(n+' next snapshot')},roles=['prior','target'],reviewDigest=h(n+' inert review'),externalChallenge=h(n+' external'),repairChallenge=h(n+' repair'),pinChallenge=h(n+' pin'),externalExpiresAt=now+45,expiresAt=now+30,pinExpiresAt=now+40;
   const externalWire=wire(externalPinReviewIntent({reviewDigest,retainedPin,targetPin,roles,challenge:externalChallenge,scope:a.externalScope,observedAt:now,expiresAt:externalExpiresAt}),E),pinWire=wire(testRepairReplaySnapshotIntent({snapshot,challenge:pinChallenge,pinScope:a.pinScope,observedAt:now,expiresAt:pinExpiresAt}),P);
-  const q={...a,expectedHeadDigest:currentHead.digest,stagedId,stageKey:testRepairStageKey({paths,stagedId,targetPin}),retainedPin,targetPin,roles,reviewDigest,externalChallenge,externalExpiresAt,externalWire,repairChallenge,expiresAt,observedAt:now,now,pinChallenge,pinObservedAt:now,pinExpiresAt,pinWire};return {...q,wire:wire(testRepairAdmissionIntent(q),K)};}
- function append(n,now,headOverride){const q=request(n,now);if(headOverride)q.expectedHeadDigest=headOverride.digest;
+  const q={...a,expectedHeadDigest:currentHead.digest,stagedId,stageKey:testRepairStageKey({paths,stagedId,targetPin}),retainedPin,targetPin,roles,reviewDigest,externalChallenge,externalExpiresAt,externalWire,repairChallenge,expiresAt,observedAt:now,now,pinChallenge,pinObservedAt:now,pinExpiresAt,pinWire};return authorize({...q,wire:wire(testRepairAdmissionIntent(q),K)},currentHead);}
+ function authorize(q,head){const prospective=expectedTestRepairAdmissionTransition({...q,predecessor:inspectTestRepairAdmission(a)});if(prospective.status!=='test-only-prospective-admission-transition'||prospective.transition.predecessor.digest!==head.snapshot.digest)return q;const base={transition:prospective.transition,head,challenge:h(q.stageKey+' dispatch '+head.digest),observedAt:q.now,expiresAt:q.now+15};const intent={...base,wire:wire(testRepairPreAckIntent({...base,issuerScope:a.issuerScope}),W)};const c={challenge:h(q.stageKey+' checkpoint '+head.digest),observedAt:q.now,expiresAt:q.now+10};return {...q,expectedHeadDigest:head.digest,dispatchIntent:intent,dispatchCheckpoint:{...c,wire:wire(testRepairPreAckCheckpointIntent({...c,intent,issuerScope:a.issuerScope,expectedHeadDigest:head.digest,progressFloor:'intent-retained'}),W)}};}
+ function append(n,now,headOverride){let q=request(n,now);if(headOverride)q=authorize(q,headOverride);
  assert.deepEqual(recordTestRepairIntentAfterReview(q),{status:'test-repair-intent-recorded-only'});return inspectTestRepairAdmission(a);}
  function retain(h){currentHead=h;}
  const reconcile=(head,now)=>reconcileTestRepairSuccessorCustody({...a,expectedHeadDigest:head.digest,now});
  function ack(pending,now,challenge=h('ack '+now)){const i={transition:pending.transition,head:pending.head,challenge,ackScope:a.ackScope,observedAt:now,expiresAt:now+20};const w=wire(testRepairSuccessorAckIntent(i),A),next=expectedTestRepairSuccessorHead({...i,wire:w});return {next,args:{...a,expectedHeadDigest:pending.head.digest,challenge,observedAt:now,expiresAt:now+20,now,wire:w},intent:i};}
  const intact=()=>assert.deepEqual(paths.map(p=>readFileSync(p)),original);
- return {a,head,local,custodyPath,originalLocal,originalCustody,append,request,reconcile,ack,intact,retain};}
-function child(args,crash=false){const key=k=>k.export({type:'spki',format:'der'}).toString('base64'),x={...args,wire:Buffer.from(args.wire).toString('base64')};for(const n of ['scope','externalScope','pinScope','ackScope'])x[n]={...x[n],current:{...x[n].current,ed:key(x[n].current.ed),pq:key(x[n].current.pq)}};const url=new URL('./test-successor-custody.mjs',import.meta.url).href;
- const code=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordTestRepairSuccessorAcknowledgement as record} from ${JSON.stringify(url)};const a=JSON.parse(readFileSync(0,'utf8')),key=x=>createPublicKey({key:Buffer.from(x,'base64'),type:'spki',format:'der'});for(const n of ['scope','externalScope','pinScope','ackScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};a.wire=Buffer.from(a.wire,'base64');const r=record(a);if(${crash}&&r.status==='test-only-successor-acknowledged')process.kill(process.pid,'SIGKILL');console.log(JSON.stringify(r));`;
+ return {a,head,local,custodyPath,originalLocal,originalCustody,append,request,reconcile,ack,intact,retain,authorize,W};}
+function child(args,crash=false){const key=k=>k.export({type:'spki',format:'der'}).toString('base64'),x={...args,wire:Buffer.from(args.wire).toString('base64')};for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])x[n]={...x[n],current:{...x[n].current,ed:key(x[n].current.ed),pq:key(x[n].current.pq)}};const url=new URL('./test-successor-custody.mjs',import.meta.url).href;
+ const code=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordTestRepairSuccessorAcknowledgement as record} from ${JSON.stringify(url)};const a=JSON.parse(readFileSync(0,'utf8')),key=x=>createPublicKey({key:Buffer.from(x,'base64'),type:'spki',format:'der'});for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};a.wire=Buffer.from(a.wire,'base64');const r=record(a);if(${crash}&&r.status==='test-only-successor-acknowledged')process.kill(process.pid,'SIGKILL');console.log(JSON.stringify(r));`;
  return {code,input:JSON.stringify(x)};}
 
 test('independent custody genesis, exact successor signature, monotonic time and no authority',t=>{const f=fixture(t);assert.equal(f.reconcile(f.head,100).status,'test-only-successor-acknowledged');blocked(initializeTestRepairSuccessorCustody(f.a));blocked(reconcileTestRepairSuccessorCustody({...f.a,now:100}));blocked(reconcileTestRepairSuccessorCustody({...f.a,expectedHeadDigest:f.head.digest,ackScope:f.a.pinScope,now:100}));
@@ -33,7 +34,7 @@ test('actual process death after acknowledgement commit before reply reconciles 
 
 test('retained latest custody head rejects local rollback, fork, custody restore; coordinated stale trust limitation',t=>{const f=fixture(t);f.append('one',200);const p=f.reconcile(f.head,201),a=f.ack(p,202);assert.equal(recordTestRepairSuccessorAcknowledgement(a.args).status,'test-only-successor-acknowledged');const local=readFileSync(f.local),custody=readFileSync(f.custodyPath);
  writeFileSync(f.local,f.originalLocal);blocked(f.reconcile(a.next,203));blocked(recordTestRepairIntentAfterReview({...f.request('alternate',204),expectedHeadDigest:a.next.digest}));blocked(recordTestRepairIntentAfterReview(f.request('alternate',204)));writeFileSync(f.local,local);
- writeFileSync(f.custodyPath,f.originalCustody);blocked(f.reconcile(a.next,205));assert.equal(f.reconcile(f.head,205).status,'test-only-awaiting-successor-acknowledgement');
+ writeFileSync(f.custodyPath,f.originalCustody);blocked(f.reconcile(a.next,205));blocked(f.reconcile(f.head,205));
  // Known trust limit: restoring both exact local stores AND independently trusted old head/time
  // cannot be detected by the local fixture. This is NOT production external custody.
  writeFileSync(f.local,f.originalLocal);assert.deepEqual(f.reconcile(f.head,199),{status:'test-only-successor-acknowledged',head:f.head});blocked(f.reconcile(a.next,205));
@@ -45,7 +46,7 @@ test('retained latest custody head rejects local rollback, fork, custody restore
  blocked(recordTestRepairIntentAfterReview(f.request('fork-next',205)));
  writeFileSync(f.local,local);assert.equal(f.reconcile(a.next,205).status,'test-only-successor-acknowledged');f.intact();});
 
-test('multi-step disagreement, altered signed history, unknown sidecars and alias close fail-closed',t=>{const f=fixture(t);f.append('first',200);const a=f.ack(f.reconcile(f.head,201),202);assert.equal(recordTestRepairSuccessorAcknowledgement(a.args).status,'test-only-successor-acknowledged');const bytes=readFileSync(f.custodyPath);for(const sql of ["UPDATE acknowledgements SET wire='YQ=='",'UPDATE acknowledgements SET observed_at=201',"UPDATE acknowledgements SET head_digest='"+h('altered')+"'",'DELETE FROM acknowledgements','UPDATE settings SET version=0']){const db=new DatabaseSync(f.custodyPath);db.exec(sql);db.close();blocked(f.reconcile(a.next,203));writeFileSync(f.custodyPath,bytes);}writeFileSync(f.custodyPath+'-wal','foreign sidecar');blocked(f.reconcile(a.next,203));rmSync(f.custodyPath+'-wal');const alias=join(join(f.custodyPath,'..'),'alias.test-successor-custody.sqlite');symlinkSync(f.custodyPath,alias);blocked(reconcileTestRepairSuccessorCustody({...f.a,custodyPath:alias,expectedHeadDigest:a.next.digest,now:203}));f.retain(a.next);f.append('two',210);blocked(recordTestRepairIntentAfterReview(f.request('three',211)));assert.equal(f.reconcile(a.next,212).status,'test-only-awaiting-successor-acknowledgement');f.intact();});
+test('multi-step disagreement, altered signed history, unknown sidecars and alias close fail-closed',t=>{const f=fixture(t);f.append('first',200);const a=f.ack(f.reconcile(f.head,201),202);assert.equal(recordTestRepairSuccessorAcknowledgement(a.args).status,'test-only-successor-acknowledged');const bytes=readFileSync(f.custodyPath);for(const sql of ["UPDATE acknowledgements SET wire='YQ=='",'UPDATE acknowledgements SET observed_at=201',"UPDATE acknowledgements SET head_digest='"+h('altered')+"'",'DELETE FROM acknowledgements','UPDATE settings SET version=0',"UPDATE dispatches SET binding='[]'",'DELETE FROM dispatches']){const db=new DatabaseSync(f.custodyPath);db.exec(sql);db.close();blocked(f.reconcile(a.next,203));writeFileSync(f.custodyPath,bytes);}writeFileSync(f.custodyPath+'-wal','foreign sidecar');blocked(f.reconcile(a.next,203));rmSync(f.custodyPath+'-wal');const alias=join(join(f.custodyPath,'..'),'alias.test-successor-custody.sqlite');symlinkSync(f.custodyPath,alias);blocked(reconcileTestRepairSuccessorCustody({...f.a,custodyPath:alias,expectedHeadDigest:a.next.digest,now:203}));f.retain(a.next);f.append('two',210);blocked(recordTestRepairIntentAfterReview(f.request('three',211)));assert.equal(f.reconcile(a.next,212).status,'test-only-awaiting-successor-acknowledgement');f.intact();});
 
 test('two independent acknowledgement processes CAS one exact successor',async t=>{const f=fixture(t);f.append('race',200);const p=f.reconcile(f.head,201),a=f.ack(p,202,h('race A')),b=f.ack(p,202,h('race B'));
  const launch=x=>new Promise((resolve,reject)=>{const v=child(x);const c=spawn(process.execPath,['--input-type=module','-e',v.code],{stdio:['pipe','pipe','pipe']});let out='',err='';const timer=setTimeout(()=>{c.kill('SIGKILL');reject(Error('child timeout'));},15000);c.stdout.on('data',s=>out+=s);c.stderr.on('data',s=>err+=s);c.on('error',reject);c.on('close',code=>{clearTimeout(timer);try{assert.equal(code,0,err);resolve(JSON.parse(out));}catch(e){reject(e);}});c.stdin.end(v.input);});const results=await Promise.all([launch(a.args),launch(b.args)]);assert.deepEqual(results.map(x=>x.status).sort(),['blocked','test-only-successor-acknowledged']);const winner=[a,b][results.findIndex(x=>x.status==='test-only-successor-acknowledged')];assert.equal(f.reconcile(winner.next,203).status,'test-only-successor-acknowledged');blocked(f.reconcile(f.head,203));f.intact();});
@@ -63,7 +64,7 @@ test('companion writer in independent process blocks local commit; pending succe
  finally{const done=new Promise((resolve,reject)=>{c.on('close',code=>{try{assert.equal(code,0,err);resolve();}catch(e){reject(e);}});});c.stdin.end('release');await done;}
  assert.deepEqual(readFileSync(f.custodyPath),custodyBefore);
  assert.deepEqual(recordTestRepairIntentAfterReview(first),{status:'test-repair-intent-recorded-only'});
- assert.deepEqual(readFileSync(f.custodyPath),custodyBefore); // no auto ack
+ assert.notDeepEqual(readFileSync(f.custodyPath),custodyBefore); // dispatch recorded, no auto ack
  const pending=f.reconcile(f.head,201),a=f.ack(pending,202);
  const second=f.request('second',203);
  blocked(recordTestRepairIntentAfterReview(second)); // fresh predecessor pin; old custody pending
@@ -71,13 +72,13 @@ test('companion writer in independent process blocks local commit; pending succe
  assert.equal(f.reconcile(f.head,203).status,'test-only-awaiting-successor-acknowledgement');
  assert.deepEqual(recordTestRepairSuccessorAcknowledgement(a.args),{status:'test-only-successor-acknowledged',head:a.next});
  blocked(recordTestRepairIntentAfterReview(second)); // stale expected acknowledged head
- assert.deepEqual(recordTestRepairIntentAfterReview({...second,expectedHeadDigest:a.next.digest}),{status:'test-repair-intent-recorded-only'});
+ assert.deepEqual(recordTestRepairIntentAfterReview(f.authorize({...second,expectedHeadDigest:a.next.digest},a.next)),{status:'test-repair-intent-recorded-only'});
  assert.equal(f.reconcile(a.next,204).status,'test-only-awaiting-successor-acknowledgement');
  f.intact();
 });
 
 test('independently retained prospective intent distinguishes pre-ack exact commit, ambiguity, rollback and acknowledgement',t=>{
- const f=fixture(t),W=keys(),issuerScope=scope('independent external witness fixture',W);
+ const f=fixture(t),W=f.W,issuerScope=f.a.issuerScope;
  const req=f.request('pre-ack crash',200),predecessor=inspectTestRepairAdmission(f.a);
  const prospective=expectedTestRepairAdmissionTransition({...req,predecessor});
  assert.equal(prospective.status,'test-only-prospective-admission-transition');
@@ -100,23 +101,24 @@ test('independently retained prospective intent distinguishes pre-ack exact comm
  // Actual full lower-level inert recorder process commits, then is killed
  // before sending any response. The signed prospective intent was retained first.
  const key=k=>k.export({type:'spki',format:'der'}).toString('base64'),ser={...req};
- for(const n of ['scope','externalScope','pinScope','ackScope'])ser[n]={...ser[n],current:{...ser[n].current,ed:key(ser[n].current.ed),pq:key(ser[n].current.pq)}};
+ for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])ser[n]={...ser[n],current:{...ser[n].current,ed:key(ser[n].current.ed),pq:key(ser[n].current.pq)}};
  for(const n of ['wire','externalWire','pinWire'])ser[n]=Buffer.from(ser[n]).toString('base64');
+ ser.dispatchIntent={...ser.dispatchIntent,wire:Buffer.from(ser.dispatchIntent.wire).toString('base64')};ser.dispatchCheckpoint={...ser.dispatchCheckpoint,wire:Buffer.from(ser.dispatchCheckpoint.wire).toString('base64')};
  const url=new URL('./test-repair-admission.mjs',import.meta.url).href;
  const code=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordTestRepairIntentAfterReview} from ${JSON.stringify(url)};
  const a=JSON.parse(readFileSync(0,'utf8'));const key=x=>createPublicKey({type:'spki',format:'der',key:Buffer.from(x,'base64')});
- for(const n of ['scope','externalScope','pinScope','ackScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
- for(const n of ['wire','externalWire','pinWire'])a[n]=Buffer.from(a[n],'base64');
+ for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
+ for(const n of ['wire','externalWire','pinWire'])a[n]=Buffer.from(a[n],'base64');a.dispatchIntent.wire=Buffer.from(a.dispatchIntent.wire,'base64');a.dispatchCheckpoint.wire=Buffer.from(a.dispatchCheckpoint.wire,'base64');
  const result=recordTestRepairIntentAfterReview(a);if(result.status==='test-repair-intent-recorded-only')process.kill(process.pid,'SIGKILL');console.log(JSON.stringify(result));`;
  const killed=spawnSync(process.execPath,['--input-type=module','-e',code],{input:JSON.stringify(ser),encoding:'utf8',timeout:15000});
  assert.equal(killed.error,undefined);assert.equal(killed.signal,'SIGKILL');assert.equal(killed.stdout,'');
- const postCommit=readFileSync(f.local),pending=f.reconcile(f.head,201);
+ const postCommit=readFileSync(f.local),dispatchedCustody=readFileSync(f.custodyPath),pending=f.reconcile(f.head,201);
  assert.equal(pending.status,'test-only-awaiting-successor-acknowledgement');assert.deepEqual(pending.transition,transition);
  // Verify historical intent even after its original validity window; the
  // separately signed current checkpoint must use genuinely trusted fresh time.
  const known=checkpoint('successor-retained',f.head,230);
  assert.deepEqual(reconcileTestRepairPreAckWitness(known),{status:'test-only-retained-intent-committed-awaiting-acknowledgement',head:f.head,transition});
- assert.deepEqual(readFileSync(f.local),postCommit);assert.deepEqual(readFileSync(f.custodyPath),oldCustody);
+ assert.deepEqual(readFileSync(f.local),postCommit);assert.deepEqual(readFileSync(f.custodyPath),dispatchedCustody);
  blocked(reconcileTestRepairPreAckWitness(checkpoint('acknowledged',f.head,230)));
  // Rollback before ack is not proof of nonexecution: if issuer has retained
  // the observed successor, fail closed instead of authorizing re-dispatch.
@@ -125,7 +127,7 @@ test('independently retained prospective intent distinguishes pre-ack exact comm
  // A different exact, otherwise valid inert stage under the old local
  // predecessor is a fork relative to the independently retained intent.
  const alternate=f.request('fork after local pre-ack rollback',231);
- assert.equal(recordTestRepairIntentAfterReview(alternate).status,'test-repair-intent-recorded-only');
+ blocked(recordTestRepairIntentAfterReview(alternate));blocked(recordTestRepairIntentAfterReview(req));
  blocked(reconcileTestRepairPreAckWitness(checkpoint('successor-retained',f.head,232)));
  writeFileSync(f.local,postCommit);
  // Only explicit independently signed acknowledgement changes companion.
@@ -137,4 +139,32 @@ test('independently retained prospective intent distinguishes pre-ack exact comm
  const custodyCommitted=readFileSync(f.custodyPath);blocked(reconcileTestRepairPreAckWitness(known));
  writeFileSync(f.custodyPath,oldCustody);blocked(reconcileTestRepairPreAckWitness(final));writeFileSync(f.custodyPath,custodyCommitted);
  assert.deepEqual(reconcileTestRepairPreAckWitness(final),{status:'test-only-retained-intent-acknowledged',head:ack.next,transition});f.intact();
+});
+
+test('mandatory signed exact pre-dispatch witness, durable pending intent and no retry after failed local write',t=>{
+ const f=fixture(t),req=f.request('retained first',200),local=readFileSync(f.local),custody=readFileSync(f.custodyPath);
+ for(const bad of [{...req,dispatchIntent:undefined},{...req,dispatchCheckpoint:undefined},{...req,issuerScope:f.a.ackScope},{...req,dispatchIntent:{...req.dispatchIntent,challenge:h('other')}},{...req,dispatchCheckpoint:{...req.dispatchCheckpoint,observedAt:201}},{...req,dispatchCheckpoint:{...req.dispatchCheckpoint,wire:Buffer.from('bad')}}])blocked(recordTestRepairIntentAfterReview(bad));
+ assert.deepEqual(readFileSync(f.local),local);assert.deepEqual(readFileSync(f.custodyPath),custody);
+ const db=new DatabaseSync(f.local);db.exec("CREATE TRIGGER fail_dispatch_local BEFORE INSERT ON consumed BEGIN SELECT RAISE(ABORT,'inert failure'); END");db.close();
+ blocked(recordTestRepairIntentAfterReview(req));const db2=new DatabaseSync(f.local);db2.exec('DROP TRIGGER fail_dispatch_local');db2.close();
+ assert.equal(inspectTestRepairAdmission(f.a).count,0);assert.notDeepEqual(readFileSync(f.custodyPath),custody);
+ assert.equal(f.reconcile(f.head,201).status,'test-only-dispatched-intent-outcome-unknown');blocked(recordTestRepairIntentAfterReview(req));blocked(recordTestRepairIntentAfterReview(f.request('different stage',201)));
+ assert.equal(inspectTestRepairAdmission(f.a).count,0);f.intact();
+});
+
+test('actual kill after durable dispatch reservation before inert local append leaves unknown and blocks all retry',t=>{
+ const f=fixture(t),req=f.request('crash before local append',200),old=readFileSync(f.local),prior=inspectTestRepairAdmission(f.a),key=k=>k.export({type:'spki',format:'der'}).toString('base64');
+ const x={...req,snapshot:prior,local:f.local};for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])x[n]={...x[n],current:{...x[n].current,ed:key(x[n].current.ed),pq:key(x[n].current.pq)}};
+ for(const n of ['wire','externalWire','pinWire'])x[n]=Buffer.from(x[n]).toString('base64');for(const n of ['dispatchIntent','dispatchCheckpoint'])x[n]={...x[n],wire:Buffer.from(x[n].wire).toString('base64')};
+ const url=new URL('./test-successor-custody.mjs',import.meta.url).href;
+ const code=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';import {withAlignedTestRepairSuccessorGuard} from ${JSON.stringify(url)};
+ const a=JSON.parse(readFileSync(0,'utf8')),key=x=>createPublicKey({key:Buffer.from(x,'base64'),type:'spki',format:'der'});
+ for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
+ for(const n of ['wire','externalWire','pinWire'])a[n]=Buffer.from(a[n],'base64');for(const n of ['dispatchIntent','dispatchCheckpoint'])a[n].wire=Buffer.from(a[n].wire,'base64');
+ const db=new DatabaseSync(a.local);db.exec('BEGIN IMMEDIATE');
+ // Test lower guard boundary only: no local record SQL or external action.
+ const r=withAlignedTestRepairSuccessorGuard(a,a.snapshot,a.dispatchIntent.transition,()=>process.kill(process.pid,'SIGKILL'));console.log(JSON.stringify(r));db.exec('ROLLBACK');db.close();`;
+ const c=spawnSync(process.execPath,['--input-type=module','-e',code],{input:JSON.stringify(x),encoding:'utf8',timeout:15000});assert.equal(c.error,undefined);assert.equal(c.signal,'SIGKILL');assert.equal(c.stdout,'');
+ assert.deepEqual(readFileSync(f.local),old);assert.deepEqual(inspectTestRepairAdmission(f.a),prior);
+ assert.equal(f.reconcile(f.head,201).status,'test-only-dispatched-intent-outcome-unknown');blocked(recordTestRepairIntentAfterReview(req));blocked(recordTestRepairIntentAfterReview(f.request('fork after killed dispatch',201)));assert.equal(inspectTestRepairAdmission(f.a).count,0);f.intact();
 });

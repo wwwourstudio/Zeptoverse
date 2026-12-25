@@ -266,12 +266,15 @@ export function recordTestRepairIntentAfterReview(args={}){
     db.prepare('SELECT 1 FROM consumed WHERE stage_key=? OR challenge=? OR nonce=? OR pin_challenge=?').get(args.stageKey,args.repairChallenge,expected.nonce,pinChallenge)||!intact())return blocked();
   // Same exact predecessor in the independent acknowledged companion, held
   // stable through local COMMIT. No implicit ack, no legacy bypass.
-  return withAlignedTestRepairSuccessorGuard(args,{status:'verified-local-replay-snapshot-only',...s},()=>{
+  const predecessor={status:'verified-local-replay-snapshot-only',...s};
+  const proposed=expectedTestRepairAdmissionTransition({...args,predecessor});
+  if(proposed.status!=='test-only-prospective-admission-transition')return blocked();
+  return withAlignedTestRepairSuccessorGuard(args,predecessor,proposed.transition,()=>{
    if(!intact())return blocked();
    db.prepare('INSERT INTO consumed VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(args.stageKey,args.repairChallenge,expected.nonce,expected.actionHash,args.reviewDigest,wireHash(args.externalWire),raw.toString('base64'),now,binding(args),s.count+1,pinChallenge,pinExpiresAt,pinWire.toString('base64'));
    db.prepare('UPDATE settings SET clock=? WHERE id=1').run(now);
    const successor=validatedSnapshot(db,paths,scope,externalScope,pinScope,cfg);
-   if(successor.count!==s.count+1||successor.clock!==now||!intact())return blocked();
+   if(successor.count!==s.count+1||successor.clock!==now||successor.digest!==proposed.transition.successor.digest||!intact())return blocked();
    db.exec('COMMIT');begun=false;
    if(!intact()||!sidecarsAbsent(p))return blocked();
    return {status:'test-repair-intent-recorded-only'};

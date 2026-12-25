@@ -15,8 +15,8 @@ import {initializeEpochOutbox,openEpochOutbox} from './epoch-outbox.mjs';
 import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
 import {externalPinReviewIntent,verifyExternalPinReview} from './external-pin-review.mjs';
-import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot,recordTestRepairIntentAfterReview} from './test-repair-admission.mjs';
-import {initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead} from './test-successor-custody.mjs';
+import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot,recordTestRepairIntentAfterReview,expectedTestRepairAdmissionTransition} from './test-repair-admission.mjs';
+import {initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead,testRepairPreAckIntent,testRepairPreAckCheckpointIntent} from './test-successor-custody.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
@@ -280,7 +280,8 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  assert.equal(initialSnapshot.status,'verified-local-replay-snapshot-only');assert.equal(initialSnapshot.count,0);
  const initialLedger=readFileSync(ledger);
  const ackKeys=keys(),ackScope=scope('independent-successor-ack',ackKeys),custodyPath=paths[0]+'.test-successor-custody.sqlite';
- const custodyArgs={...snapshotArgs,ackScope,custodyPath};
+ const issuerKeys=keys(),issuerScope=scope('independent dispatch witness',issuerKeys);
+ const custodyArgs={...snapshotArgs,ackScope,custodyPath,issuerScope};
  const initCustody=initializeTestRepairSuccessorCustody(custodyArgs);assert.equal(initCustody.status,'test-only-successor-acknowledged');
  const genesisHead=initCustody.head;
  denied(recordCooperativeTestRepairIntent(rargs)); // missing independent pin
@@ -288,7 +289,11 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const replayPinWire=wire(testRepairReplaySnapshotIntent({snapshot:initialSnapshot,pinScope,challenge:replayPinChallenge,observedAt:q.now,expiresAt:replayPinExpiresAt}),pinKeys);
  rargs={...rargs,replayPinScope:pinScope,replayPinChallenge,replayPinObservedAt:q.now,replayPinExpiresAt,replayPinWire};
  denied(recordCooperativeTestRepairIntent(rargs)); // even valid replay pin without custody
- rargs={...rargs,successorAckScope:ackScope,successorCustodyPath:custodyPath,expectedSuccessorHeadDigest:genesisHead.digest};
+ rargs={...rargs,successorAckScope:ackScope,successorCustodyPath:custodyPath,expectedSuccessorHeadDigest:genesisHead.digest,issuerScope};
+ const prospective=expectedTestRepairAdmissionTransition({...custodyArgs,...repair,paths,stagedId:s.proposal.id,wire:repairWire,predecessor:initialSnapshot,now:q.now,pinChallenge:replayPinChallenge,pinExpiresAt:replayPinExpiresAt,pinObservedAt:q.now,pinWire:replayPinWire});
+ assert.equal(prospective.status,'test-only-prospective-admission-transition');
+ const pre={transition:prospective.transition,head:genesisHead,challenge:h('dispatch intent'),observedAt:q.now,expiresAt:q.now+10};const dispatchIntent={...pre,wire:wire(testRepairPreAckIntent({...pre,issuerScope}),issuerKeys)};
+ const cp={challenge:h('dispatch checkpoint'),observedAt:q.now,expiresAt:q.now+5};const dispatchCheckpoint={...cp,wire:wire(testRepairPreAckCheckpointIntent({...cp,intent:dispatchIntent,issuerScope,expectedHeadDigest:genesisHead.digest,progressFloor:'intent-retained'}),issuerKeys)};rargs={...rargs,dispatchIntent,dispatchCheckpoint};const initialCustody=readFileSync(custodyPath);
  for(const bad of [{...rargs,successorAckScope:reviewerScope},{...rargs,successorAckScope:repairScope},{...rargs,expectedSuccessorHeadDigest:h('foreign head')},{...rargs,successorCustodyPath:custodyPath+'.missing'}])denied(recordCooperativeTestRepairIntent(bad));
  const custodyWriter=new DatabaseSync(custodyPath);try{custodyWriter.exec('BEGIN IMMEDIATE');denied(recordCooperativeTestRepairIntent(rargs));}finally{custodyWriter.exec('ROLLBACK');custodyWriter.close();}
  assert.equal(reconcileTestRepairSuccessorCustody({...custodyArgs,expectedHeadDigest:genesisHead.digest,now:q.now}).status,'test-only-successor-acknowledged');
@@ -322,6 +327,9 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  sql(ledger,"CREATE TRIGGER deny_insert BEFORE INSERT ON consumed BEGIN SELECT RAISE(ABORT,'injected'); END;");
  denied(recordCooperativeTestRepairIntent(rargs));assert.equal(inspectLedger().length,0);
  sql(ledger,'DROP TRIGGER deny_insert');
+ assert.equal(reconcileTestRepairSuccessorCustody({...custodyArgs,expectedHeadDigest:genesisHead.digest,now:q.now}).status,'test-only-dispatched-intent-outcome-unknown');denied(recordCooperativeTestRepairIntent(rargs));
+ // Deliberate isolated rollback of complete trusted dispatch context to continue older scenarios, never actual recovery.
+ writeFileSync(custodyPath,initialCustody);
  // Canonical journal altered after signature: no durable admission.
  const originalJ=readFileSync(f.journal);writeFileSync(f.journal,JSON.stringify({...JSON.parse(originalJ),id:h('tamper repair')}));
  denied(recordCooperativeTestRepairIntent(rargs));assert.equal(inspectLedger().length,0);writeFileSync(f.journal,originalJ);
@@ -330,18 +338,20 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const serial=JSON.parse(JSON.stringify(rargs));
  const encodeKey=k=>k.export({type:'spki',format:'der'}).toString('base64');
  const encScope=x=>({...x,current:{...x.current,ed:encodeKey(x.current.ed),pq:encodeKey(x.current.pq)}});
- for(const role of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope','successorAckScope'])serial[role]=encScope(rargs[role]);
+ for(const role of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope','successorAckScope','issuerScope'])serial[role]=encScope(rargs[role]);
  serial.review={...serial.review,supervisorScope:encScope(rargs.review.supervisorScope),reviewerScope:encScope(rargs.review.reviewerScope),
   supervisorWire:Buffer.from(rargs.review.supervisorWire).toString('base64'),reviewerWire:Buffer.from(rargs.review.reviewerWire).toString('base64')};
  for(const field of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire','replayPinWire'])serial[field]=Buffer.from(rargs[field]).toString('base64');
+ for(const field of ['dispatchIntent','dispatchCheckpoint'])serial[field]={...rargs[field],wire:Buffer.from(rargs[field].wire).toString('base64')};
  const wrapperURL=new URL('./cooperative-transition-fixture.mjs',import.meta.url).href;
  const childCode=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordCooperativeTestRepairIntent} from ${JSON.stringify(wrapperURL)};
  const a=JSON.parse(readFileSync(0,'utf8'));const dec=k=>createPublicKey({key:Buffer.from(k,'base64'),type:'spki',format:'der'});
  const scope=s=>({...s,current:{...s.current,ed:dec(s.current.ed),pq:dec(s.current.pq)}});
- for(const k of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope','successorAckScope'])a[k]=scope(a[k]);
+ for(const k of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope','successorAckScope','issuerScope'])a[k]=scope(a[k]);
  for(const k of ['supervisorScope','reviewerScope'])a.review[k]=scope(a.review[k]);
  for(const k of ['supervisorWire','reviewerWire'])a.review[k]=Buffer.from(a.review[k],'base64');
  for(const k of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire','replayPinWire'])a[k]=Buffer.from(a[k],'base64');
+ for(const k of ['dispatchIntent','dispatchCheckpoint'])a[k].wire=Buffer.from(a[k].wire,'base64');
  const result=recordCooperativeTestRepairIntent(a);
  if(process.env.TEST_CRASH_AFTER_COMMIT==='1'&&result.status==='test-repair-intent-recorded-only')process.kill(process.pid,'SIGKILL');
  console.log(JSON.stringify(result));`;
@@ -396,6 +406,8 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  // trusted snapshot, clock/challenge and old ledger; a local recorder cannot
  // distinguish their restoration. Kill child AFTER commit before any reply;
  // reopening finds exact consumed evidence. No actual repair is performed.
+ denied(recordCooperativeTestRepairIntent(rargs)); // retained dispatch denies local-only rollback
+ writeFileSync(custodyPath,initialCustody); // deliberate all-old-trust negative control in fixture only
  assert.deepEqual(await attempt(true),{status:'killed-before-reply'});
  assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),snapshot);
  denied(recordCooperativeTestRepairIntent(rargs));
@@ -481,7 +493,7 @@ test('isolated replay recorder CAS rejects concurrent same snapshot on distinct 
  const f=fixture(t),paths=[f.outboxPath,f.witnessPath,f.anchorPath],before=paths.map(p=>readFileSync(p));
  const K=keys(),E=keys(),R=keys(),repair=scope('inert recorder repair',K),external=scope('inert recorder external',E),pinScope=scope('inert recorder retained snapshot',R);
  const A=keys(),ackScope=scope('inert recorder successor acknowledgement',A),custodyPath=paths[0]+'.test-successor-custody.sqlite';
- const a={paths,scope:repair,externalScope:external,pinScope,ackScope,custodyPath};
+ const I=keys(),issuerScope=scope('inert dispatch issuer fixture',I);const a={paths,scope:repair,externalScope:external,pinScope,ackScope,custodyPath,issuerScope};
  initializeTestRepairAdmission({...a,cap:3});
  const init=initializeTestRepairSuccessorCustody(a);assert.equal(init.status,'test-only-successor-acknowledged');a.expectedHeadDigest=init.head.digest;
  const initial=inspectTestRepairAdmission(a),now=200,pinExpiresAt=250;
@@ -494,19 +506,21 @@ test('isolated replay recorder CAS rejects concurrent same snapshot on distinct 
    reviewDigest=h(name+' inert review'),externalChallenge=h(name+' external challenge'),externalExpiresAt=250,repairChallenge=h(name+' separate repair challenge'),expiresAt=240;
   const externalWire=wire(externalPinReviewIntent({reviewDigest,retainedPin,targetPin,roles,challenge:externalChallenge,scope:external,observedAt:now,expiresAt:externalExpiresAt}),E);
   const req={...a,stagedId,stageKey:testRepairStageKey({paths,stagedId,targetPin}),retainedPin,targetPin,roles,reviewDigest,externalChallenge,externalExpiresAt,externalWire,repairChallenge,expiresAt,observedAt:now,now,...replay};
-  return {...req,wire:wire(testRepairAdmissionIntent(req),K)};
+  return authorize({...req,wire:wire(testRepairAdmissionIntent(req),K)},init.head);
  }
+ function authorize(req,head){const p=expectedTestRepairAdmissionTransition({...req,predecessor:inspectTestRepairAdmission(a)});if(p.status!=='test-only-prospective-admission-transition'||p.transition.predecessor.digest!==head.snapshot.digest)return req;const pre={transition:p.transition,head,challenge:h(req.stageKey+head.digest+' dispatch'),observedAt:now,expiresAt:now+10};const dispatchIntent={...pre,wire:wire(testRepairPreAckIntent({...pre,issuerScope}),I)};const cp={challenge:h(req.stageKey+head.digest+' checkpoint'),observedAt:now,expiresAt:now+5};return {...req,dispatchIntent,dispatchCheckpoint:{...cp,wire:wire(testRepairPreAckCheckpointIntent({...cp,intent:dispatchIntent,issuerScope,expectedHeadDigest:head.digest,progressFloor:'intent-retained'}),I)}};}
  const shared=signedPin(initial,h('distinct stages same retained pin')),req=[requestRecord('A',shared),requestRecord('B',shared)];
  const key=k=>k.export({type:'spki',format:'der'}).toString('base64');
  const serScope=x=>({...x,current:{...x.current,ed:key(x.current.ed),pq:key(x.current.pq)}});
  const url=new URL('./test-repair-admission.mjs',import.meta.url).href;
  const childCode=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordTestRepairIntentAfterReview} from ${JSON.stringify(url)};
  const a=JSON.parse(readFileSync(0,'utf8'));const key=x=>createPublicKey({key:Buffer.from(x,'base64'),type:'spki',format:'der'});
- for(const n of ['scope','externalScope','pinScope','ackScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
+ for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])a[n].current={...a[n].current,ed:key(a[n].current.ed),pq:key(a[n].current.pq)};
  for(const k of ['wire','externalWire','pinWire'])a[k]=Buffer.from(a[k],'base64');
+ for(const k of ['dispatchIntent','dispatchCheckpoint'])a[k].wire=Buffer.from(a[k].wire,'base64');
  console.log(JSON.stringify(recordTestRepairIntentAfterReview(a)));`;
  function run(r){return new Promise((resolve,reject)=>{
-  const x={...r};for(const n of ['scope','externalScope','pinScope','ackScope'])x[n]=serScope(x[n]);for(const k of ['wire','externalWire','pinWire'])x[k]=Buffer.from(x[k]).toString('base64');
+  const x={...r};for(const n of ['scope','externalScope','pinScope','ackScope','issuerScope'])x[n]=serScope(x[n]);for(const k of ['wire','externalWire','pinWire'])x[k]=Buffer.from(x[k]).toString('base64');for(const k of ['dispatchIntent','dispatchCheckpoint'])x[k]={...x[k],wire:Buffer.from(x[k].wire).toString('base64')};
   const child=spawn(process.execPath,['--input-type=module','-e',childCode],{stdio:['pipe','pipe','pipe']});let out='',err='';
   const timer=setTimeout(()=>{child.kill('SIGKILL');reject(Error('fixture child timeout'));},15000);
   child.stdout.on('data',s=>out+=s);child.stderr.on('data',s=>err+=s);child.on('error',reject);
@@ -525,7 +539,7 @@ test('isolated replay recorder CAS rejects concurrent same snapshot on distinct 
  const ackWire=wire(testRepairSuccessorAckIntent(ack),A),next=expectedTestRepairSuccessorHead({...ack,wire:ackWire});
  assert.deepEqual(recordTestRepairSuccessorAcknowledgement({...ack,wire:ackWire}),{status:'test-only-successor-acknowledged',head:next});
  denied(recordTestRepairIntentAfterReview(fresh)); // stale custody head
- fresh={...fresh,expectedHeadDigest:next.digest};
+ fresh=authorize({...fresh,expectedHeadDigest:next.digest},next);
  denied(recordTestRepairIntentAfterReview({...fresh,...signedPin(latest,shared.pinChallenge)})); // reused pin challenge still blocked
  assert.deepEqual(recordTestRepairIntentAfterReview(fresh),{status:'test-repair-intent-recorded-only'});
  const successor=inspectTestRepairAdmission(a);assert.equal(successor.count,2);assert.notEqual(successor.digest,latest.digest);
