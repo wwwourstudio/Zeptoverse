@@ -18,6 +18,7 @@ import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './ver
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
 import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
+import {withReviewWriterExclusion} from './review-writer-exclusion.mjs';
 import {stoppedWriterReviewIntents} from './stopped-writer-review.mjs';
 import {stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage} from './cooperative-transition-fixture.mjs';
 
@@ -215,6 +216,11 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const args={...q,review:signed};const watched=[f.outboxPath,f.witnessPath,f.anchorPath,f.journal,lock],before=watched.map(path=>readFileSync(path));
  assert.deepEqual(reviewCooperativeTransitionStage(args),{status:'verified-stage-review-only',digest:i.digest,roles:['prior','prior']});
  assert.deepEqual(watched.map(path=>readFileSync(path)),before);
+ // Raw SQLite writers do not honor flock; each reserved writer slot must deny the review.
+ for(const path of watched.slice(0,3)){
+  const raw=new DatabaseSync(path);try{raw.exec('BEGIN IMMEDIATE');denied(reviewCooperativeTransitionStage(args));}finally{raw.exec('ROLLBACK');raw.close();}
+  assert.deepEqual(watched.map(path=>readFileSync(path)),before);
+ }
  denied(recoverCooperativeTransition(q));assert.deepEqual(watched.map(path=>readFileSync(path)),before);
  denied(reviewCooperativeTransitionStage({...args,witnessWire:q.anchorWire}));
  denied(reviewCooperativeTransitionStage({...args,pin:{...q.pin,snapshotDigest:h('wrong retained pin')}}));
@@ -225,4 +231,26 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  denied(reviewCooperativeTransitionStage(args));assert.equal(JSON.parse(readFileSync(f.journal)).id,h('fake'));
  writeFileSync(f.journal,before[3]);assert.deepEqual(reviewCooperativeTransitionStage(args),{status:'verified-stage-review-only',digest:i.digest,roles:['prior','prior']});
  assert.ok(existsSync(lock));assert.deepEqual(watched.map(path=>readFileSync(path)),before);
+});
+
+test('read-only review writer guard holds every SQLite writer slot across separate process and preserves sidecars',t=>{
+ const f=fixture(t),paths=[f.outboxPath,f.witnessPath,f.anchorPath],before=paths.map(p=>readFileSync(p));
+ const result=withCooperativeFixtureLease(f.outboxPath,()=>withReviewWriterExclusion(paths,()=>{
+  const code="import {DatabaseSync} from 'node:sqlite'; for(const p of process.argv.slice(1)){const d=new DatabaseSync(p);try{d.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');process.exit(3);}catch(e){if(!/locked|busy/i.test(e.message))process.exit(4);}finally{d.close();}}";
+  const child=spawnSync(process.execPath,['--input-type=module','-e',code,...paths],{encoding:'utf8',timeout:10000});
+  assert.equal(child.error,undefined);assert.equal(child.status,0,child.stderr);
+  // Plain readers work and protected rows remain unchanged.
+  assert.deepEqual(paths.map(p=>readFileSync(p)),before);assert.equal(rows(f.outboxPath).length,0);
+  return {status:'checked'};
+ }));
+ assert.deepEqual(result,{status:'checked'});
+ for(const p of paths){const db=new DatabaseSync(p);try{db.exec('BEGIN IMMEDIATE; ROLLBACK');}finally{db.close();}}
+ // Unknown sidecar evidence must remain untouched, not trigger SQLite recovery.
+ for(const p of paths)for(const suffix of ['-journal','-wal','-shm']){
+  const side=p+suffix;writeFileSync(side,'untrusted partial sidecar');
+  denied(withReviewWriterExclusion(paths,()=>{throw Error('Must not enter');}));
+  assert.equal(readFileSync(side,'utf8'),'untrusted partial sidecar');rmSync(side);
+ }
+ assert.deepEqual(paths.map(p=>readFileSync(p)),before);
+ denied(withReviewWriterExclusion([paths[0],paths[0],paths[2]],()=>({status:'unexpected'})));
 });

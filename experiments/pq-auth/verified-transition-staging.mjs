@@ -14,6 +14,7 @@ import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-
 import {openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
 import {verifyStoppedWriterReview} from './stopped-writer-review.mjs';
+import {withReviewWriterExclusion} from './review-writer-exclusion.mjs';
 
 const DOMAIN='zeptoverse.verified-transition-journal.test.v1',GENESIS='0'.repeat(64),CAP=4*1024*1024;
 const hex=x=>typeof x==='string'&&x.length===64&&/^[a-f0-9]{64}$/.test(x);
@@ -239,7 +240,7 @@ export function finalizeVerifiedTransitionStage(args={}){
 // unlink/restart. Pre-append, successor-pinned/finalizer and partial files
 // have different recovery semantics and remain blocked here.
 export function reviewCooperativeVerifiedStage(args={}){
- return withCooperativeFixtureLease(args?.outboxPath,()=>{
+ return withCooperativeFixtureLease(args?.outboxPath,()=>withReviewWriterExclusion([args?.outboxPath,args?.witnessPath,args?.anchorPath],()=>{
   const {outboxPath,witnessPath,anchorPath,witnessScope,anchorScope,genesisDigest,pin,now,review,payerContext,issuedAt,expiresAt}=args;
   if(!uint(now)||!validPin(pin)||!hex(genesisDigest)||pin.sequence===Number.MAX_SAFE_INTEGER||
      (pin.sequence===0&&pin.snapshotDigest!==genesisDigest)||review?.outboxPath!==outboxPath||review.now!==now||review.archivePin!==undefined)return blocked();
@@ -278,5 +279,5 @@ export function reviewCooperativeVerifiedStage(args={}){
    return {status:'verified-stage-review-only',digest:stamped.digest,roles};
   }catch{return blocked();}
   finally{try{a?.close();}finally{w?.close();}}
- });
+  }));
 }
