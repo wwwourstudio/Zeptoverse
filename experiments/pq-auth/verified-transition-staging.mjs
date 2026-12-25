@@ -15,6 +15,7 @@ import {openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
 import {verifyStoppedWriterReview} from './stopped-writer-review.mjs';
 import {withReviewWriterExclusion} from './review-writer-exclusion.mjs';
+import {verifyExternalPinReview} from './external-pin-review.mjs';
 
 const DOMAIN='zeptoverse.verified-transition-journal.test.v1',GENESIS='0'.repeat(64),CAP=4*1024*1024;
 const hex=x=>typeof x==='string'&&x.length===64&&/^[a-f0-9]{64}$/.test(x);
@@ -239,7 +240,10 @@ export function finalizeVerifiedTransitionStage(args={}){
 // This is an advisory-cooperative read, never a repair or permission to
 // unlink/restart. Pre-append, successor-pinned/finalizer and partial files
 // have different recovery semantics and remain blocked here.
-export function reviewCooperativeVerifiedStage(args={}){
+export function reviewCooperativeVerifiedStage(args={}){return reviewCheckedStage(args,false);}
+// Explicit entry point; never falls back to a legacy review on missing proof.
+export function reviewExternallyAttestedVerifiedStage(args={}){return reviewCheckedStage(args,true);}
+function reviewCheckedStage(args,requireExternal){
  return withCooperativeFixtureLease(args?.outboxPath,()=>withReviewWriterExclusion([args?.outboxPath,args?.witnessPath,args?.anchorPath],()=>{
   const {outboxPath,witnessPath,anchorPath,witnessScope,anchorScope,genesisDigest,pin,now,review,payerContext,issuedAt,expiresAt}=args;
   if(!uint(now)||!validPin(pin)||!hex(genesisDigest)||pin.sequence===Number.MAX_SAFE_INTEGER||
@@ -252,8 +256,9 @@ export function reviewCooperativeVerifiedStage(args={}){
    // and payer. Same deployment, distinct principals and both public keys.
    const authorities=[witnessScope.current,anchorScope.current,payerContext.current,review.supervisorScope.current,review.reviewerScope.current];
    const deployments=[witnessScope.deployment,anchorScope.deployment,payerContext.expected.deployment,review.supervisorScope.deployment,review.reviewerScope.deployment];
-   if(new Set(deployments).size!==1||new Set(authorities.map(x=>x.principal)).size!==5||
-      ['ed','pq'].some(k=>new Set(authorities.map(x=>x[k].export({type:'spki',format:'der'}).toString('base64'))).size!==5))return blocked();
+   if(requireExternal){authorities.push(args.externalScope.current);deployments.push(args.externalScope.deployment);}
+   if(new Set(deployments).size!==1||new Set(authorities.map(x=>x.principal)).size!==authorities.length||
+      ['ed','pq'].some(k=>new Set(authorities.map(x=>x[k].export({type:'spki',format:'der'}).toString('base64'))).size!==authorities.length))return blocked();
    const paths=[outboxPath,witnessPath,anchorPath];
    const fileID=p=>{if(realpathSync(p)!==p)throw Error('Exact path required');const st=lstatSync(p,{bigint:true});if(!st.isFile()||st.nlink!==1n)throw Error('Single-link file required');return st.dev+':'+st.ino;};
    const ids=paths.map(fileID);
@@ -276,6 +281,13 @@ export function reviewCooperativeVerifiedStage(args={}){
    if(final.status!=='authenticated-review-only'||final.digest!==stamped.digest||!ctx.filesUnchanged()||
       JSON.stringify(readJournal(ctx.journalPath))!==JSON.stringify(j)||snapshotDigest(captureTransitionSnapshot(ctx.path))!==j.nextDigest||
       JSON.stringify(inspectRoles())!==JSON.stringify(roles)||!archivedPrior(ctx,args))return blocked();
+   if(requireExternal){
+    // The independently pinned signer must bind the exact revalidated prior,
+    // successor, signed stopped-writer digest, role states, expected challenge
+    // and supplied current time while flock and SQLite writer slots are held.
+    if(!verifyExternalPinReview({reviewDigest:stamped.digest,retainedPin:j.head,targetPin:target,roles,challenge:args.externalChallenge,scope:args.externalScope,observedAt:now,expiresAt:args.externalExpiresAt,now,wire:args.externalWire}))return blocked();
+    return {status:'externally-attested-stage-review-only',digest:stamped.digest,roles};
+   }
    return {status:'verified-stage-review-only',digest:stamped.digest,roles};
   }catch{return blocked();}
   finally{try{a?.close();}finally{w?.close();}}

@@ -13,14 +13,15 @@ import {issuerID} from './receipt.mjs';
 import {DOMAIN_V2,issueEpoch,encodeEpochWire} from './epoch-receipt.mjs';
 import {initializeEpochOutbox,openEpochOutbox} from './epoch-outbox.mjs';
 import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
-import {transitionApprovalIntents} from './transition-approval.mjs';
+import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
+import {externalPinReviewIntent,verifyExternalPinReview} from './external-pin-review.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
 import {stageVerifiedTransition,recoverVerifiedTransitionStage,finalizeVerifiedTransitionStage} from './verified-transition-staging.mjs';
 import {withCooperativeFixtureLease} from './cooperative-fixture-lease.mjs';
 import {withReviewWriterExclusion} from './review-writer-exclusion.mjs';
 import {stoppedWriterReviewIntents} from './stopped-writer-review.mjs';
-import {stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage} from './cooperative-transition-fixture.mjs';
+import {stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage,reviewExternallyAttestedCooperativeStage} from './cooperative-transition-fixture.mjs';
 
 const h=x=>createHash('sha256').update(x).digest('hex'),keys=()=>({ed:generateKeyPairSync('ed25519'),pq:generateKeyPairSync('ml-dsa-65')});
 const P=keys(),W=keys(),A=keys();
@@ -195,7 +196,7 @@ test('lock release cannot remove a replacement already present at the original p
 test('named cooperative stage/recover/read/finalize share the same exclusive descriptor domain',t=>{
  const f=fixture(t);
  assert.deepEqual(withCooperativeFixtureLease(f.outboxPath,()=>{
-   for(const op of [stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage])denied(op(f.q));
+   for(const op of [stageCooperativeTransition,recoverCooperativeTransition,finalizeCooperativeTransition,readCooperativeTransitionPending,reviewCooperativeTransitionStage,reviewExternallyAttestedCooperativeStage])denied(op(f.q));
    return {status:'checked'};
  }),{status:'checked'});
  assert.equal(rows(f.outboxPath).length,0);assert.equal(existsSync(f.journal),false);
@@ -216,9 +217,35 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const args={...q,review:signed};const watched=[f.outboxPath,f.witnessPath,f.anchorPath,f.journal,lock],before=watched.map(path=>readFileSync(path));
  assert.deepEqual(reviewCooperativeTransitionStage(args),{status:'verified-stage-review-only',digest:i.digest,roles:['prior','prior']});
  assert.deepEqual(watched.map(path=>readFileSync(path)),before);
+ // Distinct sixth trusted public context, exact challenge and trusted time.
+ const E=keys(),externalScope=scope('external-pin-clock-test',E),externalChallenge=h('independently supplied fixture challenge'),externalExpiresAt=250;
+ const proof=verifyTransitionApprovals({...q,head:s.proposal.head,prior:s.proposal.prior,nextDigest:s.proposal.nextDigest});
+ assert.ok(proof);
+ const targetPin={sequence:proof.sequence,actionHash:proof.actionHash,snapshotDigest:proof.snapshotDigest};
+ const ext={reviewDigest:i.digest,retainedPin:q.pin,targetPin,roles:['prior','prior'],challenge:externalChallenge,scope:externalScope,observedAt:q.now,expiresAt:externalExpiresAt};
+ const signedExternal={...args,externalScope,externalChallenge,externalExpiresAt,externalWire:wire(externalPinReviewIntent(ext),E)};
+ const result={status:'externally-attested-stage-review-only',digest:i.digest,roles:['prior','prior']};
+ denied(reviewExternallyAttestedCooperativeStage(args));
+ assert.deepEqual(reviewExternallyAttestedCooperativeStage(signedExternal),result);
+ // No one-use claim: exact review may be repeated but never authorizes writes.
+ assert.deepEqual(reviewExternallyAttestedCooperativeStage(signedExternal),result);
+ for(const variant of [
+   {...signedExternal,externalChallenge:h('different challenge')},
+   {...signedExternal,externalScope:reviewerScope},
+   {...signedExternal,externalScope:{...externalScope,deployment:h('foreign-deployment')}},
+   {...signedExternal,externalWire:wire(externalPinReviewIntent({...ext,targetPin:{...targetPin,snapshotDigest:h('wrong target')}}),E)},
+   {...signedExternal,externalWire:wire(externalPinReviewIntent({...ext,roles:['target','prior']}),E)},
+   {...signedExternal,externalWire:wire(externalPinReviewIntent({...ext,observedAt:q.now-1}),E)},
+   {...signedExternal,externalExpiresAt:q.now},
+   {...signedExternal,externalWire:signed.supervisorWire}
+ ])denied(reviewExternallyAttestedCooperativeStage(variant));
+ // Even independently signed roles cannot be reused as the sixth trusted identity.
+ const reused={...ext,scope:supervisorScope};
+ denied(reviewExternallyAttestedCooperativeStage({...signedExternal,externalScope:supervisorScope,externalWire:wire(externalPinReviewIntent(reused),S)}));
+ assert.deepEqual(watched.map(path=>readFileSync(path)),before);
  // Raw SQLite writers do not honor flock; each reserved writer slot must deny the review.
  for(const path of watched.slice(0,3)){
-  const raw=new DatabaseSync(path);try{raw.exec('BEGIN IMMEDIATE');denied(reviewCooperativeTransitionStage(args));}finally{raw.exec('ROLLBACK');raw.close();}
+  const raw=new DatabaseSync(path);try{raw.exec('BEGIN IMMEDIATE');denied(reviewCooperativeTransitionStage(args));denied(reviewExternallyAttestedCooperativeStage(signedExternal));}finally{raw.exec('ROLLBACK');raw.close();}
   assert.deepEqual(watched.map(path=>readFileSync(path)),before);
  }
  denied(recoverCooperativeTransition(q));assert.deepEqual(watched.map(path=>readFileSync(path)),before);
@@ -228,7 +255,7 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  denied(reviewCooperativeTransitionStage({...args,review:{...signed,now:203}}));
  // Exact signed review cannot validate altered (even canonical) journal bytes.
  const j=JSON.parse(before[3]);writeFileSync(f.journal,JSON.stringify({...j,id:h('fake')}));
- denied(reviewCooperativeTransitionStage(args));assert.equal(JSON.parse(readFileSync(f.journal)).id,h('fake'));
+ denied(reviewCooperativeTransitionStage(args));denied(reviewExternallyAttestedCooperativeStage(signedExternal));assert.equal(JSON.parse(readFileSync(f.journal)).id,h('fake'));
  writeFileSync(f.journal,before[3]);assert.deepEqual(reviewCooperativeTransitionStage(args),{status:'verified-stage-review-only',digest:i.digest,roles:['prior','prior']});
  assert.ok(existsSync(lock));assert.deepEqual(watched.map(path=>readFileSync(path)),before);
 });
@@ -253,4 +280,18 @@ test('read-only review writer guard holds every SQLite writer slot across separa
  }
  assert.deepEqual(paths.map(p=>readFileSync(p)),before);
  denied(withReviewWriterExclusion([paths[0],paths[0],paths[2]],()=>({status:'unexpected'})));
+});
+
+test('external retained-pin observation is bound to exact time, challenge and successor',()=>{
+ const E=keys(),external=scope('external-test',E);
+ const x={reviewDigest:h('review evidence'),retainedPin:{sequence:7,actionHash:h('prior'),snapshotDigest:h('old')},
+ targetPin:{sequence:8,actionHash:h('next'),snapshotDigest:h('snapshot')},roles:['prior','target'],
+ challenge:h('fresh verifier challenge'),scope:external,observedAt:202,expiresAt:203,now:202};
+ const sign=wire(externalPinReviewIntent(x),E),a={...x,wire:sign};
+ assert.equal(verifyExternalPinReview(a),true);
+ assert.equal(verifyExternalPinReview({...a,now:203}),false);
+ assert.equal(verifyExternalPinReview({...a,reviewDigest:h('replacement evidence')}),false);
+ assert.equal(verifyExternalPinReview({...a,challenge:h('another request')}),false);
+ assert.equal(verifyExternalPinReview({...a,retainedPin:{...x.retainedPin,snapshotDigest:h('replaced pin')}}),false);
+ assert.throws(()=>externalPinReviewIntent({...x,targetPin:{...x.targetPin,sequence:9}}));
 });
