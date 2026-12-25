@@ -169,7 +169,7 @@ test('actual kill after durable dispatch reservation before inert local append l
  assert.equal(f.reconcile(f.head,201).status,'test-only-dispatched-intent-outcome-unknown');blocked(recordTestRepairIntentAfterReview(req));blocked(recordTestRepairIntentAfterReview(f.request('fork after killed dispatch',201)));assert.equal(inspectTestRepairAdmission(f.a).count,0);f.intact();
 });
 
-import {initializeTestIndependentIssuer,retainTestIndependentIssuerIntent,retainTestIndependentIssuerCheckpoint,readTestIndependentIssuer} from './test-independent-issuer.mjs';
+import {initializeTestIndependentIssuer,retainTestIndependentIssuerIntent,retainTestIndependentIssuerCheckpoint,readTestIndependentIssuer,expectedTestIndependentIssuerDispatchDigest} from './test-independent-issuer.mjs';
 function independentIssuerFixture(f){
  const dir=join(f.custodyPath,'..','..','issuer-domain');mkdirSync(dir);
  const a={issuerPath:join(dir,'retained.test-independent-issuer.sqlite'),issuerScope:f.a.issuerScope,initialHeadDigest:f.head.digest};
@@ -242,11 +242,32 @@ test('explicit retained-issuer inert dispatch and actual acknowledged successor 
  const lock=new DatabaseSync(a.issuerPath);lock.exec('BEGIN IMMEDIATE');blocked(recordTestRepairIntentWithIndependentIssuer(strict));lock.exec('ROLLBACK');lock.close();
  assert.deepEqual(readFileSync(f.local),local);assert.deepEqual(readFileSync(f.custodyPath),custody);
  const retained=readFileSync(a.issuerPath);writeFileSync(a.issuerPath,empty);blocked(recordTestRepairIntentWithIndependentIssuer(strict));writeFileSync(a.issuerPath,retained);
- assert.deepEqual(recordTestRepairIntentWithIndependentIssuer(strict),{status:'test-repair-intent-recorded-only'});
+ const dispatchDigest=expectedTestIndependentIssuerDispatchDigest({expectedDigest:c.digest,count:c.count,intent:q.dispatchIntent,checkpoint:{...q.dispatchCheckpoint,progressFloor:'intent-retained'},now:200});
+ assert.deepEqual(recordTestRepairIntentWithIndependentIssuer(strict),{status:'test-repair-intent-recorded-only',issuerDispatchDigest:dispatchDigest});
  blocked(recordTestRepairIntentWithIndependentIssuer(strict));
+ const consumed=readTestIndependentIssuer({...a,expectedDigest:dispatchDigest,now:200});assert.equal(consumed.count,3);assert.equal(consumed.dispatch.digest,dispatchDigest);
+ assert.equal(consumed.checkpoint.progressFloor,'intent-retained');
+ // Both lower stores rolled back while the consumed issuer remains retained.
+ const localCommitted=readFileSync(f.local),custodyCommitted=readFileSync(f.custodyPath),issuerCommitted=readFileSync(a.issuerPath);
+ writeFileSync(f.local,local);writeFileSync(f.custodyPath,custody);
+ blocked(recordTestRepairIntentWithIndependentIssuer(strict));
+ blocked(recordTestRepairIntentWithIndependentIssuer(pin(q,dispatchDigest,q.dispatchCheckpoint.challenge)));
+ assert.deepEqual(readFileSync(f.local),local);assert.deepEqual(readFileSync(f.custodyPath),custody);assert.deepEqual(readFileSync(a.issuerPath),issuerCommitted);
+ const refreshedCP=retainedCheckpoint(f,q.dispatchIntent,200,'intent-retained',h('fresh but already consumed issuer checkpoint'));
+ const refreshed=retainTestIndependentIssuerCheckpoint({...a,expectedDigest:dispatchDigest,now:200,checkpoint:refreshedCP});
+ assert.equal(refreshed.count,4);assert.equal(refreshed.dispatch.digest,dispatchDigest);
+ const {progressFloor:unused,...refreshedDispatch}=refreshedCP;
+ blocked(recordTestRepairIntentWithIndependentIssuer(pin({...q,dispatchCheckpoint:refreshedDispatch},refreshed.digest,refreshedCP.challenge)));
+ assert.deepEqual(readFileSync(f.local),local);assert.deepEqual(readFileSync(f.custodyPath),custody);
+ writeFileSync(f.local,localCommitted);writeFileSync(f.custodyPath,custodyCommitted);
+ // Historical marker tamper or schema downgrade cannot pass retained digest.
+ const refreshedBytes=readFileSync(a.issuerPath);
+ for(const statement of ["UPDATE journal SET binding='{}' WHERE kind='dispatch'","DELETE FROM journal WHERE kind='dispatch'","UPDATE settings SET version=1"]){
+  const edit=new DatabaseSync(a.issuerPath);edit.exec(statement);edit.close();blocked(readTestIndependentIssuer({...a,expectedDigest:refreshed.digest,now:200}));writeFileSync(a.issuerPath,refreshedBytes);
+ }
  const pending=f.reconcile(f.head,201),ack=f.ack(pending,202);
  blocked(recordTestRepairSuccessorWithIndependentIssuer(pin(ack.args,c.digest,q.dispatchCheckpoint.challenge)));
- const cp=retainedCheckpoint(f,q.dispatchIntent,202,'successor-retained'),next=retainTestIndependentIssuerCheckpoint({...a,expectedDigest:c.digest,now:202,checkpoint:cp});
+ const cp=retainedCheckpoint(f,q.dispatchIntent,202,'successor-retained'),next=retainTestIndependentIssuerCheckpoint({...a,expectedDigest:refreshed.digest,now:202,checkpoint:cp});
  const strictAck=pin(ack.args,next.digest,cp.challenge),handoff=pin({...f.a,expectedHeadDigest:ack.next.digest,now:202},next.digest,cp.challenge);
  // A different valid issuer-journal history of the SAME intent but a distinct
  // dispatch checkpoint must not acknowledge this actual companion dispatch.
@@ -255,8 +276,15 @@ test('explicit retained-issuer inert dispatch and actual acknowledged successor 
  const altI=retainTestIndependentIssuerIntent({...alt,expectedDigest:altG.digest,now:200,intent:q.dispatchIntent});
  const altCP=retainedCheckpoint(f,q.dispatchIntent,200,'intent-retained',h('different signed initial checkpoint'));
  const altC=retainTestIndependentIssuerCheckpoint({...alt,expectedDigest:altI.digest,now:200,checkpoint:altCP});
- const altN=retainTestIndependentIssuerCheckpoint({...alt,expectedDigest:altC.digest,now:202,checkpoint:cp});
- assert.equal(altN.count,3);
+ // Deliberately restore lower fixture bytes to construct a separate valid
+ // consumed issuer history, NOT retry in the retained original issuer.
+ writeFileSync(f.local,local);writeFileSync(f.custodyPath,custody);
+ const {progressFloor:ignored,...altDispatchCheckpoint}=altCP;
+ const altDispatchDigest=expectedTestIndependentIssuerDispatchDigest({expectedDigest:altC.digest,count:altC.count,intent:q.dispatchIntent,checkpoint:altCP,now:200});
+ assert.deepEqual(recordTestRepairIntentWithIndependentIssuer({...pin({...q,dispatchCheckpoint:altDispatchCheckpoint},altC.digest,altCP.challenge),issuerPath:alt.issuerPath}),{status:'test-repair-intent-recorded-only',issuerDispatchDigest:altDispatchDigest});
+ writeFileSync(f.local,localCommitted);writeFileSync(f.custodyPath,custodyCommitted);
+ const altN=retainTestIndependentIssuerCheckpoint({...alt,expectedDigest:altDispatchDigest,now:202,checkpoint:cp});
+ assert.equal(altN.count,4);
  blocked(recordTestRepairSuccessorWithIndependentIssuer({...strictAck,issuerPath:alt.issuerPath,expectedIssuerDigest:altN.digest}));
 
  blocked(reconcileTestRepairAcknowledgedIssuerHandoff(handoff));

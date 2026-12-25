@@ -59,7 +59,7 @@ function recordAcknowledgement(a,issuerIntent,checkpoints){return access(a,true,
 // transaction and supplies its exact validated predecessor. Take custody's
 // writer reservation SECOND, hold across synchronous local commit, never
 // write an acknowledgement here. Both sides fail on contention (timeout 0).
-export function withAlignedTestRepairSuccessorGuard(a,snapshot,t,record){
+export function withAlignedTestRepairSuccessorGuard(a,snapshot,t,record,reserveIssuer=undefined){
  let db,begun=false;
  try{
   if(typeof record!=='function'||!hex(a.expectedHeadDigest)||!uint(a.now))return blocked();
@@ -71,6 +71,8 @@ export function withAlignedTestRepairSuccessorGuard(a,snapshot,t,record){
   const {head:h,pending}=readHistory(db,cfg.config,a,true);
   if(h.digest!==a.expectedHeadDigest||h.clock>a.now||snapshot.clock>a.now||!eq(snap(h.snapshot),snap(snapshot))||pending)return blocked();
   const evidence=dispatchBinding(a,h,t);
+  if(reserveIssuer!==undefined&&(typeof reserveIssuer!=='function'||reserveIssuer()!==true))return blocked();
+  if(!intact()||!absent(cfg.p))return blocked();
   db.prepare('INSERT INTO dispatches VALUES(?,?,?,?)').run(t.entry.ordinal,a.dispatchIntent.challenge,a.dispatchCheckpoint.challenge,evidence);
   const committed=readHistory(db,cfg.config,a,true);if(!committed.pending||!eq(transition(committed.pending.transition),transition(t))||!intact())return blocked();
   // Consume BEFORE local dispatch, durably. A crash or denied local append
@@ -194,7 +196,7 @@ function sameRetainedDispatch(dispatch,i,checkpoints){
  return eq(b.slice(0,6),[head(i.head),transition(i.transition),i.challenge,i.observedAt,i.expiresAt,Buffer.from(i.wire).toString('base64')])&&checkpoints.some(c=>c.progressFloor==='intent-retained'&&eq(b.slice(6),[c.challenge,c.observedAt,c.expiresAt,Buffer.from(c.wire).toString('base64')]));
 }
 export function recordTestRepairIntentWithIndependentIssuer(a={}){
- return withTestRetainedIssuerGuard(a,'intent-retained',()=>recordTestRepairIntentAfterReview(a));
+ return withTestRetainedIssuerGuard(a,'intent-retained',(_i,_c,consume)=>recordTestRepairIntentAfterReview(a,consume));
 }
 export function recordTestRepairSuccessorWithIndependentIssuer(a={}){
  return withTestRetainedIssuerGuard(a,'successor-retained',(i,checkpoints)=>{

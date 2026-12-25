@@ -242,7 +242,7 @@ export function verifyTestRepairReplaySnapshot({paths,scope,externalScope,pinSco
  * external signed review while holding the cooperative and SQLite guards.
  * This recorder independently verifies exact repair signature and replay.
  * It records consumption only; no returned token is valid for any repair. */
-export function recordTestRepairIntentAfterReview(args={}){
+export function recordTestRepairIntentAfterReview(args={},reserveIssuer=undefined){
  let db,begun=false;
  try{
   const {paths,stagedId,targetPin,scope,externalScope,pinScope,pinChallenge,pinExpiresAt,now,wire}=args;
@@ -278,7 +278,7 @@ export function recordTestRepairIntentAfterReview(args={}){
    db.exec('COMMIT');begun=false;
    if(!intact()||!sidecarsAbsent(p))return blocked();
    return {status:'test-repair-intent-recorded-only'};
-  });
+  },reserveIssuer);
  }catch{return blocked();}
  finally{if(db){if(begun)try{db.exec('ROLLBACK');}catch{}db.close();}}
 }

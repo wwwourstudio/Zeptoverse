@@ -16,7 +16,7 @@ import {captureTransitionSnapshot,snapshotDigest} from './epoch-transition.mjs';
 import {transitionApprovalIntents,verifyTransitionApprovals} from './transition-approval.mjs';
 import {externalPinReviewIntent,verifyExternalPinReview} from './external-pin-review.mjs';
 import {initializeTestRepairAdmission,testRepairStageKey,testRepairAdmissionIntent,inspectTestRepairAdmission,testRepairReplaySnapshotIntent,verifyTestRepairReplaySnapshot,recordTestRepairIntentAfterReview,expectedTestRepairAdmissionTransition} from './test-repair-admission.mjs';
-import {initializeTestIndependentIssuer,retainTestIndependentIssuerIntent,retainTestIndependentIssuerCheckpoint} from './test-independent-issuer.mjs';
+import {initializeTestIndependentIssuer,retainTestIndependentIssuerIntent,retainTestIndependentIssuerCheckpoint,readTestIndependentIssuer,expectedTestIndependentIssuerDispatchDigest} from './test-independent-issuer.mjs';
 import {recordTestRepairSuccessorWithIndependentIssuer,reconcileTestRepairAcknowledgedIssuerHandoff,initializeTestRepairSuccessorCustody,reconcileTestRepairSuccessorCustody,recordTestRepairSuccessorAcknowledgement,testRepairSuccessorAckIntent,expectedTestRepairSuccessorHead,testRepairPreAckIntent,testRepairPreAckCheckpointIntent} from './test-successor-custody.mjs';
 import {initializeVerifiedTransitionHead,openVerifiedTransitionHead} from './verified-transition-head.mjs';
 import {readVerifiedTransitionPending} from './verified-transition-outbox.mjs';
@@ -301,6 +301,8 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const issuerIntent=retainTestIndependentIssuerIntent({...issuerArgs,expectedDigest:issuerGenesis.digest,now:q.now,intent:dispatchIntent});
  const issuerRetained=retainTestIndependentIssuerCheckpoint({...issuerArgs,expectedDigest:issuerIntent.digest,now:q.now,checkpoint:{...dispatchCheckpoint,progressFloor:'intent-retained'}});
  assert.equal(issuerRetained.count,2);
+ const initialIssuer=readFileSync(issuerPath);
+ const issuerDispatchDigest=expectedTestIndependentIssuerDispatchDigest({expectedDigest:issuerRetained.digest,count:issuerRetained.count,intent:dispatchIntent,checkpoint:{...dispatchCheckpoint,progressFloor:'intent-retained'},now:q.now});
  rargs={...rargs,issuerPath,issuerInitialHeadDigest:genesisHead.digest,expectedIssuerDigest:issuerRetained.digest,issuerChallenge:cp.challenge};
  denied(recordCooperativeTestRepairIntent({...rargs,expectedIssuerDigest:issuerIntent.digest}));
  const issuerWriter=new DatabaseSync(issuerPath);try{issuerWriter.exec('BEGIN IMMEDIATE');denied(recordCooperativeTestRepairIntent(rargs));}finally{issuerWriter.exec('ROLLBACK');issuerWriter.close();}
@@ -339,8 +341,12 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  denied(recordCooperativeTestRepairIntent(rargs));assert.equal(inspectLedger().length,0);
  sql(ledger,'DROP TRIGGER deny_insert');
  assert.equal(reconcileTestRepairSuccessorCustody({...custodyArgs,expectedHeadDigest:genesisHead.digest,now:q.now}).status,'test-only-dispatched-intent-outcome-unknown');denied(recordCooperativeTestRepairIntent(rargs));
- // Deliberate isolated rollback of complete trusted dispatch context to continue older scenarios, never actual recovery.
+ // Actual issuer consumption survives ambiguous failed local insert and lower rollback.
+ assert.equal(readTestIndependentIssuer({...issuerArgs,expectedDigest:issuerDispatchDigest,now:q.now}).dispatch.digest,issuerDispatchDigest);
  writeFileSync(custodyPath,initialCustody);
+ denied(recordCooperativeTestRepairIntent(rargs));denied(recordCooperativeTestRepairIntent({...rargs,expectedIssuerDigest:issuerDispatchDigest}));assert.equal(inspectLedger().length,0);
+ // Deliberate isolated all-old-trust negative control, never actual recovery.
+ writeFileSync(issuerPath,initialIssuer);
  // Canonical journal altered after signature: no durable admission.
  const originalJ=readFileSync(f.journal);writeFileSync(f.journal,JSON.stringify({...JSON.parse(originalJ),id:h('tamper repair')}));
  denied(recordCooperativeTestRepairIntent(rargs));assert.equal(inspectLedger().length,0);writeFileSync(f.journal,originalJ);
@@ -355,7 +361,7 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  for(const field of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire','replayPinWire'])serial[field]=Buffer.from(rargs[field]).toString('base64');
  for(const field of ['dispatchIntent','dispatchCheckpoint'])serial[field]={...rargs[field],wire:Buffer.from(rargs[field].wire).toString('base64')};
  const wrapperURL=new URL('./cooperative-transition-fixture.mjs',import.meta.url).href;
- const childCode=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {recordCooperativeTestRepairIntent} from ${JSON.stringify(wrapperURL)};
+ const childCode=`import {readFileSync} from 'node:fs';import {createPublicKey} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';import {recordCooperativeTestRepairIntent} from ${JSON.stringify(wrapperURL)};
  const a=JSON.parse(readFileSync(0,'utf8'));const dec=k=>createPublicKey({key:Buffer.from(k,'base64'),type:'spki',format:'der'});
  const scope=s=>({...s,current:{...s.current,ed:dec(s.current.ed),pq:dec(s.current.pq)}});
  for(const k of ['payerContext','witnessScope','anchorScope','externalScope','repairScope','replayPinScope','successorAckScope','issuerScope'])a[k]=scope(a[k]);
@@ -363,18 +369,28 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  for(const k of ['supervisorWire','reviewerWire'])a.review[k]=Buffer.from(a.review[k],'base64');
  for(const k of ['receiptWire','witnessWire','anchorWire','externalWire','repairWire','replayPinWire'])a[k]=Buffer.from(a[k],'base64');
  for(const k of ['dispatchIntent','dispatchCheckpoint'])a[k].wire=Buffer.from(a[k].wire,'base64');
+ if(process.env.TEST_CRASH_AFTER_ISSUER==='1'){const original=DatabaseSync.prototype.prepare;DatabaseSync.prototype.prepare=function(sql,...rest){if(sql.startsWith('INSERT INTO dispatches'))process.kill(process.pid,'SIGKILL');return original.call(this,sql,...rest);};}
  const result=recordCooperativeTestRepairIntent(a);
  if(process.env.TEST_CRASH_AFTER_COMMIT==='1'&&result.status==='test-repair-intent-recorded-only')process.kill(process.pid,'SIGKILL');
  console.log(JSON.stringify(result));`;
- const attempt=(crash=false)=>new Promise((resolve,reject)=>{
-  const c=spawn(process.execPath,['--input-type=module','-e',childCode],{stdio:['pipe','pipe','pipe'],env:{...process.env,TEST_CRASH_AFTER_COMMIT:crash?'1':'0'}});let out='',err='';
+ const attempt=(crash=false,issuerCrash=false)=>new Promise((resolve,reject)=>{
+  const c=spawn(process.execPath,['--input-type=module','-e',childCode],{stdio:['pipe','pipe','pipe'],env:{...process.env,TEST_CRASH_AFTER_COMMIT:crash?'1':'0',TEST_CRASH_AFTER_ISSUER:issuerCrash?'1':'0'}});let out='',err='';
   const timer=setTimeout(()=>{c.kill('SIGKILL');reject(Error('fixture child timeout'));},15000);
   c.stdout.on('data',x=>out+=x);c.stderr.on('data',x=>err+=x);c.on('error',reject);
-  c.on('close',(code,signal)=>{clearTimeout(timer);try{if(crash){assert.equal(signal,'SIGKILL');assert.equal(out,'');resolve({status:'killed-before-reply'});}else{assert.equal(code,0,err);resolve(JSON.parse(out));}}catch(e){reject(e);}});
+  c.on('close',(code,signal)=>{clearTimeout(timer);try{if(crash||issuerCrash){assert.equal(signal,'SIGKILL');assert.equal(out,'');resolve({status:'killed-before-reply'});}else{assert.equal(code,0,err);resolve(JSON.parse(out));}}catch(e){reject(e);}});
   c.stdin.end(JSON.stringify(serial));
  });
+ // Kill the actual named recorder at the first custody INSERT, after the
+ // issuer's durable marker, while neither lower store has mutated.
+ const preIssuerCrashLedger=readFileSync(ledger);
+ assert.deepEqual(await attempt(false,true),{status:'killed-before-reply'});
+ assert.deepEqual(readFileSync(ledger),preIssuerCrashLedger);assert.deepEqual(readFileSync(custodyPath),initialCustody);
+ assert.equal(readTestIndependentIssuer({...issuerArgs,expectedDigest:issuerDispatchDigest,now:q.now}).dispatch.digest,issuerDispatchDigest);
+ denied(recordCooperativeTestRepairIntent(rargs));denied(recordCooperativeTestRepairIntent({...rargs,expectedIssuerDigest:issuerDispatchDigest}));
+ // Explicit restore all old trusted fixture state to exercise independent race.
+ writeFileSync(issuerPath,initialIssuer);
  const races=await Promise.all([attempt(),attempt()]);
- assert.deepEqual(races.map(x=>x.status).sort(),['blocked','test-repair-intent-recorded-only']);
+ assert.deepEqual(races.map(x=>x.status).sort(),['blocked','test-repair-intent-recorded-only']);assert.equal(races.find(x=>x.status==='test-repair-intent-recorded-only').issuerDispatchDigest,issuerDispatchDigest);
  let records=inspectLedger();assert.equal(records.length,1);assert.equal(records[0].stage_key,stageKey);assert.equal(records[0].review_digest,i.digest);
  assert.equal(records[0].challenge,repairChallenge);assert.equal(records[0].repair_wire,Buffer.from(repairWire).toString('base64'));
  assert.equal(records[0].consumed_at,q.now);
@@ -418,7 +434,10 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  // distinguish their restoration. Kill child AFTER commit before any reply;
  // reopening finds exact consumed evidence. No actual repair is performed.
  denied(recordCooperativeTestRepairIntent(rargs)); // retained dispatch denies local-only rollback
- writeFileSync(custodyPath,initialCustody); // deliberate all-old-trust negative control in fixture only
+ writeFileSync(custodyPath,initialCustody);
+ denied(recordCooperativeTestRepairIntent(rargs));denied(recordCooperativeTestRepairIntent({...rargs,expectedIssuerDigest:issuerDispatchDigest}));
+ assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),initialSnapshot);
+ writeFileSync(issuerPath,initialIssuer); // deliberate ALL-old-trust negative control in fixture only
  assert.deepEqual(await attempt(true),{status:'killed-before-reply'});
  assert.deepEqual(inspectTestRepairAdmission(snapshotArgs),snapshot);
  denied(recordCooperativeTestRepairIntent(rargs));
@@ -429,8 +448,8 @@ test('cooperative post-append interrupted review checks signed marker, full appe
  const ackWire=wire(testRepairSuccessorAckIntent(ackArgs),ackKeys),ackHead=expectedTestRepairSuccessorHead({...ackArgs,wire:ackWire});
  const progress={challenge:h('independent retained actual successor'),observedAt:q.now+1,expiresAt:q.now+10,progressFloor:'successor-retained'};
  const progressWire=wire(testRepairPreAckCheckpointIntent({...progress,intent:dispatchIntent,issuerScope,expectedHeadDigest:genesisHead.digest}),issuerKeys);
- const advanced=retainTestIndependentIssuerCheckpoint({...issuerArgs,expectedDigest:issuerRetained.digest,now:q.now+1,checkpoint:{...progress,wire:progressWire}});
- assert.equal(advanced.count,3);
+ const advanced=retainTestIndependentIssuerCheckpoint({...issuerArgs,expectedDigest:issuerDispatchDigest,now:q.now+1,checkpoint:{...progress,wire:progressWire}});
+ assert.equal(advanced.count,4);
  const issuerPin={issuerPath,issuerInitialHeadDigest:genesisHead.digest,expectedIssuerDigest:advanced.digest,issuerChallenge:progress.challenge};
  assert.deepEqual(recordTestRepairSuccessorWithIndependentIssuer({...ackArgs,wire:ackWire,...issuerPin}),{status:'test-only-successor-acknowledged',head:ackHead});
  assert.deepEqual(reconcileTestRepairAcknowledgedIssuerHandoff({...custodyArgs,...issuerPin,expectedHeadDigest:ackHead.digest,now:q.now+1}),{status:'test-only-independent-issuer-acknowledged-handoff',head:ackHead,issuerDigest:advanced.digest});
